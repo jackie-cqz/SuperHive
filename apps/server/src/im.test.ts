@@ -6273,14 +6273,15 @@ describe("IM 推送档位", () => {
 
   /* ---------- 被冲上去的等人卡片：底部提示、放到下面 ---------- */
 
-  /** 飞书里派活给 helper，让它问一个单选题 */
+  /** 飞书里派活给 Agent，让它问一个单选题 */
   async function askFromFeishu(
     env: { fake: FakeChannel; port: number; helper: Peer; rd: Peer },
     question = "发到哪个环境？",
     target?: Pick<ImInbound, "chatId" | "chatType">,
+    agent = "helper",
   ) {
     const { fake, port, helper, rd } = env;
-    fake.emit({ ...target, text: "@helper 发布一下" });
+    fake.emit({ ...target, text: `@${agent} 发布一下` });
     const mentioned = await helper.next((event) => event.type === "agent.mentioned");
     const trigger = (mentioned as { message: ChatMessage }).message;
     helper.send({ type: "invocation.report", messageId: trigger.id, status: "running" });
@@ -6294,8 +6295,8 @@ describe("IM 推送档位", () => {
       requestInit: {
         headers: {
           Authorization: "Bearer test-token",
-          "X-Hive-Room": "general",
-          "X-Hive-Agent-Name": "helper",
+          "X-Hive-Room": trigger.roomId,
+          "X-Hive-Agent-Name": agent,
         },
       },
     });
@@ -6421,22 +6422,133 @@ describe("IM 推送档位", () => {
     return { ...asked, group, question: question.message, note: posted.message, replyToExternalId };
   }
 
-  it("重试后引用旧提问或旧说明不会替新题作答，引用新卡仍可回答", async () => {
+  async function finishQuestion(env: { helper: Peer; rd: Peer }, messageId: string) {
+    env.helper.send({ type: "invocation.report", messageId, status: "completed" });
+    const parked = await env.rd.next(
+      (event) =>
+        event.type === "invocation.updated" &&
+        event.invocation.messageId === messageId &&
+        event.invocation.status === "waiting_human" &&
+        Boolean(event.invocation.finishedAt),
+    );
+    if (parked.type !== "invocation.updated") throw new Error("Expected waiting task");
+    return parked.invocation;
+  }
+
+  it.each(["已停止", "已回答", "已收回"])(
+    "群换绑后引用原房间的提问或说明不会替新题作答（%s）",
+    async (state) => {
+      const env = await setup({ richCards: true });
+      const { fake, rd, api, join } = env;
+      const old = await questionWithNote(env, { content: "原房间的说明" });
+      const group = old.group;
+      try {
+        const task = await finishQuestion(env, old.trigger.id);
+        if (state === "已停止") {
+          rd.send({ type: "invocation.cancel", invocationId: task.id });
+        } else if (state === "已回答") {
+          rd.send({
+            type: "question.answer",
+            questionMessageId: old.question.id,
+            selected: ["B"],
+            clientMessageId: "first-answer",
+          });
+        } else {
+          await old.client.callTool({
+            name: "hive_question_withdraw",
+            arguments: { questionMessageId: old.question.id, reason: "仅原房间的撤回原因" },
+          });
+        }
+        await rd.next(
+          (event) =>
+            event.type === "invocation.updated" &&
+            event.invocation.id === task.id &&
+            event.invocation.status === (state === "已停止" ? "cancelled" : "completed"),
+        );
+        await api("POST", "/api/rooms", { id: "proj", name: "项目" });
+        const owner = await join("rd", "human", "proj");
+        const other = await join("other", "agent", "proj");
+        fake.emit({ ...group, text: "/bind proj" });
+        await until(() =>
+          fake.sent.find((item) => item.text.includes("已把这个群绑定到房间「项目」")),
+        );
+        const target = { ...env, rd: owner, helper: other };
+        const current = await askFromFeishu(target, "新房间要发到哪个环境？", group, "other");
+        try {
+          const waiting = await finishQuestion(target, current.trigger.id);
+          const messages = async () => (await api("GET", "/api/rooms/proj/messages")).body.messages;
+          const beforeReplies = await messages();
+          for (const replyToExternalId of [old.externalId, old.replyToExternalId]) {
+            for (const text of ["A", "只回复旧消息"]) {
+              const before = fake.sent.length;
+              fake.emit({ ...group, mentionsBot: false, replyToExternalId, text });
+              const notice = await until(() =>
+                fake.sent
+                  .slice(before)
+                  .find((item) => item.text.includes("引用的消息不在当前房间")),
+              );
+              expect(notice.text).not.toContain("仅原房间");
+            }
+          }
+          const tasks = (await api("GET", "/api/rooms/proj/invocations")).body.invocations;
+          expect(tasks).toEqual([
+            expect.objectContaining({ id: waiting.id, status: "waiting_human" }),
+          ]);
+          expect(await messages()).toEqual(beforeReplies);
+          fake.emit({
+            ...group,
+            mentionsBot: false,
+            replyToExternalId: current.externalId,
+            text: "B",
+          });
+          expect(await other.next((event) => event.type === "agent.mentioned")).toMatchObject({
+            message: { replyToMessageId: waiting.questionMessageId, answer: { selected: ["B"] } },
+          });
+        } finally {
+          await current.client.close();
+        }
+      } finally {
+        await old.client.close();
+      }
+    },
+  );
+
+  it("引用普通消息或找不到的消息照常聊天，只有没引用时才按最近提问作答", async () => {
+    const env = await setup({ richCards: true });
+    const { fake, rd, helper } = env;
+    const first = fake.emit({ text: "这是普通消息" });
+    await rd.next(
+      (event) => event.type === "message.created" && event.message.content === "这是普通消息",
+    );
+    const current = await askFromFeishu(env);
+    try {
+      const waiting = await finishQuestion(env, current.trigger.id);
+      for (const replyToExternalId of [first, "unknown-message"]) {
+        const text = `普通回复 ${replyToExternalId}`;
+        fake.emit({ text, replyToExternalId });
+        const event = await rd.next(
+          (item) => item.type === "message.created" && item.message.content.endsWith(text),
+        );
+        if (event.type !== "message.created") throw new Error("Missing ordinary reply");
+        expect(event.message.replyToMessageId).toBeUndefined();
+        expect(event.message.answer).toBeUndefined();
+      }
+      fake.emit({ text: "B" });
+      expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
+        message: { replyToMessageId: waiting.questionMessageId, answer: { selected: ["B"] } },
+      });
+    } finally {
+      await current.client.close();
+    }
+  });
+
+  it.each([false, true])("重试后引用旧提问或旧说明不影响新题（删除旧题 %s）", async (deleted) => {
     const env = await setup({ richCards: true });
     const { fake, helper, rd, api } = env;
     const old = await questionWithNote(env, { content: "上一轮的说明" });
     const messageId = old.trigger.id;
     try {
-      helper.send({ type: "invocation.report", messageId, status: "completed" });
-      const parked = await rd.next(
-        (event) =>
-          event.type === "invocation.updated" &&
-          event.invocation.messageId === messageId &&
-          event.invocation.status === "waiting_human" &&
-          Boolean(event.invocation.finishedAt),
-      );
-      if (parked.type !== "invocation.updated") throw new Error("Expected waiting task");
-      const invocationId = parked.invocation.id;
+      const { id: invocationId } = await finishQuestion(env, messageId);
       rd.send({ type: "invocation.cancel", invocationId });
       await rd.next(
         (event) =>
@@ -6444,6 +6556,12 @@ describe("IM 推送档位", () => {
           event.invocation.id === invocationId &&
           event.invocation.status === "cancelled",
       );
+      if (deleted) {
+        helper.send({ type: "message.delete", messageId: old.question.id });
+        await rd.next(
+          (event) => event.type === "message.deleted" && event.message.id === old.question.id,
+        );
+      }
       rd.send({ type: "invocation.retry", invocationId });
       await helper.next((event) => event.type === "agent.mentioned" && event.attempt === 2);
       helper.send({ type: "invocation.report", messageId, status: "running", attempt: 2 });
@@ -6470,7 +6588,7 @@ describe("IM 推送档位", () => {
         [old.replyToExternalId, "B"],
       ] as const) {
         const before = fake.sent.length;
-        fake.emit({ ...old.group, replyToExternalId, text });
+        fake.emit({ ...old.group, mentionsBot: false, replyToExternalId, text });
         await until(() =>
           fake.sent.slice(before).find((item) => item.text.includes("这条提问已结束")),
         );

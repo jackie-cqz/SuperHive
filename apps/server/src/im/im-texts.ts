@@ -843,6 +843,10 @@ export const imTexts = {
     zh: "这条提问已结束，回复未提交。如需回答新问题，请直接回复新卡片。",
     en: "This question is closed. Your reply wasn’t submitted. To answer a new question, reply to its card.",
   },
+  "im.inbound.quoteOtherRoom": {
+    zh: "引用的消息不在当前房间，回复未提交。请回复当前房间的提问或另发消息。",
+    en: "The quoted message belongs to another room. Your reply wasn’t sent. Reply to a question in this room or send a new message.",
+  },
   "im.inbound.questionWithdrawn": {
     zh: "{agent} 已经收回 #{seq} 这条提问：{reason}。不用再回答了；还要它做事就直接发一条新消息。",
     en: "{agent} withdrew question #{seq}: {reason}. No answer is needed; send a new message if you still want it to do something.",
