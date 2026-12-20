@@ -4444,13 +4444,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /** 重试沿用同一条调用和触发消息，同一轮又可能有多个问题，不能只认最新一条。 */
-  function sameQuestionAttempt(question: ChatMessage, invocation: Invocation): boolean {
+  function isCurrentQuestion(question: ChatMessage, invocation: Invocation): boolean {
+    // 一次回答结束当时的等待。旧版收回后一个问题时可能把入口指回已答的前一个，不能只看入口。
+    const laterSeq = database.laterQuestionSeq(question);
+    if (laterSeq && database.hasInterveningAnswer(question, laterSeq)) return false;
     if (invocation.attempts === 1) return true;
     const attempt = database.questionAttempt(question.id);
-    // 升级前已经在等回答的提问没有轮次，沿用原先的开始时间判定。
-    return attempt !== undefined
-      ? attempt === invocation.attempts
-      : Boolean(invocation.startedAt && question.createdAt >= invocation.startedAt);
+    if (attempt !== undefined) return attempt === invocation.attempts;
+    if (!invocation.startedAt) return false;
+    if (question.createdAt !== invocation.startedAt)
+      return question.createdAt > invocation.startedAt;
+    // 旧版重试可能保留上轮的提问 ID。同毫秒时，只认仍在等回答或已因回答结束的最后一问。
+    return (
+      laterSeq === undefined &&
+      invocation.questionMessageId === question.id &&
+      (invocation.status === "waiting_human" ||
+        invocation.detailText?.key === "invocation.answered")
+    );
   }
 
   function waitingForQuestion(
@@ -4471,12 +4481,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return undefined;
     }
     const invocation = database.getInvocationFor(question.parentMessageId, question.senderId);
-    if (invocation && !sameQuestionAttempt(question, invocation)) {
-      if (intent === "answer")
-        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
-      return undefined;
-    }
-    return invocation?.status === "waiting_human" ? invocation : undefined;
+    if (invocation?.status === "waiting_human" && isCurrentQuestion(question, invocation))
+      return invocation;
+    if (intent === "answer")
+      throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+    return undefined;
   }
 
   /**
@@ -4723,16 +4732,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     broadcast(agent.roomId, { type: "message.updated", message: updated });
     imHub.onQuestionClosed(updated);
     // 同一次调用里还有别的提问在等（同一轮问了两个）：调用接着等它们，「等你回答」的入口指到还在等的最新一条
-    const others = database
+    const latest = database
       .questionsFor(question.parentMessageId, agent.id)
-      .filter(
+      .reverse()
+      .find(
         (item) =>
           item.id !== question.id &&
           !item.withdrawn &&
           !item.approval &&
-          sameQuestionAttempt(item, waiting),
+          isCurrentQuestion(item, waiting),
       );
-    const latest = others.at(-1);
     const detail = serverText("invocation.questionWithdrawn", { name: agent.username, reason });
     const invocation = latest
       ? waiting.questionMessageId === question.id
@@ -10290,23 +10299,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           task?.questionMessageId !== question.id ||
           !task.finishedAt ||
           !task.replyMessageId ||
-          !sameQuestionAttempt(question, task)
+          !isCurrentQuestion(question, task)
         )
           return undefined;
         // replyMessageId 由 Bridge 上报。只认同一 Agent 在同一任务下、提问之后发出的有效答复。
         // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
         const reply = database.getMessage(task.replyMessageId);
-        return reply &&
-          !reply.deletedAt &&
-          !reply.kind &&
-          reply.roomId === question.roomId &&
-          reply.seq > question.seq &&
-          // 升级前已经被后续消息覆盖的引用无法还原，不能把交付后的补充当成原报告。
-          reply.createdAt <= task.finishedAt &&
-          reply.senderId === question.senderId &&
-          reply.parentMessageId === question.parentMessageId
-          ? reply.id
-          : undefined;
+        if (
+          !reply ||
+          reply.deletedAt ||
+          reply.kind ||
+          reply.roomId !== question.roomId ||
+          reply.seq <= question.seq ||
+          reply.createdAt > task.finishedAt ||
+          reply.senderId !== question.senderId ||
+          reply.parentMessageId !== question.parentMessageId
+        )
+          return undefined;
+        // 旧版可能在交付的同一毫秒用补充消息覆盖了答复。有更早的候选时无法确定原文，回退到提问。
+        if (
+          reply.createdAt === task.finishedAt &&
+          database.questionAttempt(question.id) === undefined &&
+          database.hasEarlierReply(question, reply.seq)
+        )
+          return undefined;
+        return reply.id;
       },
       listMembers: () => participantsOf(participant.roomId),
       sendMessage: async ({ progress, toImGroup, attachmentIds, ...input }) => {

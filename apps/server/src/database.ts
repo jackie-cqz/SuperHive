@@ -2217,6 +2217,49 @@ export class HiveDatabase {
     return row?.attempt ?? undefined;
   }
 
+  /** 旧版在交付后仍会改写答复 ID。撤回只清正文，也要计入曾经存在的候选答复。 */
+  hasEarlierReply(question: ChatMessage, replySeq: number): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM messages
+           WHERE room_id = ? AND seq > ? AND seq < ? AND sender_id = ? AND parent_message_id = ?
+             AND kind IS NULL LIMIT 1`,
+        )
+        .get(question.roomId, question.seq, replySeq, question.senderId, question.parentMessageId),
+    );
+  }
+
+  /** 看这次调用里最后一次提问的序号。收回不会抹掉提问的先后顺序，审批单独处理。 */
+  laterQuestionSeq(question: ChatMessage): number | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT seq FROM messages
+         WHERE trace_id = ? AND sender_type = 'agent' AND seq > ?
+           AND sender_id = ? AND parent_message_id = ? AND kind = 'question'
+           AND (CASE WHEN json_valid(meta) THEN json_extract(meta, '$.approval') END) IS NULL
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(question.traceId, question.seq, question.senderId, question.parentMessageId) as
+      { seq: number } | undefined;
+    return row?.seq;
+  }
+
+  /** 同一任务的两个提问之间，是否已有回答唤醒了提问者。普通引用或别的任务的回答不算。 */
+  hasInterveningAnswer(question: ChatMessage, nextSeq: number): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM messages a
+           JOIN messages q ON q.id = a.reply_to_message_id
+           JOIN invocations i ON i.message_id = a.id AND i.agent_id = q.sender_id
+           WHERE a.room_id = ? AND a.seq > ? AND a.seq < ? AND a.sender_type = 'human'
+             AND q.kind = 'question' AND q.sender_id = ? AND q.parent_message_id = ? LIMIT 1`,
+        )
+        .get(question.roomId, question.seq, nextSeq, question.senderId, question.parentMessageId),
+    );
+  }
+
   /**
    * 提问的 Agent 收回了这条提问：在元数据里记下原因和时间（正文不动，历史里照样看得到问过什么）。
    * 已经收回的保持第一次的原因，返回 undefined 表示这次没改
