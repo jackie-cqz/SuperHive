@@ -3357,6 +3357,54 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       await helperMcp.client.close();
     });
 
+    it.each(["共同答复", "后续补充"])(
+      "合批提问只关联两条调用都确认的答复（%s）",
+      async (scenario) => {
+        const { alice, helper, helperMcp, ask, read, reply } = await askRoom();
+        try {
+          alice.send({
+            type: "message.send",
+            clientMessageId: "second",
+            content: "@helper 也看一下兼容性",
+          });
+          const next = await helper.next((event) => event.type === "agent.mentioned");
+          if (next.type !== "agent.mentioned") throw new Error("Missing second trigger");
+          const messageId = next.message.id;
+          helper.send({ type: "invocation.report", messageId, status: "running" });
+          await alice.next(
+            (event) =>
+              event.type === "invocation.updated" &&
+              event.invocation.messageId === messageId &&
+              event.invocation.status === "running",
+          );
+          // 合批时提问挂在第二条消息上，最终答复明确回复第一条，Bridge 为两条调用报告同一个结果。
+          const { data } = await ask("要按这个方案推进吗？");
+          const report = await reply("完整方案和兼容性结论");
+          const delivery =
+            scenario === "共同答复" ? report : await reply("不属于合批结果的后续补充");
+          helper.send({
+            type: "invocation.report",
+            messageId,
+            status: "completed",
+            replyMessageId: delivery.id,
+          });
+          await alice.next(
+            (event) =>
+              event.type === "invocation.updated" &&
+              event.invocation.id === data.invocationId &&
+              event.invocation.status === "waiting_human" &&
+              event.invocation.replyMessageId === delivery.id &&
+              Boolean(event.invocation.finishedAt),
+          );
+          const result = await read(data.questionMessageId);
+          if (scenario === "共同答复") expect(result).toMatchObject({ replyMessageId: report.id });
+          else expect(result).not.toHaveProperty("replyMessageId");
+        } finally {
+          await helperMcp.client.close();
+        }
+      },
+    );
+
     it("交付后同一父消息下的补充和重复上报都不能覆盖调研报告", async () => {
       const { helperMcp, ask, read, reply, finish } = await askRoom();
       const { data } = await ask("要开始实施吗？");

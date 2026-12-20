@@ -839,6 +839,10 @@ export const imTexts = {
     zh: "{agent} 收回了这条提问：{reason}",
     en: "{agent} withdrew this question: {reason}",
   },
+  "im.inbound.questionClosed": {
+    zh: "这条提问已结束，回复未提交。如需回答新问题，请直接回复新卡片。",
+    en: "This question is closed. Your reply wasn’t submitted. To answer a new question, reply to its card.",
+  },
   "im.inbound.questionWithdrawn": {
     zh: "{agent} 已经收回 #{seq} 这条提问：{reason}。不用再回答了；还要它做事就直接发一条新消息。",
     en: "{agent} withdrew question #{seq}: {reason}. No answer is needed; send a new message if you still want it to do something.",

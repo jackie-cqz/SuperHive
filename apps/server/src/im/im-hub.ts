@@ -1424,6 +1424,16 @@ export class ImHub {
     }
     // 回提问卡片或同一轮的 Agent 说明时先尝试作答，否则按卡片、简写、当前对话对象派发。
     const quotedAny = this.quotedQuestion(connection, message, files.length ? "" : text);
+    // 明确引用旧题的回答不能再按「最近的提问」猜，否则重试后会替新题作答。
+    if (quotedAny === "closed") {
+      this.reply(
+        connection,
+        message.chatId,
+        this.t(connection, "im.inbound.questionClosed"),
+        message.externalId,
+      );
+      return;
+    }
     // 回的是已经收回的提问（引用了它的卡片，或只回了它的选项字母）：不当回答、也不当新消息发进去，说明已收回
     const withdrawn =
       quotedAny || files.length
@@ -1725,12 +1735,16 @@ export class ImHub {
     connection: StoredConnection,
     message: ImInbound,
     text: string,
-  ): ChatMessage | undefined {
+  ): ChatMessage | "closed" | undefined {
     if (!message.replyToExternalId) return undefined;
     const id = this.deps.store.messageForExternal(connection.id, message.replyToExternalId);
     const quoted = id ? this.deps.getMessage(id) : undefined;
     if (!quoted || quoted.roomId !== connection.roomId || quoted.deletedAt) return undefined;
-    if (quoted.kind === "question") return this.deps.isWaiting(quoted.id) ? quoted : undefined;
+    if (quoted.kind === "question") {
+      if (this.deps.isWaiting(quoted.id)) return quoted;
+      // 收回的卡片由 withdrawnAnswer 给出具体原因。附件和另行指定对象的消息照常路由。
+      return !text || quoted.withdrawn || parseMentions(text).length ? undefined : "closed";
+    }
     if (
       !text ||
       quoted.senderType !== "agent" ||
@@ -1748,9 +1762,16 @@ export class ImHub {
     if (invocation?.status !== "waiting_human" || !invocation.questionMessageId) return undefined;
     const question = this.deps.getMessage(invocation.questionMessageId);
     // 引用普通说明只续接普通问答，不把它当成权限审批。
-    return question?.kind === "question" && !question.approval && this.deps.isWaiting(question.id)
-      ? question
-      : undefined;
+    if (question?.kind !== "question" || question.approval || !this.deps.isWaiting(question.id))
+      return undefined;
+    // 重试沿用原触发消息。旧轮的说明也不能作为新题的答案入口；同毫秒用提问序号兜底。
+    if (
+      invocation.attempts > 1 &&
+      quoted.seq < question.seq &&
+      (!invocation.startedAt || quoted.createdAt <= invocation.startedAt)
+    )
+      return "closed";
+    return question;
   }
 
   /** 没有引用、也没 @ 任何人：会话里最近一条还在等回答的提问 */

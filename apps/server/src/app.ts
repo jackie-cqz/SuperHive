@@ -10409,7 +10409,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           !isCurrentQuestion(question, task)
         )
           return undefined;
-        // replyMessageId 由 Bridge 上报。只认同一 Agent 在同一任务下、提问之后发出的有效答复。
+        // replyMessageId 由 Bridge 上报。只认同一 Agent 在提问之后交付的有效答复。
         // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
         const reply = database.getMessage(task.replyMessageId);
         if (
@@ -10420,9 +10420,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           reply.seq <= question.seq ||
           reply.createdAt > task.finishedAt ||
           reply.senderId !== question.senderId ||
-          reply.parentMessageId !== question.parentMessageId
+          !reply.parentMessageId
         )
           return undefined;
+        // 合批时答复只能挂在一条触发消息下。另一条调用必须在同一会话中也交付了这份答复。
+        if (reply.parentMessageId !== question.parentMessageId) {
+          const parent = database.getInvocationFor(reply.parentMessageId, question.senderId);
+          if (
+            !parent ||
+            parent.roomId !== task.roomId ||
+            parent.laneKey !== task.laneKey ||
+            parent.replyMessageId !== reply.id ||
+            (parent.status !== "completed" && parent.status !== "waiting_human") ||
+            !parent.startedAt ||
+            parent.startedAt > reply.createdAt ||
+            !parent.finishedAt ||
+            parent.finishedAt < reply.createdAt ||
+            database.questionAttempt(question.id) === undefined
+          )
+            return undefined;
+        }
         // 旧版可能在交付的同一毫秒用补充消息覆盖了答复。有更早的候选时无法确定原文，回退到提问。
         if (
           reply.createdAt === task.finishedAt &&

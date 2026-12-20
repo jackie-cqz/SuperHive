@@ -6421,6 +6421,77 @@ describe("IM 推送档位", () => {
     return { ...asked, group, question: question.message, note: posted.message, replyToExternalId };
   }
 
+  it("重试后引用旧提问或旧说明不会替新题作答，引用新卡仍可回答", async () => {
+    const env = await setup({ richCards: true });
+    const { fake, helper, rd, api } = env;
+    const old = await questionWithNote(env, { content: "上一轮的说明" });
+    const messageId = old.trigger.id;
+    try {
+      helper.send({ type: "invocation.report", messageId, status: "completed" });
+      const parked = await rd.next(
+        (event) =>
+          event.type === "invocation.updated" &&
+          event.invocation.messageId === messageId &&
+          event.invocation.status === "waiting_human" &&
+          Boolean(event.invocation.finishedAt),
+      );
+      if (parked.type !== "invocation.updated") throw new Error("Expected waiting task");
+      const invocationId = parked.invocation.id;
+      rd.send({ type: "invocation.cancel", invocationId });
+      await rd.next(
+        (event) =>
+          event.type === "invocation.updated" &&
+          event.invocation.id === invocationId &&
+          event.invocation.status === "cancelled",
+      );
+      rd.send({ type: "invocation.retry", invocationId });
+      await helper.next((event) => event.type === "agent.mentioned" && event.attempt === 2);
+      helper.send({ type: "invocation.report", messageId, status: "running", attempt: 2 });
+      await rd.next(
+        (event) =>
+          event.type === "invocation.updated" &&
+          event.invocation.attempts === 2 &&
+          event.invocation.status === "running",
+      );
+      const result = await old.client.callTool({
+        name: "hive_ask_human",
+        arguments: { question: "新方案要实施吗？", options: ["实施", "暂缓"] },
+      });
+      const { questionMessageId: currentId } = result.structuredContent as {
+        questionMessageId: string;
+      };
+      const card = await until(() =>
+        fake.sent.find((item) => item.rich?.body === "新方案要实施吗？"),
+      );
+      const current = await until(() => fake.sentIds.get(card));
+      for (const [replyToExternalId, text] of [
+        [old.externalId, "A"],
+        [old.externalId, "沿用原方案"],
+        [old.replyToExternalId, "B"],
+      ] as const) {
+        const before = fake.sent.length;
+        fake.emit({ ...old.group, replyToExternalId, text });
+        await until(() =>
+          fake.sent.slice(before).find((item) => item.text.includes("这条提问已结束")),
+        );
+      }
+      const tasks = (await api("GET", "/api/rooms/general/invocations")).body.invocations;
+      expect(tasks).toContainEqual(
+        expect.objectContaining({
+          id: invocationId,
+          status: "waiting_human",
+          questionMessageId: currentId,
+        }),
+      );
+      fake.emit({ ...old.group, replyToExternalId: current, text: "B" });
+      expect(await helper.next((event) => event.type === "agent.mentioned")).toMatchObject({
+        message: { replyToMessageId: currentId, answer: { selected: ["B"] } },
+      });
+    } finally {
+      await old.client.close();
+    }
+  });
+
   it("引用同一轮的进度也算作答；Agent 这一轮已经结束、提问还在等时照样续接", async () => {
     const env = await setup({ richCards: true });
     const { fake, helper, rd, api } = env;
