@@ -16,25 +16,25 @@ function fail(reason: string): never {
 
 // 不向房间转发 git stderr（可能含地址、凭据或路径）。仓库、remote 和命令只取本机配置。
 async function git(cwd: string, args: string[], reason = "请检查本机 Git 仓库和访问权限。") {
-  const env = {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_NO_REPLACE_OBJECTS: "1",
-    GIT_OPTIONAL_LOCKS: "0",
-  };
-  for (const key of [
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_WORK_TREE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  ])
-    Reflect.deleteProperty(env, key);
+  // 与服务端 worktree 一致，避免继承父进程临时指定的仓库、配置或 remote。
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+  env.GIT_TERMINAL_PROMPT = "0";
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_OPTIONAL_LOCKS = "0";
   try {
     const { stdout } = await execute(
       "git",
-      ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", ...args],
+      [
+        "-c",
+        `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "submodule.recurse=false",
+        ...args,
+      ],
       { cwd, env, windowsHide: true, timeout: 25000, maxBuffer: 4 * 1024 * 1024 },
     );
     return stdout.replace(/\n$/, "");

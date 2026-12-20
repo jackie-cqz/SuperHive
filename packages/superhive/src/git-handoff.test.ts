@@ -7,6 +7,7 @@ import { bindGitProject } from "./git-handoff.js";
 
 let root: string;
 afterEach(async () => {
+  vi.unstubAllEnvs();
   if (root) await rm(root, { recursive: true, force: true });
 });
 function git(cwd: string, ...args: string[]) {
@@ -112,6 +113,10 @@ describe("Git handoff with two independent clones", () => {
   it("rejects untrusted refs, missing branches, unrelated SHAs, remote changes and dirty or replaced worktrees", async () => {
     const { a, b, sender, receiver } = await clones();
     const task = await sender.publish(a, "task");
+    // 子进程不能继承外层 git -c 注入的 remote 配置。
+    vi.stubEnv("GIT_CONFIG_COUNT", "1");
+    vi.stubEnv("GIT_CONFIG_KEY_0", "remote.origin.url");
+    vi.stubEnv("GIT_CONFIG_VALUE_0", a);
     const client = await receiver();
     for (const bad of [
       { project: "other" },
@@ -134,6 +139,7 @@ describe("Git handoff with two independent clones", () => {
     await symlink(a, directory, "junction");
     await expect(client.checkout(task, "id")).rejects.toThrow(/替换/);
     await expect(sender.publish(b, "wrong")).rejects.toThrow(/授权不符/);
+    vi.unstubAllEnvs();
     git(b, "remote", "set-url", "origin", a);
     await expect(client.checkout(task, "other")).rejects.toThrow(/授权不符/);
     await expect(receiver()).rejects.toThrow(/授权不符/);

@@ -2684,6 +2684,29 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       ).toMatchObject({ gitHead: gitHandoff.sha, attempts: 2 });
     });
 
+    it("shares a pending Git publication across simultaneous retries of the same delegation", async () => {
+      const { planner, worker, invoke } = await delegationRoom(undefined, undefined, "demo");
+      const args = { agent: "worker", task: "test", gitProject: "demo", clientMessageId: "shared" };
+      const first = invoke(args);
+      const request = await planner.next((e) => e.type === "git.publish");
+      if (request.type !== "git.publish") throw new Error("expected git.publish");
+      const retry = invoke(args);
+      expect((await invoke({ ...args, gitProject: undefined })).result.isError).toBe(true);
+      await expect(planner.next((e) => e.type === "git.publish", 150)).rejects.toThrow();
+      const handoff = {
+        project: "demo",
+        sha: "a".repeat(40),
+        branch: "hive/demo/" + "b".repeat(32),
+        excluded: 0,
+      };
+      planner.send({ type: "git.published", requestId: request.requestId, handoff });
+      const [a, b] = await Promise.all([first, retry]);
+      expect(a.data.invocationId).toBeTruthy();
+      expect(b.data.invocationId).toBe(a.data.invocationId);
+      await worker.next((e) => e.type === "agent.mentioned");
+      expect(worker.drain((e) => e.type === "agent.mentioned")).toHaveLength(0);
+    });
+
     it("never dispatches an ordinary task after Git publication fails", async () => {
       const { planner, worker, invoke } = await delegationRoom(undefined, undefined, "demo");
       const pending = invoke({ agent: "worker", task: "test", gitProject: "demo" });

@@ -7609,6 +7609,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
   }
 
+  // 发布要等待本机 Git 和用户确认。消息尚未落库时，同一个幂等键也只能发起一次发布。
+  const pendingGitDelegations = new Map<
+    string,
+    { signature: string; result: ReturnType<typeof delegate> }
+  >();
+  async function invokeOnce(requester: Participant, input: Parameters<typeof delegate>[1]) {
+    const key = JSON.stringify([requester.id, input.clientMessageId]);
+    const pending = pendingGitDelegations.get(key);
+    if (!input.gitProject && !pending) return delegate(requester, input);
+    const signature = JSON.stringify([input.gitProject, input.agent, input.task]);
+    if (pending) {
+      if (pending.signature !== signature)
+        throw new HiveError("GIT_HANDOFF_CONFLICT", "此幂等键正在用于另一项委派。");
+      return pending.result;
+    }
+    const result = delegate(requester, input);
+    pendingGitDelegations.set(key, { signature, result });
+    try {
+      return await result;
+    } finally {
+      pendingGitDelegations.delete(key);
+    }
+  }
+
   /**
    * hive_invoke：以当前执行中的调用为上游发出委派消息，并为被委派方的调用登记待回执。
    * 委派消息不推进调用方自己的调用——它只是中间动作，最终答复仍由调用方给出。
@@ -7693,6 +7717,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         onlineAgent(requester.roomId, requester.username) !== sender
       )
         throw new HiveError("GIT_DISCONNECTED", "交接期间任务或连接已变更，请重新委派。");
+      if (database.findMessageByClientId(requester.id, input.clientMessageId))
+        throw new HiveError("GIT_HANDOFF_CONFLICT", "发布期间此幂等键已用于其他消息。");
       gitHandoff = result.handoff;
     }
     const name = target.username.toLocaleLowerCase();
@@ -10472,7 +10498,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       takeInbox: () => takeInbox(participant),
       markRead: (seq) =>
         inboxCursors.set(participant.id, Math.max(inboxCursors.get(participant.id) ?? 0, seq)),
-      invoke: (input) => delegate(participant, input),
+      invoke: (input) => invokeOnce(participant, input),
       askHuman: (input) => askHuman(participant, input),
       withdrawQuestion: (input) => withdrawQuestion(participant, input),
       now: clock,
