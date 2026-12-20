@@ -61,6 +61,8 @@ import {
 import { fetchRooms } from "./room-client.js";
 import { runningCodeVersion } from "./code-version.js";
 import { MAX_AGENT_IDENTITY_LENGTH, type RoomSummary } from "./hive-protocol.js";
+import { createInterface } from "node:readline/promises";
+import { bindGitProject } from "./git-handoff.js";
 import { allowedWorkspaceRoots, resolveRoomWorkspace } from "./workspace.js";
 import {
   EchoResponder,
@@ -115,6 +117,9 @@ SuperHive Agent
   --room-persona ID:BASE64URL    接入向导生成的单个房间的角色描述
   --background      在后台运行：关掉终端也在线，日志写到 ~/.superhive/remote-joins/。
                     用 hive agents 查看、hive leave NAME 让它离线
+  --git-project ID  可选 Git 交接项目名（须明确 --room、--cwd、--git-remote 和写入权限）
+  --git-remote NAME 只使用本机仓库中此 remote 的凭据和地址
+  --git-push        授权自动推送已提交的版本到专属任务分支（默认先在本机询问）
   --allow-root PATH 允许跟随房间工作区切换到的目录（可重复）；默认只有 --cwd 及其上一级
   --trust-room-workspace
                     房间工作区一律跟随（由本机 Hive Server 拉起的 Agent 使用：
@@ -256,6 +261,9 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       persona: { type: "string" },
       "room-persona": { type: "string" },
       cwd: { type: "string" },
+      "git-project": { type: "string" },
+      "git-remote": { type: "string" },
+      "git-push": { type: "boolean" },
       "allow-root": { type: "string", multiple: true },
       "trust-room-workspace": { type: "boolean", default: false },
       "state-dir": { type: "string" },
@@ -372,6 +380,46 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     : agentWorkspaceDir(stateDir, { serverUrl, username, provider });
   if (!existsSync(cwd) || !statSync(cwd).isDirectory())
     throw new Error(`cwd 不是可访问的目录：${cwd}`);
+  const project = parsed.values["git-project"];
+  const remoteName = parsed.values["git-remote"];
+  let gitProject: Awaited<ReturnType<typeof bindGitProject>> | undefined;
+  if (project !== undefined || remoteName !== undefined || parsed.values["git-push"]) {
+    if (
+      !project ||
+      !remoteName ||
+      !roomId ||
+      !parsed.values.cwd ||
+      access === "read-only" ||
+      parsed.values["trust-room-workspace"]
+    )
+      throw new Error(
+        "Git 交接须明确 --git-project、--git-remote、--room、--cwd 和写入权限，且不能跟随房间切换目录。",
+      );
+    gitProject = await bindGitProject({
+      project,
+      remote: remoteName,
+      cwd,
+      stateDir,
+      identity: JSON.stringify([serverUrl, roomId, username]),
+      push: !!parsed.values["git-push"],
+      warn: (paths) =>
+        console.warn("[hive] Git 交接不会同步这些未提交文件：", JSON.stringify(paths)),
+      async confirm(branch, sha) {
+        if (!process.stdin.isTTY) return false;
+        const terminal = createInterface({ input: process.stdin, output: process.stderr });
+        try {
+          const reply = await terminal
+            .question(`[hive] 允许将 ${sha} 推送到 ${remoteName}/${branch}？[y/N] `, {
+              signal: AbortSignal.timeout(30000),
+            })
+            .catch(() => "");
+          return /^y(es)?$/i.test(reply.trim());
+        } finally {
+          terminal.close();
+        }
+      },
+    });
+  }
   const defaultPersonas: Record<AgentProvider, string> = {
     codex: "通用协作 Agent",
     claude: "通用协作 Agent",
@@ -726,7 +774,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   function buildStack(room: RoomSummary, hooks?: Partial<StackHooks>): AgentBridge {
     const stackRoomId = room.id;
     const workspace = resolveRoomWorkspace({
-      roomWorkspace: room.workspace,
+      roomWorkspace: gitProject ? undefined : room.workspace,
       defaultCwd: cwd,
       allowedRoots,
       access,
@@ -808,23 +856,31 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         ...(process.env.HIVE_SUPERVISOR_PID ? { onShutdown: () => shutdownOnRequest() } : {}),
         ...(settingsFile ? { settingsFile } : {}),
         ...(remote ? { remote } : {}),
-        ...(settingsFile &&
-        process.env.HIVE_SUPERVISOR_PID &&
-        parsed.values["trust-room-workspace"] === true &&
-        access !== "read-only"
+        ...(gitProject
           ? {
+              gitProject,
               taskWorkspace: {
-                resolve: (messageId: string, onNotice?: TaskWorkspaceNoticeSink) =>
-                  resolveTaskWorkspace(hive, messageId, undefined, onNotice),
-                resolveMany: (
-                  messageIds: string[],
-                  onNotice?: TaskWorkspaceNoticeSink,
-                  options?: TaskWorkspaceLookupOptions,
-                ) => resolveTaskWorkspaces(hive, messageIds, undefined, onNotice, options),
+                resolve: async () => undefined,
                 responder: (directory: string) => buildResponder(hive, directory),
               },
             }
-          : {}),
+          : settingsFile &&
+              process.env.HIVE_SUPERVISOR_PID &&
+              parsed.values["trust-room-workspace"] === true &&
+              access !== "read-only"
+            ? {
+                taskWorkspace: {
+                  resolve: (messageId: string, onNotice?: TaskWorkspaceNoticeSink) =>
+                    resolveTaskWorkspace(hive, messageId, undefined, onNotice),
+                  resolveMany: (
+                    messageIds: string[],
+                    onNotice?: TaskWorkspaceNoticeSink,
+                    options?: TaskWorkspaceLookupOptions,
+                  ) => resolveTaskWorkspaces(hive, messageIds, undefined, onNotice, options),
+                  responder: (directory: string) => buildResponder(hive, directory),
+                },
+              }
+            : {}),
       },
       store,
       buildResponder(hive, workspace.cwd),

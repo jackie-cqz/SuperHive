@@ -404,6 +404,18 @@ export const uploadedAttachmentSchema = attachmentSchema.extend({
 /** 一条消息正文的通用约束；带附件的消息允许正文为空，见 message.send */
 export const messageContentSchema = z.string().trim().min(1).max(LIMITS.maxMessageLength);
 
+export const gitProjectSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,40}$/);
+const gitShaSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+export const gitHandoffSchema = z
+  .object({
+    project: gitProjectSchema,
+    branch: z.string().regex(/^hive\/[a-zA-Z0-9_-]{1,40}\/[a-f0-9]{32}$/),
+    sha: gitShaSchema,
+    excluded: z.number().int().nonnegative(),
+  })
+  .strict()
+  .refine((value) => value.branch.startsWith(`hive/${value.project}/`));
+
 export const todoHandoffSchema = z.object({
   todoId: z.string().uuid(),
   notes: z.string().max(LIMITS.maxTodoNoteLength),
@@ -462,6 +474,7 @@ export const chatMessageSchema = z.object({
    * 收回只能是提问者本人，所以不另记是谁
    */
   withdrawn: questionWithdrawalSchema.optional(),
+  gitHandoff: gitHandoffSchema.optional(),
   todoHandoff: todoHandoffSchema.optional(),
   /** 经飞书、微信等外部 IM 发来的消息 */
   via: messageViaSchema.optional(),
@@ -498,6 +511,8 @@ export const participantJoinEventSchema = z.object({
    * Server 只给声明了的 Bridge 推对应的消息，网页据此说清「这个 Agent 的 Bridge 是旧版」
    */
   features: z.array(z.string().max(40)).max(20).optional().catch(undefined),
+  /** 本机授权的项目标识。仓库路径、remote 和推送权限由 Bridge 保管。 */
+  gitProject: gitProjectSchema.optional(),
   /** Bridge 重连时核对上次已发出、但没收到确认的额度查询。 */
   pendingQuotaRequestId: z.string().uuid().optional().catch(undefined),
   /**
@@ -881,6 +896,8 @@ export type UsageSummary = z.infer<typeof usageSummarySchema>;
 export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 
 export const invocationSchema = z.object({
+  gitHandoff: gitHandoffSchema.optional(),
+  gitHead: gitShaSchema.optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   messageId: z.string().uuid(),
@@ -1305,6 +1322,7 @@ export const agentToolsEventSchema = z.object({
 
 export const invocationReportEventSchema = z.object({
   type: z.literal("invocation.report"),
+  gitHead: gitShaSchema.optional(),
   messageId: z.string().uuid(),
   /** 派发时的 Invocation.attempts。人点重试后消息 ID 不变，旧轮只能补账。 */
   attempt: z.number().int().positive().optional(),
@@ -1405,6 +1423,12 @@ export const clientEventSchema = z.discriminatedUnion("type", [
   agentSessionEventSchema,
   agentToolsEventSchema,
   z.object({ type: z.literal("agent.quota"), quota: agentQuotaSchema }),
+  z.object({
+    type: z.literal("git.published"),
+    requestId: z.string().uuid(),
+    handoff: gitHandoffSchema.optional(),
+    error: z.string().max(300).optional(),
+  }),
   z.object({ type: z.literal("quota.refresh"), agentId: z.string().uuid() }),
   // 未读到额度时只回 requestId，不传账号、原始响应或错误。
   z.object({
@@ -1918,6 +1942,13 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   agentSettingsEventSchema,
   agentModelsRequestEventSchema,
   agentNewSessionRequestEventSchema,
+  z.object({
+    type: z.literal("git.publish"),
+    requestId: z.string().uuid(),
+    messageId: z.string().uuid(),
+    project: gitProjectSchema,
+    taskId: z.string().min(1).max(100),
+  }),
   z.object({ type: z.literal("agent.quota.refresh"), requestId: z.string().uuid() }),
   // 只确认服务端实际采用的结果，Bridge 据此更新断线后要补报的读数。
   z.object({ type: z.literal("agent.quota.accepted"), requestId: z.string().uuid() }),
