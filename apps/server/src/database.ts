@@ -442,6 +442,8 @@ export type CreateMessageInput = {
   kind?: NonNullable<ChatMessage["kind"]>;
   /** 带选项的提问的题目定义 */
   question?: QuestionSpec;
+  /** 提问所属的执行轮次。只存入服务端元数据，不随消息下发 */
+  questionAttempt?: number;
   /** 权限申请（kind=question 时） */
   approval?: ApprovalRef;
   /** 点选提交的答案（由服务端校验后生成） */
@@ -2204,6 +2206,17 @@ export class HiveDatabase {
     return row ? mapMessage(row) : undefined;
   }
 
+  /** 旧版本没有记录提问轮次。 */
+  questionAttempt(id: string): number | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT CASE WHEN json_valid(meta) THEN json_extract(meta, '$.questionAttempt') END AS attempt
+           FROM messages WHERE id = ? AND kind = 'question'`,
+      )
+      .get(id) as { attempt: number | null } | undefined;
+    return row?.attempt ?? undefined;
+  }
+
   /**
    * 提问的 Agent 收回了这条提问：在元数据里记下原因和时间（正文不动，历史里照样看得到问过什么）。
    * 已经收回的保持第一次的原因，返回 undefined 表示这次没改
@@ -2346,6 +2359,7 @@ export class HiveDatabase {
           createdAt,
           input.kind ?? null,
           input.question ||
+            input.questionAttempt ||
             input.answer ||
             input.approval ||
             input.via ||
@@ -2360,6 +2374,7 @@ export class HiveDatabase {
                 ...(input.todoHandoff ? { todoHandoff: input.todoHandoff } : {}),
                 ...(input.text ? { text: input.text } : {}),
                 ...(input.question ? { question: input.question } : {}),
+                ...(input.questionAttempt ? { questionAttempt: input.questionAttempt } : {}),
                 ...(input.approval ? { approval: input.approval } : {}),
                 ...(input.answer ? { answer: input.answer } : {}),
                 ...(input.via ? { via: input.via } : {}),

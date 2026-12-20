@@ -3934,7 +3934,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (isTerminal(invocation)) return true;
     // 提过问的调用等人回答才算结束；这一轮的回复只记下来，不把它推进到完成
     if (invocation.status === "waiting_human") {
-      emitInvocation(database.updateInvocation(invocation.id, { replyMessageId: reply.id }));
+      // Bridge 已经交付后，同一父消息下的补充照常发出，不再覆盖正式答复。
+      if (!invocation.finishedAt) {
+        emitInvocation(database.updateInvocation(invocation.id, { replyMessageId: reply.id }));
+      }
       return true;
     }
     // 有 Bridge 在执行这一轮（报过执行中、在发心跳）：Agent 用工具中途发的消息只是进度，不结束这一轮；
@@ -3982,7 +3985,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       relay?: boolean;
     } = {},
   ) {
-    rejectAnswerToWithdrawn(participant, input);
+    const answered = answeredQuestion(participant, input);
     const result = database.createMessage(participant, input);
     if (!result.created) return result;
     const message = result.message;
@@ -4063,7 +4066,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }
     // 人回复了 Agent 的提问：结束等待中的调用，并用这条回答重新唤醒提问的 Agent（不必再 @ 它）
-    const answered = participant.type === "human" ? answeredQuestion(message) : undefined;
     const targets = [...message.mentions];
     // 访客（及其 Agent）发出的 @：房主的 Agent 可能有本机完全权限，未获授权时等房主批准
     const senderGuest = options.receipt ? undefined : guestSessionOf(participant);
@@ -4441,25 +4443,39 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     );
   }
 
-  /** 这条消息回复的是 Agent 的提问且该调用仍在等人回答时，返回那个等待中的调用 */
-  function answeredQuestion(message: ChatMessage): Invocation | undefined {
-    if (!message.replyToMessageId) return undefined;
-    const invocation = waitingForQuestion(message.replyToMessageId);
-    return invocation && invocation.roomId === message.roomId ? invocation : undefined;
+  /** 重试沿用同一条调用和触发消息，同一轮又可能有多个问题，不能只认最新一条。 */
+  function sameQuestionAttempt(question: ChatMessage, invocation: Invocation): boolean {
+    if (invocation.attempts === 1) return true;
+    const attempt = database.questionAttempt(question.id);
+    // 升级前已经在等回答的提问没有轮次，沿用原先的开始时间判定。
+    return attempt !== undefined
+      ? attempt === invocation.attempts
+      : Boolean(invocation.startedAt && question.createdAt >= invocation.startedAt);
   }
 
-  function waitingForQuestion(questionId: string): Invocation | undefined {
-    const question = database.getMessage(questionId);
+  function waitingForQuestion(
+    question: ChatMessage | undefined,
+    intent: "lookup" | "answer" = "lookup",
+  ): Invocation | undefined {
     if (
       !question ||
       question.kind !== "question" ||
       question.deletedAt ||
-      question.withdrawn ||
+      question.approval ||
       !question.parentMessageId
     ) {
       return undefined;
     }
+    if (question.withdrawn) {
+      if (intent === "answer") throw withdrawnQuestionError(question);
+      return undefined;
+    }
     const invocation = database.getInvocationFor(question.parentMessageId, question.senderId);
+    if (invocation && !sameQuestionAttempt(question, invocation)) {
+      if (intent === "answer")
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      return undefined;
+    }
     return invocation?.status === "waiting_human" ? invocation : undefined;
   }
 
@@ -4486,7 +4502,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     if (question.withdrawn) throw withdrawnQuestionError(question);
     const approval = approvalByQuestion.get(question.id);
-    if (!waitingForQuestion(question.id) && !approval) {
+    if (!waitingForQuestion(question) && !approval) {
       throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
     }
     if (approval) {
@@ -4601,7 +4617,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         agent: agent.username,
       }),
     });
-    const { message } = createAndDispatchMessage(
+    const { message, created } = createAndDispatchMessage(
       agent,
       {
         // 问题里的 @ 换成全角：提问只发给人，不能借机唤醒其他 Agent
@@ -4611,10 +4627,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         clientMessageId: input.clientMessageId,
         parentMessageId: parent.id,
         kind: "question",
+        questionAttempt: invocation.attempts,
         ...(spec ? { question: spec } : {}),
       },
       { inferredParent: true },
     );
+    // 同一请求重发只返回原卡，不改变当前入口，也不能把已经结束的旧卡重新挂上来。
+    if (!created) {
+      if (waitingForQuestion(message)?.id !== invocation.id) {
+        throw new HiveError("QUESTION_CLOSED", serverText("error.question.closed"));
+      }
+      return { invocation, message };
+    }
     const updated = emitInvocation(
       database.updateInvocation(invocation.id, {
         status: "waiting_human",
@@ -4640,20 +4664,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     );
   }
 
-  /** 人发的这条是回复某条已收回的提问（网页「回答」、IM 引用作答都带 replyToMessageId） */
-  function rejectAnswerToWithdrawn(participant: Participant, input: CreateMessageInput): void {
+  /** 写入前检查手打、点选及 IM 的回复。迟到的回答也不能作为普通消息唤醒 Agent。 */
+  function answeredQuestion(
+    participant: Participant,
+    input: CreateMessageInput,
+  ): Invocation | undefined {
     if (participant.type !== "human" || !input.replyToMessageId) return;
     // 同一 clientMessageId 的重试：收回之前已经发出去的那条照旧返回
     if (database.findMessageByClientId(participant.id, input.clientMessageId)) return;
     const question = database.getMessage(input.replyToMessageId);
-    if (
-      question?.kind === "question" &&
-      question.withdrawn &&
-      !question.deletedAt &&
-      question.roomId === participant.roomId
-    ) {
-      throw withdrawnQuestionError(question);
-    }
+    if (question?.roomId === participant.roomId) return waitingForQuestion(question, "answer");
   }
 
   /**
@@ -4684,7 +4704,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     // 重复收回（重试、换个说法再调一次）：保持第一次的原因
     if (question.withdrawn) return { question, already: true };
-    const waiting = waitingForQuestion(question.id);
+    const waiting = waitingForQuestion(question);
     if (!waiting || !question.parentMessageId) {
       throw new HiveError("QUESTION_CLOSED", serverText("error.question.withdrawClosed"));
     }
@@ -4703,14 +4723,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     broadcast(agent.roomId, { type: "message.updated", message: updated });
     imHub.onQuestionClosed(updated);
     // 同一次调用里还有别的提问在等（同一轮问了两个）：调用接着等它们，「等你回答」的入口指到还在等的最新一条
-    const others = database.questionsFor(question.parentMessageId, agent.id).filter(
-      (item) =>
-        item.id !== question.id &&
-        !item.withdrawn &&
-        !item.approval &&
-        // 重试之前那次提的问题不算：那一次已经结束了
-        (!waiting.startedAt || item.createdAt >= waiting.startedAt),
-    );
+    const others = database
+      .questionsFor(question.parentMessageId, agent.id)
+      .filter(
+        (item) =>
+          item.id !== question.id &&
+          !item.withdrawn &&
+          !item.approval &&
+          sameQuestionAttempt(item, waiting),
+      );
     const latest = others.at(-1);
     const detail = serverText("invocation.questionWithdrawn", { name: agent.username, reason });
     const invocation = latest
@@ -6909,6 +6930,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       progress: null,
       runtime: null,
       replyMessageId: null,
+      questionMessageId: null,
+      questionSeq: null,
       receivedAt: null,
       startedAt: null,
       finishedAt: null,
@@ -7268,6 +7291,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         broadcast(agent.roomId, { type: "presence.changed", participant: withAccess(agent) });
       }
     }
+    // 这一轮已交付，等人回答期间重连补报仍确认收到，但不能再改写答复或结束等待。
+    if (invocation.status === "waiting_human" && invocation.finishedAt) return;
     const now = new Date().toISOString();
     // 已经停下的（比如 Agent 不在线时取消了排队），它却说收到了、开工了：手上其实有这条，请它停下
     if (
@@ -7912,7 +7937,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       };
     },
     isWaiting: (questionId) =>
-      Boolean(waitingForQuestion(questionId) || approvalByQuestion.has(questionId)),
+      Boolean(
+        waitingForQuestion(database.getMessage(questionId)) || approvalByQuestion.has(questionId),
+      ),
     webUrl: (roomId, query) => {
       const base = webBase();
       const search = new URLSearchParams(query).toString();
@@ -10259,7 +10286,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       questionReplyId: (question) => {
         if (!question.parentMessageId || question.withdrawn) return undefined;
         const task = database.getInvocationFor(question.parentMessageId, question.senderId);
-        if (task?.questionMessageId !== question.id || !task.finishedAt || !task.replyMessageId)
+        if (
+          task?.questionMessageId !== question.id ||
+          !task.finishedAt ||
+          !task.replyMessageId ||
+          !sameQuestionAttempt(question, task)
+        )
           return undefined;
         // replyMessageId 由 Bridge 上报。只认同一 Agent 在同一任务下、提问之后发出的有效答复。
         // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
@@ -10269,6 +10301,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           !reply.kind &&
           reply.roomId === question.roomId &&
           reply.seq > question.seq &&
+          // 升级前已经被后续消息覆盖的引用无法还原，不能把交付后的补充当成原报告。
+          reply.createdAt <= task.finishedAt &&
           reply.senderId === question.senderId &&
           reply.parentMessageId === question.parentMessageId
           ? reply.id
