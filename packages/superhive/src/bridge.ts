@@ -2581,7 +2581,7 @@ export class AgentBridge {
         handoff = reply.text;
       }
 
-      const resolved = resolveReplyText(reply.text);
+      const resolved = resolveReplyText(reply.text, this.options.provider);
       const directive = parseAttachmentDirective(resolved.silent ? "" : resolved.text);
       let content = directive.text;
       // 结尾留着写错的附件标记：标记不当成正文发，写明附件没发出
@@ -2615,7 +2615,7 @@ export class AgentBridge {
           message.kind !== "notice",
       );
       // 这一轮用 hive_message_send 发过消息，最终回复仍要照常代发：工具发的往往只是中途的进度（「收到，开始做」），
-      // 只有最终输出为 NO_REPLY、和已发的内容相同，或只是一句「已发送」时，才把工具发的那条当作这一轮的回复
+      // 只有最终输出为静默标记、和已发的内容相同，或只是一句「已发送」时，才把工具发的那条当作这一轮的回复
       const sentWithHiveTool =
         toolMessages.length > 0 &&
         (resolved.silent ||
@@ -3231,6 +3231,7 @@ export class AgentBridge {
   /** 按当前的服务器规则、工作目录和主 Agent 拼出系统规则 */
   private rebuildInstructions(): void {
     this.instructions = buildDeveloperInstructions({
+      provider: this.options.provider,
       agentName: this.options.username,
       persona: this.persona,
       serverRules: this.serverRules,
@@ -3647,6 +3648,7 @@ export class AgentBridge {
       this.state.instructionsDigest !== this.instructionsDigest(instructions) &&
       RESUMED_SYSTEM_PROMPT_PROVIDERS.has(this.options.provider);
     const prompt = buildMentionPrompt({
+      provider: this.options.provider,
       messages: context,
       triggers,
       receiptResults,

@@ -9,6 +9,19 @@ describe("resolveReplyText", () => {
     },
   );
 
+  it("recognizes the Hermes marker only for Hermes and still handles old sessions", () => {
+    expect(resolveReplyText("HIVE_SILENT", "hermes")).toEqual({ silent: true });
+    expect(resolveReplyText("NO_REPLY", "hermes")).toEqual({ silent: true });
+    expect(resolveReplyText("完成。\nHIVE_SILENT", "hermes")).toEqual({
+      silent: false,
+      text: "完成。",
+    });
+    expect(resolveReplyText("HIVE_SILENT", "mcode")).toEqual({
+      silent: false,
+      text: "HIVE_SILENT",
+    });
+  });
+
   it("keeps the visible text when the token is mixed in", () => {
     expect(resolveReplyText("结论和 #127 一致。\n\nNO_REPLY")).toEqual({
       silent: false,

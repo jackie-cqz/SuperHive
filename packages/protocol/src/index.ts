@@ -2528,10 +2528,17 @@ export const localAgentProviderSchema = z.enum([
   "dsh",
   "qwen",
   "codebuddy",
+  "mcode",
+  "hermes",
   "kiro",
   "picli",
   "bee",
 ]);
+/** 这两种运行时有可以跳过 ACP 审批的写入或终端工具。 */
+export function supportsReadOnlyAccess(provider: string): boolean {
+  return provider !== "mcode" && provider !== "hermes";
+}
+
 export const localAgentAccessSchema = z.enum(["read-only", "workspace", "full"]);
 export const localAgentStatusSchema = z.enum([
   "starting",

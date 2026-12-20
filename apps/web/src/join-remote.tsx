@@ -14,7 +14,11 @@
  *   对方核对配对码批准后，链接和名字自动填好，接着走上面的一个面板加入。
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { LocalAgent, NearbyOutgoingKnock } from "@superhive/protocol";
+import {
+  supportsReadOnlyAccess,
+  type LocalAgent,
+  type NearbyOutgoingKnock,
+} from "@superhive/protocol";
 import { t } from "./i18n";
 import { Button, IconButton } from "./button";
 import { Icon } from "./app-icons";
@@ -194,7 +198,8 @@ function useAgentChoices(local: LocalAgentsState, active = true): SelectOption[]
       group: t("沿用本机 Agent 的设置"),
     }));
     const runtimes: SelectOption[] = (local.providers ?? [])
-      .filter((provider) => provider.installed)
+      // 直接用运行时只授予只读权限。可写运行时必须先选好本机 Agent 的工作目录和权限。
+      .filter((provider) => provider.installed && supportsReadOnlyAccess(provider.provider))
       .map((provider) => ({
         value: `${RUNTIME_PREFIX}${provider.provider}`,
         label: agentProviderLabel(provider.provider),

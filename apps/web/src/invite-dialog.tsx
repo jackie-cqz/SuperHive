@@ -10,7 +10,7 @@ import {
 import { trapTab } from "./app-dialog";
 import { returnFocus } from "./focus-return";
 import { confirmAction } from "./confirm-dialog";
-import type { Invite, Participant } from "@superhive/protocol";
+import { supportsReadOnlyAccess, type Invite, type Participant } from "@superhive/protocol";
 import {
   DURATION_PRESETS,
   createGuestAgent,
@@ -29,6 +29,7 @@ import { agentProviderLabel, guestAgentCommand, selectableAgentProviders } from 
 import { agentNameFor, type SelectableAgentProvider } from "./agent-name";
 import { localized, t } from "./i18n";
 import { Button, IconButton, buttonClass } from "./button";
+import { Checkbox } from "./checkbox";
 import { Input } from "./input";
 import { Select } from "./select";
 import { LanShareNote } from "./host-settings";
@@ -973,7 +974,10 @@ export function GuestAgentDialog({
   const [baseCommand, setBaseCommand] = useState<string>();
   const [copied, setCopied] = useState(false);
   // 服务端给的命令没有运行时和后台参数：在这里补上。--background 让它关掉终端也在线
-  const command = baseCommand && guestAgentCommand(baseCommand, provider);
+  const [allowWorkspace, setAllowWorkspace] = useState(false);
+  const needsWorkspace = !supportsReadOnlyAccess(provider);
+  const blocked = needsWorkspace && !allowWorkspace;
+  const command = baseCommand && guestAgentCommand(baseCommand, provider, allowWorkspace);
   const target = command ? parseJoinInput(command) : undefined;
   return (
     <div className="room-dialog-layer">
@@ -996,6 +1000,7 @@ export function GuestAgentDialog({
           className="room-dialog-body"
           onSubmit={(event) => {
             event.preventDefault();
+            if (blocked) return;
             if (command) {
               onClose();
               return;
@@ -1020,7 +1025,7 @@ export function GuestAgentDialog({
               spellCheck={false}
               placeholder={t("例如 alice-claude")}
               // 命令里已经是这个名字了：要换名字就关掉重新生成
-              disabled={Boolean(command)}
+              disabled={Boolean(baseCommand)}
               onChange={(event) => {
                 setTypedName(event.target.value);
                 setError(undefined);
@@ -1043,6 +1048,7 @@ export function GuestAgentDialog({
                 label: agentProviderLabel(value),
               }))}
               onChange={(next) => {
+                setAllowWorkspace(false);
                 setProvider(next);
                 setCopied(false);
               }}
@@ -1052,6 +1058,20 @@ export function GuestAgentDialog({
             <p className="room-dialog-error" role="alert">
               {error}
             </p>
+          )}
+          {needsWorkspace && (
+            <label className="join-remote-check">
+              <Checkbox
+                checked={allowWorkspace}
+                onChange={(event) => {
+                  setAllowWorkspace(event.target.checked);
+                  setCopied(false);
+                }}
+              />
+              {t(
+                "以工作区权限接入。请在可信的项目目录运行命令，Agent 能改文件，终端命令也能访问目录外的文件。",
+              )}
+            </label>
           )}
           {command && (
             <div className="invite-created" role="status">
@@ -1095,7 +1115,7 @@ export function GuestAgentDialog({
             ) : (
               <>
                 <Button onClick={onClose}>{t("取消")}</Button>
-                <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
+                <Button type="submit" variant="primary" disabled={busy || blocked || !name.trim()}>
                   {busy ? t("正在生成…") : t("生成接入命令")}
                 </Button>
               </>
