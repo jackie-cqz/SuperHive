@@ -10256,6 +10256,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         }
         return message;
       },
+      questionReplyId: (question) => {
+        if (!question.parentMessageId || question.withdrawn) return undefined;
+        const task = database.getInvocationFor(question.parentMessageId, question.senderId);
+        if (task?.questionMessageId !== question.id || !task.finishedAt || !task.replyMessageId)
+          return undefined;
+        // replyMessageId 由 Bridge 上报。只认同一 Agent 在同一任务下、提问之后发出的有效答复。
+        // 提问已按当前房间和话题校验过，同房间里更晚的答复也在当前话题。
+        const reply = database.getMessage(task.replyMessageId);
+        return reply &&
+          !reply.deletedAt &&
+          !reply.kind &&
+          reply.roomId === question.roomId &&
+          reply.seq > question.seq &&
+          reply.senderId === question.senderId &&
+          reply.parentMessageId === question.parentMessageId
+          ? reply.id
+          : undefined;
+      },
       listMembers: () => participantsOf(participant.roomId),
       sendMessage: async ({ progress, toImGroup, attachmentIds, ...input }) => {
         // 发进群：先核对是房主本人发起的任务、房间有现在能发的群，不行就整条都不发（房间里也不出现）

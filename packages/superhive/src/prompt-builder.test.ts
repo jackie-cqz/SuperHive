@@ -335,6 +335,23 @@ describe("buildDeveloperInstructions", () => {
     expect(rules).toContain("马上用 hive_question_withdraw 收回并写明原因");
   });
 
+  it("接旧服务端也能区分调研后的启动决定、授权内执行和受托调研", () => {
+    const rules = buildDeveloperInstructions({
+      agentName: "helper",
+      persona: "协作 Agent",
+      serverRules: "",
+    });
+    const rule = rules.split("\n").find((line) => line.includes("是否实施"));
+    expect(rule).toContain("hive_ask_human");
+    expect(rule).toContain("options");
+    expect(rule).toContain("只记待办");
+    expect(rule).toContain("子任务");
+    expect(rule).toContain("最先被点名的在线 Agent");
+    expect(rule).toContain("已授权");
+    expect(rule).toContain("普通咨询");
+    expect(rule).toContain("调研结论和依据");
+  });
+
   describe("代码改动交给谁 review", () => {
     const base = { agentName: "agent-a", persona: "协作 Agent", serverRules: "server rules" };
     const viaInvoke = "别的 Agent 用 hive_invoke 派给你的，本轮结束会自动回执给它，由它 review。";

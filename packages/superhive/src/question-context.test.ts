@@ -120,6 +120,44 @@ describe("回答对应的提问", () => {
     expect(prompt).toContain("（选了 B：换一台云机）");
   });
 
+  it("隔几百条消息才决定是否实施时，能按原提问找回任务和随后给出的调研结论", async () => {
+    const picked = {
+      ...answer,
+      content: "选择 B：只记待办",
+      answer: { questionMessageId: question.id, questionSeq: question.seq, selected: ["B"] },
+    };
+    const research = {
+      ...question,
+      content: "提案需要共享记录。是否开始实施？",
+      question: {
+        options: [
+          { key: "A", label: "让 Agent 补共享记录" },
+          { key: "B", label: "只记待办" },
+        ],
+        multiple: false,
+      },
+    };
+    const answered = await loadAnsweredQuestions(
+      [picked],
+      [unrelated],
+      vi.fn().mockResolvedValue(research),
+      vi.fn(),
+    );
+    for (const prompt of [
+      buildMentionPrompt({
+        messages: [unrelated],
+        triggers: [picked],
+        answeredQuestions: answered,
+      }),
+      buildSteerPrompt(picked, undefined, answered[0]),
+    ]) {
+      expect(prompt).toContain("选了 B：只记待办");
+      expect(prompt).toContain(`hive_room_read({"messageId":"${question.parentMessageId}"})`);
+      expect(prompt).toContain(`hive_room_read({"messageId":"${question.id}"})`);
+      expect(prompt).toContain("replyMessageId");
+    }
+  });
+
   it("旧消息没有 questionSeq、或手打回复提问：按 id 补拉", async () => {
     const legacy = { ...answer, answer: { ...answer.answer!, questionSeq: undefined } };
     const typed = {

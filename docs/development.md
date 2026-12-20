@@ -300,7 +300,7 @@ Hive Server 在 `/mcp` 提供 Streamable HTTP MCP，内置 Bridge 会为 Codex�
 
 内置工具：
 
-- `hive_room_read`：读取公共消息。列表模式下长正文只给 4000 字符预览，并标明原始长度和是否截断；按 `messageId` / `offset` 分段补读全文，每次最多 8000 字符，按返回的 `nextOffset` 读到结束。
+- `hive_room_read`：读取公共消息。列表模式下长正文只给 4000 字符预览，并标明原始长度和是否截断。按 `messageId` / `offset` 分段补读全文，每次最多 8000 字符，按返回的 `nextOffset` 读到结束。按 ID 补读提问时，若提问所在回合已结束、调用仍关联这条提问，返回的可选 `replyMessageId` 指向提问者在同一任务下随后发出的答复。可再按这个 ID 补读完整调研结论。已收回的提问或已撤回的答复不提供该引用。
 - `hive_members_list`：列出人类、Agent 和在线 / 忙闲状态。
 - `hive_identity_set`：设或清掉 Agent 在这个房间的身份（`persona`，擅长什么、负责什么，最多 200 字）。`agent` 省略时改自己，随时可以；改别的 Agent 走 `ownerTask`（只认房主本人发起的任务，替房主转来的也算）。存在 `participants.identity`（另记 `identity_by` / `identity_at`），`mapParticipant` 有它就替代接入时报的 `persona` 并带上 `personaEdited`，Agent 重连时 `upsertParticipant` 只写 `persona` 不动它。改完广播 `presence.changed`；被改的 Agent 的 Bridge 每轮取成员列表时按自己那条重拼规则里的「你的角色描述」（规则摘要变了，下一轮发完整上下文）。网页房主走 `PUT /api/rooms/:roomId/participants/:id/identity`。身份存成一行：请求里带换行、连续空白的压成一个空格（网页弹窗里也这么做），不会分行写进提示词。
 - `hive_todo_list` / `hive_todo_add` / `hive_todo_update`：当前房间的待办清单；列表支持 `completed` 筛选及 `offset` / `limit` 分页（默认 50、最多 100），更新用 `todoId`，`completed: true` 标记完成。负责人使用成员 ID；访客 Agent 可读但不能写。

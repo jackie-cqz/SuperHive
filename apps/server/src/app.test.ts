@@ -3103,11 +3103,11 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
 
   describe("hive_ask_human", () => {
     /** Alice @ helper，helper 开工后向人提问 */
-    async function askRoom() {
+    async function askRoom(content = "@helper 发布一下") {
       const room = await startRoom();
       const { peer: alice } = await room.join("Alice", "human");
       const { peer: helper } = await room.join("helper", "agent");
-      alice.send({ type: "message.send", clientMessageId: "root", content: "@helper 发布一下" });
+      alice.send({ type: "message.send", clientMessageId: "root", content });
       const mentioned = await helper.next((event) => event.type === "agent.mentioned");
       const trigger = mentioned.type === "agent.mentioned" ? mentioned.message : undefined;
       helper.send({ type: "invocation.report", messageId: trigger!.id, status: "running" });
@@ -3131,6 +3131,93 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       };
       return { ...room, alice, helper, trigger: trigger!, helperMcp, ask };
     }
+
+    it("调研答复正常交付，是否开始实施仍等人点选", async () => {
+      const { app, alice, helper, trigger, helperMcp, ask } = await askRoom(
+        "@helper 现有插件接口够用吗？帮忙评估一下提案",
+      );
+      const rules = await app.inject({ method: "GET", url: "/agent.md" });
+      const { tools } = await helperMcp.client.listTools();
+      const description = tools.find((tool) => tool.name === "hive_ask_human")?.description;
+      for (const guidance of [rules.body, description]) {
+        expect(guidance).toContain("是否启动新工作");
+        expect(guidance).toContain("已授权");
+        expect(guidance).toContain("只问一次");
+      }
+
+      const { data } = await ask("插件缺少共享记录。要先补这项能力吗？", {
+        options: ["让 helper 补共享记录（推荐）", "让 helper 只记待办", "暂不做"],
+      });
+      expect(data.note).toContain("调研结论和依据");
+      expect(data.status).toBe("waiting_human");
+      const read = async (messageId: string) =>
+        (await helperMcp.client.callTool({ name: "hive_room_read", arguments: { messageId } }))
+          .structuredContent;
+      expect(await read(data.questionMessageId)).not.toHaveProperty("replyMessageId");
+      // Bridge 在提问后还会发出完整的调研答复，两条消息都要留在同一次调用上。
+      helper.send({
+        type: "message.send",
+        clientMessageId: "report",
+        parentMessageId: trigger.id,
+        content: "当前接口只能读房间消息和成员，插件无法保存共享记录。建议先补读写接口。",
+      });
+      const report = await alice.next(
+        (event) => event.type === "message.created" && event.message.clientMessageId === "report",
+      );
+      if (report.type !== "message.created") throw new Error("Missing research report");
+      helper.send({
+        type: "invocation.report",
+        messageId: trigger.id,
+        status: "completed",
+        replyMessageId: report.message.id,
+      });
+      const parked = invocationOf(
+        await alice.next(
+          (event) =>
+            event.type === "invocation.updated" &&
+            event.invocation.id === data.invocationId &&
+            Boolean(event.invocation.finishedAt),
+        ),
+      );
+      expect(parked).toMatchObject({
+        status: "waiting_human",
+        replyMessageId: report.message.id,
+        questionMessageId: data.questionMessageId,
+      });
+      alice.send({
+        type: "question.answer",
+        clientMessageId: "defer",
+        questionMessageId: data.questionMessageId,
+        selected: ["B"],
+      });
+      const resumed = await helper.next((event) => event.type === "agent.mentioned");
+      expect(resumed).toMatchObject({
+        message: {
+          content: "选择 B：让 helper 只记待办",
+          replyToMessageId: data.questionMessageId,
+          answer: { questionSeq: parked.questionSeq, selected: ["B"] },
+        },
+      });
+      // 过后按提问 ID 补读就能找到同一轮的报告，不用从最近的消息里猜。
+      expect(await read(data.questionMessageId)).toMatchObject({
+        replyMessageId: report.message.id,
+      });
+      expect(await read(report.message.id)).toMatchObject({ content: report.message.content });
+      // 只记待办时，能从待办的「来源」定位到完整答复。
+      const added = await helperMcp.client.callTool({
+        name: "hive_todo_add",
+        arguments: { title: "补插件共享记录", sourceMessageId: report.message.id },
+      });
+      expect(added.structuredContent).toMatchObject({
+        todo: { sourceMessageId: report.message.id, sourceMessageSeq: report.message.seq },
+      });
+      helper.send({ type: "message.delete", messageId: report.message.id });
+      await alice.next(
+        (event) => event.type === "message.deleted" && event.message.id === report.message.id,
+      );
+      expect(await read(data.questionMessageId)).not.toHaveProperty("replyMessageId");
+      await helperMcp.client.close();
+    });
 
     it("parks the invocation until a human replies, then wakes the agent with the answer", async () => {
       const { app, alice, helper, trigger, helperMcp, ask } = await askRoom();

@@ -37,6 +37,23 @@ describe("skills/superhive/SKILL.md", () => {
     expect(AGENT_INSTRUCTIONS).toContain("马上用 hive_question_withdraw 收回并写明原因");
   });
 
+  it("调研有具体实施建议时，由汇总方问一次是否启动，普通咨询和已有决定不追问", () => {
+    const rule = skillRules()
+      .split("\n")
+      .find((line) => line.includes("是否启动新工作"));
+    expect(rule).toContain("负责向人汇总");
+    expect(rule).toContain("答复前用 hive_ask_human");
+    expect(rule).toContain("先核对最新消息");
+    expect(rule).toContain("只问一次");
+    expect(rule).toContain("最先被点名的在线 Agent");
+    expect(rule).toContain("普通咨询");
+    expect(rule).toContain("只要分析");
+    expect(rule).toContain("已授权");
+    expect(rule).toContain("只记待办");
+    expect(rule).toContain("sourceMessageId");
+    expect(rule).toContain("暂不做");
+  });
+
   it("回复人、写界面文案时给界面上的做法，不让用网页或客户端的人去终端敲命令", () => {
     // rd #640：侧栏的 Agent 让它离线界面上就有，回复里却让人去终端执行 hive leave
     expect(AGENT_INSTRUCTIONS).toContain("24. 回复人、写界面文案时，告诉人在界面上怎么做");
