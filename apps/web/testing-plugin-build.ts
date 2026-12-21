@@ -28,6 +28,8 @@ export function bundledTestingPlugin(): Plugin {
       logLevel: "warn",
       // Dev Vite and the first protocol compilation start concurrently.
       resolve: { alias: { "@superhive/protocol": path.join(protocol, "index.ts") } },
+      // The standalone panel embeds production React even under the Vite dev server.
+      oxc: { jsx: { development: false } },
       define: { "process.env.NODE_ENV": JSON.stringify("production") },
       build: {
         outDir,

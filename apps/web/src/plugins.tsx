@@ -595,7 +595,7 @@ function PluginRow({
           )}
           {plugin.apiVersion === 2 && (
             <PluginAccessEditor
-              key={JSON.stringify([plugin.revision, plugin.grant?.grantedAt])}
+              key={plugin.revision}
               plugin={plugin}
               rooms={rooms}
               busy={busy}

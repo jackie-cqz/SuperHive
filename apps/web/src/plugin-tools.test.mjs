@@ -1,7 +1,9 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { runInContext } from "node:vm";
+import { JSDOM } from "jsdom";
+import { expect, it, vi } from "vitest";
 import { checkPlugin, createPlugin } from "../plugin-tools.mjs";
 
 it("scaffolds a standalone v2 plugin without overwriting existing work", async () => {
@@ -35,10 +37,45 @@ it("validates the original example as v1", async () => {
   ).toMatchObject({ apiVersion: 1, id: "dice" });
 });
 
-it("builds the sandbox panel for a clean development server without a main web build", async () => {
+async function renderTestingPanel(dir) {
+  const html = await readFile(path.join(dir, "panel.html"), "utf8");
+  const dom = new JSDOM(html, { runScripts: "outside-only", pretendToBeVisual: true });
+  const { window } = dom;
+  const results = {
+    "context.get": { locale: "zh-CN", theme: "light", operations: ["read", "create"] },
+    "room.members": [],
+    "events.subscribe": { ok: true },
+    "records.list": { records: [], nextCursor: null },
+  };
+  const parent = {
+    postMessage({ id, method }) {
+      window.dispatchEvent(
+        new window.MessageEvent("message", {
+          source: parent,
+          data: { superhive: 1, kind: "result", id, result: results[method] },
+        }),
+      );
+    },
+  };
+  Object.defineProperty(window, "parent", { value: parent });
+  try {
+    const script = await readFile(path.join(dir, "panel.js"), "utf8");
+    runInContext(script, dom.getInternalVMContext());
+    await vi.waitFor(() => {
+      expect(window.document.querySelector("#issues header button")?.textContent).toBe("登记问题");
+      expect(window.document.querySelector(".issue-empty")?.textContent).toContain("还没有问题");
+    });
+  } finally {
+    window.close();
+  }
+}
+
+it("renders the sandbox panel on development server startup and hot rebuild", async () => {
   const { createServer } = await import("vite");
   const { bundledTestingPlugin } = await import("../testing-plugin-build");
   const root = await mkdtemp(path.join(tmpdir(), "hive-panel-build-"));
+  const plugin = bundledTestingPlugin();
+  vi.stubEnv("NODE_ENV", "development");
   try {
     const server = await createServer({
       configFile: false,
@@ -47,17 +84,22 @@ it("builds the sandbox panel for a clean development server without a main web b
       publicDir: false,
       server: { middlewareMode: true, hmr: false, watch: null },
       optimizeDeps: { noDiscovery: true },
-      plugins: [bundledTestingPlugin()],
+      plugins: [plugin],
     });
     try {
       const dir = path.join(root, "dist/bundled-plugins/testing");
       expect(await checkPlugin(dir)).toMatchObject({ id: "testing", apiVersion: 2 });
       for (const filename of ["panel.html", "panel.css", "panel.js"])
         expect((await readFile(path.join(dir, filename))).length).toBeGreaterThan(100);
+      await renderTestingPanel(dir);
+      await rm(path.join(dir, "panel.js"));
+      await plugin.handleHotUpdate({ file: path.join(import.meta.dirname, "testing-plugin.tsx") });
+      await renderTestingPanel(dir);
     } finally {
       await server.close();
     }
   } finally {
+    vi.unstubAllEnvs();
     await rm(root, { force: true, recursive: true });
   }
 });

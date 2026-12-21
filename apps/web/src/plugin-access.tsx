@@ -20,28 +20,51 @@ export function pluginDisplayName(plugin: Pick<LocalPlugin, "nameEn" | "name" | 
   return (getLocale() === "en" ? plugin.nameEn : undefined) ?? plugin.name ?? plugin.id;
 }
 
-export function PluginAccessEditor({
-  plugin,
-  rooms,
-  others,
-  busy,
-  save,
-}: {
+type AccessProps = {
   plugin: LocalPlugin;
   rooms: PluginRoomOption[];
   others: LocalPlugin[];
   busy: boolean;
   save: (approval: PluginApproval) => void;
-}) {
+};
+
+export function PluginAccessEditor(props: AccessProps) {
+  const { plugin, rooms } = props;
   const previous = (plugin.grant?.rooms ?? []).filter((r) =>
     rooms.some((room) => room.id === r.roomId && r.createdAt === room.createdAt),
   );
-  // 清单变更后只批准当前房间，不用旧授权替其他房间同意新增权限。
-  const approved = plugin.state === "enabled" ? previous : [];
   const [selected, setSelected] = useState(previous[0]?.roomId ?? rooms[0]?.id);
-  const [drafts, setDrafts] = useState<Map<string, PluginRoom>>(new Map());
   const current = rooms.find((room) => room.id === selected) ?? rooms[0];
   if (!current || !plugin.revision) return <p className="settings-note">{t("请先创建房间。")}</p>;
+  // 保存会改变授权的顺序和时间。只重置权限草稿，保留正在编辑的房间。
+  return (
+    <RoomPermissions
+      key={plugin.grant?.grantedAt}
+      {...props}
+      previous={previous}
+      current={current}
+      onSelect={setSelected}
+    />
+  );
+}
+
+function RoomPermissions({
+  plugin,
+  rooms,
+  others,
+  busy,
+  save,
+  previous,
+  current,
+  onSelect,
+}: AccessProps & {
+  previous: PluginRoom[];
+  current: PluginRoomOption;
+  onSelect: (id: string) => void;
+}) {
+  const [drafts, setDrafts] = useState<Map<string, PluginRoom>>(new Map());
+  // 清单变更后只批准当前房间，不用旧授权替其他房间同意新增权限。
+  const approved = plugin.state === "enabled" ? previous : [];
   const existing = approved.find((room) => room.roomId === current.id);
   const pinned = others.find((item) =>
     item.grant?.rooms?.some(
@@ -53,7 +76,8 @@ export function PluginAccessEditor({
     (op) =>
       op === "read" || plugin.resources?.some((r) => r.actions.some((a) => a.operation === op)),
   );
-  const active = drafts.get(current.id) ??
+  const draft = drafts.get(current.id);
+  const active = (draft?.createdAt === current.createdAt ? draft : undefined) ??
     existing ?? {
       roomId: current.id,
       createdAt: current.createdAt,
@@ -101,7 +125,7 @@ export function PluginAccessEditor({
       <Select
         aria-label={t("启用房间")}
         value={current.id}
-        onChange={setSelected}
+        onChange={onSelect}
         disabled={busy}
         options={rooms.map((room) => ({
           value: room.id,

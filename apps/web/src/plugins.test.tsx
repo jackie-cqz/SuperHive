@@ -158,6 +158,56 @@ function settingsApi(plugins: LocalPlugin[]): LocalPluginsApi & {
 }
 
 describe("设置 · 插件", () => {
+  it("keeps the selected room across approvals and permission saves in either order", async () => {
+    const rooms = ["general", "lab-12"].map((id) => ({
+      id,
+      name: id,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }));
+    let plugin = localPlugin({ apiVersion: 2, revision: "r1", guests: true, mcpServers: [] });
+    let version = 0;
+    const api: LocalPluginsApi = {
+      ...settingsApi([]),
+      plugins: async () => ({ dir: "/plugins", mcpProviders: [], plugins: [plugin], rooms }),
+      grantPlugin: async (_, approval) => {
+        plugin = {
+          ...plugin,
+          state: "enabled",
+          grant: {
+            rooms: approval!.rooms,
+            grantedAt: new Date(++version).toISOString(),
+            version: "1.0.0",
+            permissions: plugin.requested,
+          },
+        };
+        return plugin;
+      },
+    };
+    render(<PluginsSettingsPanel api={api} />);
+    fireEvent.click(await screen.findByText("批准并启用"));
+    await screen.findByText("保存权限");
+    const picker = () => screen.getByRole("combobox", { name: "启用房间" });
+    const changeRoom = (id: string) => {
+      fireEvent.click(picker());
+      fireEvent.click(screen.getByRole("option", { name: new RegExp("#" + id) }));
+    };
+    changeRoom("lab-12");
+    fireEvent.click(screen.getByLabelText("访客 · 查看"));
+    fireEvent.click(screen.getByText("在此房间启用"));
+    await screen.findByText("在此房间停用");
+    expect(picker().textContent).toContain("#lab-12");
+    changeRoom("general");
+    expect((screen.getByLabelText("访客 · 查看") as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByLabelText("房主的 Agent · 查看"));
+    fireEvent.click(screen.getByText("保存权限"));
+    await screen.findByText("已批准 骰子。");
+    expect(picker().textContent).toContain("#general");
+    expect(plugin.grant?.rooms).toMatchObject([
+      { roomId: "lab-12", guest: ["read"], agent: [] },
+      { roomId: "general", guest: [], agent: ["read"] },
+    ]);
+  });
+
   it("列出权限说明，批准后刷新；MCP 要先批准插件", async () => {
     const api = settingsApi([localPlugin()]);
     render(<PluginsSettingsPanel api={api} />);
@@ -320,4 +370,24 @@ it("requires a fresh decision per room on upgrade without carrying over guest gr
     previous: grant.grantedAt,
     rooms: [{ ...grant.rooms[0], guest: [] }],
   });
+});
+
+it("discards unsaved access when a new room reuses the same id", () => {
+  const plugin = localPlugin({ apiVersion: 2, guests: true, revision: "r1" });
+  const save = vi.fn();
+  const editor = (createdAt: string) => (
+    <PluginAccessEditor
+      plugin={plugin}
+      rooms={[{ id: "lab", name: "lab", createdAt }]}
+      others={[]}
+      save={save}
+      busy={false}
+    />
+  );
+  const { rerender } = render(editor("2026-01-01T00:00:00.000Z"));
+  fireEvent.click(screen.getByLabelText("访客 · 查看"));
+  const createdAt = "2026-01-02T00:00:00.000Z";
+  rerender(editor(createdAt));
+  fireEvent.click(screen.getByText("批准并启用"));
+  expect(save.mock.calls[0]![0].rooms).toMatchObject([{ roomId: "lab", createdAt, guest: [] }]);
 });

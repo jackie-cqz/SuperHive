@@ -50,7 +50,41 @@ async function renderPanel(operations: string[]) {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
+it.each(["登记问题", "编辑"])("restores the %s button after Escape and Cancel", async (label) => {
+  await renderPanel(["read", "create", "update"]);
+  if (label === "编辑") fireEvent.click(screen.getByText("Example"));
+  const trigger = () => screen.getByRole("button", { name: label });
+  for (const escape of [true, false]) {
+    fireEvent.click(trigger());
+    const field = screen.getByRole("textbox", { name: "问题标题" });
+    expect(document.activeElement).toBe(field);
+    if (escape) fireEvent.keyDown(field, { key: "Escape" });
+    else {
+      const cancel = screen.getByRole("button", { name: "取消" });
+      cancel.focus();
+      fireEvent.click(cancel);
+    }
+    expect(document.activeElement).toBe(trigger());
+  }
+});
+it.each([true, false])(
+  "dismisses on blur only within a frame (embedded=%s) without refocusing",
+  async (embedded) => {
+    if (embedded) vi.stubGlobal("parent", {});
+    await renderPanel(["read"]);
+    const filter = screen.getByRole("combobox", { name: /状态/ });
+    fireEvent.click(filter);
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    const active = document.activeElement;
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(screen.queryByRole("listbox") === null).toBe(embedded);
+    expect(document.activeElement).toBe(active);
+  },
+);
 it("renders authorized records but no write controls for a viewer", async () => {
   await renderPanel(["read"]);
   expect(screen.getByText("只读")).toBeTruthy();

@@ -16,7 +16,7 @@ import { Input, TextArea } from "./input";
 import { ControlRow } from "./control-row";
 import { confirmAction } from "./confirm-dialog";
 import { createClientMessageId } from "./client-id";
-import { returnFocus } from "./focus-return";
+import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { setLocalePreference, t } from "./i18n";
 import "./styles/tokens.css";
 import "./styles/base.css";
@@ -215,6 +215,11 @@ export function TestingPanel() {
   const noteRef = useRef<HTMLTextAreaElement>(null);
   const labelRef = useRef<HTMLInputElement>(null);
   const origin = useRef<HTMLElement | null>(null);
+  const reportRef = useRef<HTMLButtonElement>(null);
+  const editRef = useRef<HTMLButtonElement>(null);
+  const openedFrom = useReturnFocusOnClose(!!draft, (key) =>
+    key === "edit" ? editRef.current : reportRef.current,
+  );
   const rights = context?.operations ?? [];
   const create = rights.includes("create");
   const edit = rights.includes("update");
@@ -261,9 +266,7 @@ export function TestingPanel() {
         return;
       }
       if (!busy && !draft) {
-        select(undefined);
-        reset();
-        setDraft({ ...draftOf(), title: args.slice(0, 160) });
+        startReport(args);
       }
     };
     if (context && pendingCommand !== undefined) {
@@ -360,11 +363,20 @@ export function TestingPanel() {
     setSubmitted(undefined);
     setError("");
   }
+  function startReport(title = "") {
+    origin.current = null;
+    openedFrom("report");
+    select(undefined);
+    reset();
+    setDraft({ ...draftOf(), title: title.slice(0, 160) });
+  }
   function back() {
     if (busy) return;
-    if (!draft || !selected) {
+    if (!draft) {
       select(undefined);
-      requestAnimationFrame(() => returnFocus(origin.current));
+      requestAnimationFrame(() =>
+        returnFocus(origin.current?.isConnected ? origin.current : reportRef.current),
+      );
     }
     reset();
   }
@@ -443,7 +455,13 @@ export function TestingPanel() {
     <>
       <header>
         {active ? (
-          <Button size="sm" variant="ghost" disabled={busy} onClick={back}>
+          <Button
+            key={draft ? "cancel" : "back"}
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={back}
+          >
             {draft ? t("取消") : t("返回列表")}
           </Button>
         ) : (
@@ -456,15 +474,7 @@ export function TestingPanel() {
             #{idOf(selected)} · v{selected.version}
           </small>
         ) : create ? (
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={(event) => {
-              origin.current = event.currentTarget;
-              reset();
-              setDraft(draftOf());
-            }}
-          >
+          <Button ref={reportRef} size="sm" variant="primary" onClick={() => startReport()}>
             {t("登记问题")}
           </Button>
         ) : (
@@ -673,10 +683,12 @@ export function TestingPanel() {
               <Status issue={selected} />
               {edit && (
                 <Button
+                  ref={editRef}
                   variant="ghost"
                   size="sm"
                   disabled={busy}
                   onClick={() => {
+                    openedFrom("edit");
                     reset();
                     setDraft(draftOf(selected));
                   }}
