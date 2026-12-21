@@ -270,6 +270,8 @@ export class ClaudeCodeResponder implements AgentResponder {
       "hive_board_read",
       "hive_board_update",
       "hive_todo_list",
+      "hive_plugin_list",
+      "hive_plugin_read",
       "hive_todo_add",
       "hive_todo_update",
       "hive_attachment_read",

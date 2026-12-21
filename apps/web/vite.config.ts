@@ -7,6 +7,7 @@ import react from "@vitejs/plugin-react";
 import { hiveDevStatus } from "./dev-status-plugin";
 import { pptxPreviewPatches } from "./pptx-preview-plugin";
 import { hiveFavicon } from "./favicon-plugin";
+import { bundledTestingPlugin } from "./testing-plugin-build";
 import { hivePrecompress } from "./compress-plugin";
 
 const version = (
@@ -34,6 +35,7 @@ export default defineConfig({
     aiIns(),
     react(),
     hiveDevStatus(),
+    bundledTestingPlugin(),
     hiveFavicon(),
     pptxPreviewPatches(),
     // 构建产物旁边放 .br / .gz，Server 直接发压好的（apps/server/src/app.ts 的 fastifyStatic）

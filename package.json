@@ -16,6 +16,7 @@
     "start": "pnpm --filter @superhive/server start",
     "agent": "pnpm --filter superhive dev",
     "agent:echo": "pnpm --filter superhive echo",
+    "plugin": "pnpm --filter @superhive/protocol build && node apps/web/plugin-tools.mjs",
     "preview:sandbox": "node scripts/preview-sandbox.mjs",
     "screenshot": "node scripts/screenshot.mjs",
     "docs:dev": "pnpm --filter @superhive/docs dev",

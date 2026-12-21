@@ -38,11 +38,13 @@ import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
 import {
   PluginSidePanel,
+  pluginLayout,
   pluginPanelKey,
   useRoomPlugins,
   type PluginCommandDispatch,
   type PluginPanelKey,
 } from "./plugins";
+import { pluginChannel } from "./plugin-channel";
 import { matchPluginCommand } from "./plugin-host";
 import type { MobilePanel, SendShortcut, SidePanelTab } from "./app-storage";
 import { useComposer } from "./use-composer";
@@ -416,27 +418,36 @@ export function useRoomWorkspace({
   });
   const pluginsRef = useRef(plugins);
   pluginsRef.current = plugins;
-  const hasPluginPanels = plugins.some((plugin) => plugin.panels.length > 0);
+  const { pinned, rest } = pluginLayout(plugins);
   const [activePluginPanel, setActivePluginPanel] = useState<PluginPanelKey>();
   const [pluginCommand, setPluginCommand] = useState<PluginCommandDispatch>();
   const pluginCommandNonce = useRef(0);
   // 插件被撤销（或这个房间还没加载出插件）：「插件」标签页跟着消失，先显示成员，记下的选择不动
   const sidePanelTab: SidePanelTab =
-    roomSide.tab === "plugins" && !hasPluginPanels ? "members" : roomSide.tab;
+    roomSide.tab === "pinned" && !pinned
+      ? "members"
+      : roomSide.tab === "plugins" && !rest.length
+        ? pinned
+          ? "pinned"
+          : "members"
+        : roomSide.tab;
   /** 输入框里的 /命令：认出是插件声明的就交给它的面板，不当消息发出去 */
   const interceptPluginCommand = useCallback((content: string) => {
     const match = matchPluginCommand(content, pluginsRef.current);
     if (!match) return false;
     const key = pluginPanelKey(match.plugin.id, match.panel);
-    pluginCommandNonce.current += 1;
+    const nonce = ++pluginCommandNonce.current;
     setActivePluginPanel(key);
     setPluginCommand({
       key,
       name: match.name,
       args: match.args,
-      nonce: pluginCommandNonce.current,
+      nonce,
+      roomId: currentRoomIdRef.current,
+      onDelivered: () =>
+        setPluginCommand((current) => (current?.nonce === nonce ? undefined : current)),
     });
-    setSidePanelTab("plugins");
+    setSidePanelTab(pluginLayout(pluginsRef.current).pinned?.key === key ? "pinned" : "plugins");
     setMembersCollapsed(false);
     if (window.matchMedia?.("(max-width: 1100px)").matches) setMobilePanel("members");
     return true;
@@ -822,8 +833,8 @@ export function useRoomWorkspace({
     setProgressPage,
     scroll,
     earlierMessages,
-    plugins,
-    hasPluginPanels,
+    pinned,
+    rest,
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
@@ -1060,8 +1071,8 @@ export function RoomWorkspace({
     setProgressPage,
     scroll,
     earlierMessages,
-    plugins,
-    hasPluginPanels,
+    pinned,
+    rest,
     activePluginPanel,
     setActivePluginPanel,
     pluginCommand,
@@ -1106,6 +1117,48 @@ export function RoomWorkspace({
     },
   };
   const handoffs = useTodoHandoffs(todoProps, room);
+  const renderPlugin = (panels: typeof rest) => (
+    <PluginSidePanel
+      plugins={panels}
+      channel={pluginChannel(room.socketRef)}
+      active={activePluginPanel}
+      setActive={setActivePluginPanel}
+      command={pluginCommand}
+      base={base}
+      authToken={authToken}
+      roomId={currentRoomId}
+      context={{
+        roomId: currentRoomId,
+        memberId: todoProps.viewerId,
+        locale: getLocale(),
+        theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
+        viewer: isOwner ? "owner" : "guest",
+      }}
+      api={{
+        messages: (limit) =>
+          messages
+            .filter((message) => !message.deletedAt)
+            .slice(-limit)
+            .map((message) => ({
+              seq: message.seq,
+              sender: message.senderName,
+              content: message.content,
+              createdAt: message.createdAt,
+            })),
+        members: () =>
+          participants
+            .filter((p) => !p.hidden && !p.access?.ended && !p.access?.paused && !p.access?.revoked)
+            .map((participant) => ({
+              id: participant.id,
+              status: participant.status,
+              name: participant.username,
+              type: participant.type,
+              online: participant.status !== "offline",
+            })),
+        insertIntoComposer: insertPluginText,
+      }}
+    />
+  );
   const view = (
     <>
       <section
@@ -1408,44 +1461,10 @@ export function RoomWorkspace({
         sidePanelTab={sidePanelTab}
         whiteboard={whiteboard}
         whiteboardEpochRef={whiteboardEpochRef}
-        pluginPanel={
-          hasPluginPanels ? (
-            <PluginSidePanel
-              plugins={plugins}
-              active={activePluginPanel}
-              setActive={setActivePluginPanel}
-              command={pluginCommand}
-              base={base}
-              authToken={authToken}
-              roomId={currentRoomId}
-              context={{
-                roomId: currentRoomId,
-                locale: getLocale(),
-                theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
-                viewer: isOwner ? "owner" : "guest",
-              }}
-              api={{
-                messages: (limit) =>
-                  messages
-                    .filter((message) => !message.deletedAt)
-                    .slice(-limit)
-                    .map((message) => ({
-                      seq: message.seq,
-                      sender: message.senderName,
-                      content: message.content,
-                      createdAt: message.createdAt,
-                    })),
-                members: () =>
-                  participants.map((participant) => ({
-                    name: participant.username,
-                    type: participant.type,
-                    online: participant.status !== "offline",
-                  })),
-                insertIntoComposer: insertPluginText,
-              }}
-            />
-          ) : undefined
+        pinnedPlugin={
+          pinned ? { title: pinned.title, panel: renderPlugin([pinned.plugin]) } : undefined
         }
+        pluginPanel={rest.length ? renderPlugin(rest) : undefined}
       />
     </>
   );

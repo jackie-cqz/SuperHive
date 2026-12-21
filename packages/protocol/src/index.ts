@@ -14,6 +14,12 @@ import { serverTextSchema } from "./server-text.js";
 import { mailNoticeSchema } from "./mail.js";
 import { mcpSignInSchema } from "./mcp-signin.js";
 import { worktreeCleanupEventSchema } from "./worktree.js";
+import {
+  pluginCallSchema,
+  pluginResultSchema,
+  pluginRecordsChangedSchema,
+} from "./plugin-resources.js";
+export * from "./plugin-resources.js";
 import { pluginsChangedEventSchema } from "./plugin-manifest.js";
 import {
   nearbyKnocksEventSchema,
@@ -1422,6 +1428,7 @@ export const scheduleResumeEventSchema = z.object({
 });
 
 export const clientEventSchema = z.discriminatedUnion("type", [
+  pluginCallSchema,
   participantJoinEventSchema,
   roomSwitchEventSchema,
   messageSendEventSchema,
@@ -1988,6 +1995,8 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   slowOperationRecordedEventSchema,
   incidentsChangedEventSchema,
   pluginsChangedEventSchema,
+  pluginResultSchema,
+  pluginRecordsChangedSchema,
   nearbyPeersEventSchema,
   nearbyOffersEventSchema,
   nearbyStateEventSchema,
@@ -3951,3 +3960,4 @@ export type {
   NpmUpdateJob,
 } from "./npm-update.js";
 export * from "./release-notes.js";
+export * from "./plugin-sdk.js";

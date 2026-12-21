@@ -17,6 +17,7 @@ import type {
   Schedule,
   ServerEvent,
 } from "@superhive/protocol";
+import { pluginChannel } from "./plugin-channel";
 import { localizeServerPayload } from "./server-text";
 import { emitNearbyEvent, isNearbyEvent } from "./nearby-api";
 import { emitRemoteRoomsEvent, isRemoteRoomsEvent } from "./remote-rooms-events";
@@ -277,6 +278,7 @@ export function useRoomConnection({
     const handlesGlobal = scope === "all";
     let cancelled = false;
     let reconnectAllowed = true;
+    let reconnectPlugins = false;
     let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     let supportsSwitch = false;
     let joinedRoomId: string | undefined;
@@ -333,7 +335,13 @@ export function useRoomConnection({
       socket.addEventListener("message", (rawEvent) => {
         if (cancelled || connectionRef.current !== socket) return;
         const currentRoomId = activeRoomIdRef.current;
-        const event = localizeServerPayload(JSON.parse(String(rawEvent.data)) as ServerEvent);
+        const raw = JSON.parse(String(rawEvent.data)) as ServerEvent;
+        // 插件数据里的 text、message 等字段是业务内容，不能按服务端文案翻译。
+        if (raw.type === "plugin.result" || raw.type === "plugin.records.changed") {
+          if (raw.roomId === currentRoomId) pluginChannel(socketRef).receive(raw);
+          return;
+        }
+        const event = localizeServerPayload(raw);
         if (event.type === "room.snapshot") {
           joinedRoomId = event.self.roomId;
           pendingRoomId = undefined;
@@ -344,6 +352,11 @@ export function useRoomConnection({
           }
           clearTimeout(snapshotTimer);
           socketRef.current = socket;
+          pluginChannel(socketRef).attach(event.self.roomId);
+          if (reconnectPlugins) {
+            onPluginsChanged?.();
+            reconnectPlugins = false;
+          }
           recalledInvocationsRef.current = new Set(
             (event.invocations ?? []).filter((item) => item.messageRecalled).map((item) => item.id),
           );
@@ -877,6 +890,8 @@ export function useRoomConnection({
       socket.addEventListener("close", (closeEvent) => {
         clearTimeout(snapshotTimer);
         if (cancelled || !reconnectAllowed) return;
+        pluginChannel(socketRef).disconnect();
+        reconnectPlugins = true;
         if (remoteCallbacksRef.current.onClosed?.(closeEvent.code) === false) {
           reconnectAllowed = false;
           socketRef.current = undefined;
@@ -909,6 +924,7 @@ export function useRoomConnection({
       window.clearInterval(heartbeat);
       window.clearTimeout(reconnectTimerRef.current);
       connectionRef.current?.close();
+      pluginChannel(socketRef).disconnect();
       socketRef.current = undefined;
       switchSocketRef.current = undefined;
     };

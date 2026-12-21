@@ -146,6 +146,7 @@ describe("buildStatus", () => {
 
   it("新增、删掉源码文件，网页、skills、依赖锁文件变了，都要重新构建", () => {
     for (const change of [
+      (root: string) => write(root, "examples/plugins/testing/superhive-plugin.json", "{}"),
       (root: string) => write(root, "apps/web/src/new-panel.tsx", "export {};\n"),
       (root: string) => rmSync(path.join(root, "packages/protocol/src/index.ts")),
       (root: string) => write(root, "apps/web/index.html", "<div id=app></div>\n"),
