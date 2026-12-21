@@ -169,7 +169,7 @@ export type InvocationStatus =
 export type Invocation = {
   gitHandoff?: GitHandoff;
   gitHead?: string;
-  /** 仅 Agent 重连快照：与实时 agent.mentioned.lead 一致，交给主 Agent 接话。 */
+  /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
   lead?: boolean;
   id: string;
   roomId: string;
@@ -331,6 +331,7 @@ export type ServerEvent =
     }
   | {
       type: "room.snapshot";
+      leadAgent?: string | null;
       acceptedQuotaRequestId?: string;
       self: Participant;
       participants: Participant[];
@@ -356,7 +357,7 @@ export type ServerEvent =
       steer?: boolean;
       /** 人要求停下当前任务改做这条：排到队首，下一轮只做它 */
       first?: boolean;
-      /** 这条没有 @ 任何人，派给你是因为你是房间的主 Agent */
+      /** 这条消息在派发时交给了你以主 Agent 身份接话 */
       lead?: boolean;
       /** 人点「换个模型重试」选的模型：只对这一次生效 */
       model?: string;

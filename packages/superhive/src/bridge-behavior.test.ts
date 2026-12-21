@@ -4043,6 +4043,41 @@ describe("AgentBridge", () => {
     },
   );
 
+  it("keeps an old lead's queued follow-up separate from the new reviewer on reconnect", async () => {
+    bridgeLead = "agent-a";
+    await startBridge(baseState());
+    const follow = chat({ content: "再查一下", mentions: [] });
+    room.messages.push(follow);
+    room.handlers.onSnapshotLead?.("new-lead");
+    await room.handlers.onSnapshot({
+      self,
+      latestSeq: follow.seq,
+      participants: [self],
+      messages: [follow],
+      invocations: [
+        {
+          id: follow.id,
+          roomId: "general",
+          messageId: follow.id,
+          agentId: SELF,
+          agentName: "agent-a",
+          status: "queued",
+          attempts: 1,
+          lead: true,
+        },
+      ],
+    });
+    await waitUntil(() => responder.calls.length === 1);
+    expect(responder.calls[0]!.prompt).toContain("交给主 Agent new-lead review");
+    expect(responder.calls[0]!.prompt).toContain("已派给你的消息仍由你接话");
+    responder.finish();
+    await waitUntil(() => room.statuses(follow.id).includes("completed"));
+    room.handlers.onSnapshotLead?.(undefined);
+    const direct = await completePromptTurn();
+    expect(direct.prompt).toContain("房间未设主 Agent");
+    expect(direct.prompt).not.toContain("已派给你的消息仍由你接话");
+  });
+
   it("picks up queued mentions on first join without replaying older chat", async () => {
     const history = chat({ content: "@agent-a 早就处理过的旧消息" });
     const inWindow = chat({ content: "@agent-a 上线前就排队的" });

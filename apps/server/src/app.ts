@@ -3850,6 +3850,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return;
     }
     const laneKey = invocation?.laneKey;
+    const lead = invocation?.lead ?? legacyLeadDispatch(message, agent);
     send(target.socket, {
       type: "agent.mentioned",
       message,
@@ -3862,7 +3863,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(steer ? { steer: true } : {}),
       ...(first ? { first: true } : {}),
       ...(resume ? { resume: true } : {}),
-      ...(asLead(message, agent) ? { lead: true } : {}),
+      ...(lead ? { lead: true } : {}),
     });
   }
 
@@ -4170,7 +4171,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 房间设了主 Agent 时，人发的、没有 @ 任何人的消息也有人接（未授权访客的不算，免得闲聊堆满待批准）
     const implicit =
       !answered && !(senderGuest && !senderGuest.allowAgents) ? implicitTarget(message) : undefined;
-    if (implicit) targets.push(implicit.username);
+    if (implicit) targets.push(implicit.agent.username);
     if (
       answered &&
       !targets.some((name) => name.toLocaleLowerCase() === answered.agentName.toLocaleLowerCase())
@@ -4190,7 +4191,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (!agent || agent.type !== "agent") continue;
       if (agent.id === participant.id && !options.relay) continue;
       // 主 Agent 接手了：@ 到的离线 Agent 不再另外排队，免得它回来后把同一件事再做一遍
-      if (implicit && agent.id !== implicit.id && awayAgent(agent)) continue;
+      if (implicit && agent.id !== implicit.agent.id && awayAgent(agent)) continue;
       // 访客自己带的 Agent 不用批准；房主的 Agent（本机的、房主接入的远端 Agent）要
       const targetGuest = guestSessionOf(agent);
       const needsApproval =
@@ -4207,6 +4208,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const { invocation: createdInvocation, created } = database.createInvocation({
         message,
         agent,
+        lead: implicit?.agent.id === agent.id && implicit.lead,
         status: blocked ? "blocked" : "queued",
         ...(blocked ? { blockReason: blocked.reason, detail: blocked.detail } : {}),
         ...(parentInvocation ? { parentInvocationId: parentInvocation.id } : {}),
@@ -4527,20 +4529,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 设了主 Agent 的房间里，没有 @ 任何人的消息交给谁：回复的是某个 Agent 的消息就交给它，
    * 否则交给主 Agent。没设主 Agent 时和以前一样没人接。
    */
-  function implicitTarget(message: ChatMessage): Participant | undefined {
+  function implicitTarget(message: ChatMessage): { agent: Participant; lead: boolean } | undefined {
     if (!unaddressed(message)) return undefined;
     const lead = leadAgentOf(message.roomId);
     if (!lead) return undefined;
-    return repliedAgent(message) ?? lead;
+    const replied = repliedAgent(message);
+    return replied ? { agent: replied, lead: false } : { agent: lead, lead: true };
   }
 
-  /** 这次派发是不是把这个 Agent 当作主 Agent 唤醒（重试、批准后、重连补发都按同一规则算） */
-  function asLead(message: ChatMessage, agent: Participant, lead?: Participant): boolean {
-    return (
-      unaddressed(message) &&
-      !repliedAgent(message) &&
-      (lead ?? leadAgentOf(message.roomId))?.id === agent.id
-    );
+  /** 只有升级前的调用没有保存派发原因，按原有逻辑尽量还原。 */
+  function legacyLeadDispatch(message: ChatMessage, agent: Participant): boolean {
+    const target = implicitTarget(message);
+    return target?.agent.id === agent.id && target.lead;
   }
 
   /** 重试沿用同一条调用和触发消息，同一轮又可能有多个问题，不能只认最新一条。 */
@@ -11948,7 +11948,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
     connections.add(connection);
 
-    const sendRoomSnapshot = (pendingQuotaRequestId?: string) => {
+    const sendRoomSnapshot = (room: RoomSummary, pendingQuotaRequestId?: string) => {
       const participant = connection.participant!;
       const roomId = participant.roomId;
       // Agent（Bridge）只用快照里的成员、最近消息和自己的调用：Server 换代后十来个 Agent 同时重连、
@@ -11961,12 +11961,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           ? database.listAgentInvocations(roomId, participant.id)
           : database.listInvocations(roomId),
       );
-      // 离线时排队的消息由 Bridge 从快照接手，没有实时 agent.mentioned。只检查可接手的调用，
-      // 优先复用快照里的消息，避免重连时为每一条历史调用查库。
-      if (agent) {
-        let lead: Participant | undefined;
+      // 新调用按派发时的标记接话。只为旧版未落定的调用补算，避免重连时逐条查库。
+      if (
+        agent &&
+        room.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase()
+      ) {
         for (const invocation of invocations) {
           if (
+            invocation.lead !== undefined ||
             invocation.messageRecalled ||
             invocation.resolution ||
             (invocation.status !== "queued" &&
@@ -11974,12 +11976,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               invocation.status !== "timed_out")
           )
             continue;
-          lead ??= leadAgentOf(roomId);
-          if (lead?.id !== participant.id) break;
           const message =
             messages.find((item) => item.id === invocation.messageId) ??
             database.getMessage(invocation.messageId);
-          if (message && asLead(message, participant, lead)) invocation.lead = true;
+          if (message && legacyLeadDispatch(message, participant)) invocation.lead = true;
         }
       }
       // 访客看不了工作区时，成员里 Agent 的工作目录不给（mac-book #1782）
@@ -11988,6 +11988,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         : (item: Participant) => item;
       send(socket, {
         type: "room.snapshot",
+        // 离线期间可能错过 rooms.changed，当前 review 方独立于每条消息原来的接话人。
+        ...(agent ? { leadAgent: room.leadAgent ?? null } : {}),
         // 只向原 Bridge 核对编号，不把历史额度放进 Agent 的快照。
         ...(connection.quotaRefresh &&
         pendingQuotaRequestId &&
@@ -12082,7 +12084,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         lastSeenAt: now,
       };
       connection.lastHeartbeat = Date.now();
-      sendRoomSnapshot();
+      sendRoomSnapshot(room);
     };
 
     // 还没加入房间的连接（加入请求、以及加入完成前跟着来的消息）进加入队列分片处理，顺序不变；
@@ -12359,7 +12361,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               ...remoteSettings.get(participant.username),
             });
           }
-          sendRoomSnapshot(event.pendingQuotaRequestId);
+          sendRoomSnapshot(room, event.pendingQuotaRequestId);
           // 房主的页面开了：只在有页面时连的后台连接（对方没升级的）跟着连上
           if (isOwnerPage(connection)) remoteLinks?.ownerPagesChanged();
           if (participant.type === "agent") {
@@ -12477,7 +12479,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           return;
         }
         if (event.roomId === participant.roomId) {
-          sendRoomSnapshot();
+          sendRoomSnapshot(room);
           return;
         }
         const key = participantKey(event.roomId, participant.username);
@@ -12506,7 +12508,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           const activeConnections = namedConnections ?? new Set<Connection>();
           activeConnections.add(connection);
           onlineByName.set(key, activeConnections);
-          sendRoomSnapshot();
+          sendRoomSnapshot(room);
           if (!existingParticipant) {
             broadcast(event.roomId, { type: "presence.changed", participant: withAccess(next) });
             broadcastRoomActivity(event.roomId);

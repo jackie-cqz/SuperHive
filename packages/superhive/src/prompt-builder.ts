@@ -510,6 +510,7 @@ function roomDispatch(
   const leadIds = new Set(input.leadMessageIds);
   const led = input.triggers.filter((message) => leadIds.has(message.id));
   if (led.length) {
+    if (!self) lines.push("已派给你的消息仍由你接话，复核人按当前房间设置确定。");
     for (const message of led) {
       const reason = message.mentions.length
         ? "没有 @ 到房间里在场的成员（@ 的名字不在房间或已离线）"

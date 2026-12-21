@@ -392,7 +392,9 @@ describe("RoomClient", () => {
     let resolveRoom!: (room: RoomSummary) => void;
     let resolveDeleted!: (message: ChatMessage) => void;
     let resolveError!: (error: Error) => void;
+    const onSnapshotLead = vi.fn();
     const handlers: RoomClientHandlers = {
+      onSnapshotLead,
       onSnapshot: (snapshot) => resolveSnapshot(snapshot),
       onMention: () => undefined,
       onMessageDeleted: (message) => resolveDeleted(message),
@@ -436,6 +438,20 @@ describe("RoomClient", () => {
     const snapshotPromise = waitFor<Snapshot>((resolve) => (resolveSnapshot = resolve));
     sendEvent({ type: "room.snapshot", self, participants: [self], messages: [], latestSeq: 7 });
     expect((await snapshotPromise).latestSeq).toBe(7);
+    expect(onSnapshotLead).not.toHaveBeenCalled();
+    for (const leadAgent of ["new-lead", null]) {
+      const next = waitFor<Snapshot>((resolve) => (resolveSnapshot = resolve));
+      sendEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [],
+        latestSeq: 7,
+        leadAgent,
+      });
+      await next;
+      expect(onSnapshotLead).toHaveBeenLastCalledWith(leadAgent ?? undefined);
+    }
 
     const roomPromise = waitFor<RoomSummary>((resolve) => (resolveRoom = resolve));
     sendEvent({

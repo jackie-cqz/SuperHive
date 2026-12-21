@@ -557,6 +557,9 @@ export class AgentBridge {
             publications.delete(controller);
           }
         },
+        onSnapshotLead: (name) => {
+          this.roomLeadAgent = name;
+        },
         onSnapshot: (snapshot) => this.onSnapshot(snapshot),
         attemptFor: (id) => this.dispatchAttempts.get(id),
         onReportPending: (report) => {

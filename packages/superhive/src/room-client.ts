@@ -83,6 +83,8 @@ export type Snapshot = {
 };
 
 export type RoomClientHandlers = {
+  /** 重连时同步更新主 Agent，缺少此字段的旧服务端不触发。 */
+  onSnapshotLead?: (name: string | undefined) => void;
   onSnapshot: (snapshot: Snapshot) => void | Promise<void>;
   onUsageRecorded?: (usageId: string) => void;
   attemptFor?: (messageId: string) => number | undefined;
@@ -94,7 +96,7 @@ export type RoomClientHandlers = {
     retry: boolean,
     steer?: boolean,
     first?: boolean,
-    /** 没有 @ 任何人、因为是房间的主 Agent 才派来的 */
+    /** 派发时交给你以主 Agent 身份接话 */
     lead?: boolean,
     /** 人点「换个模型重试」选的模型：只对这一次生效 */
     model?: string,
@@ -558,6 +560,9 @@ export class RoomClient {
       return;
     }
     if (event.type === "room.snapshot") {
+      // 不能等异步 onSnapshot 才应用，否则可能覆盖紧跟在快照后面的 rooms.changed。
+      if (event.leadAgent !== undefined)
+        this.handlers.onSnapshotLead?.(event.leadAgent ?? undefined);
       this.retry = 0;
       this.paused = false;
       if (!this.joined) {

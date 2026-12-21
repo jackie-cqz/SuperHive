@@ -113,8 +113,8 @@ describe("room lead agent", () => {
     }
   });
 
-  it("includes the lead flag for queued follow-ups on reconnect, excluding explicit mentions", async () => {
-    const { alice, other, setLead, join } = await room();
+  it("keeps the original lead dispatch when a named agent appears or the room lead changes offline", async () => {
+    const { alice, lead, other, setLead, join } = await room();
     await setLead("other");
     other.socket.close();
     await alice.next(
@@ -123,20 +123,42 @@ describe("room lead agent", () => {
         event.participant.username === "other" &&
         event.participant.status === "offline",
     );
-    for (const content of ["再查一下", "@other 还有呢"]) {
+    for (const content of ["再查一下", "@other 还有呢", "@newbie 看看"]) {
       alice.send({ type: "message.send", clientMessageId: content, content });
       await alice.next(
         (event) => event.type === "message.created" && event.message.content === content,
       );
     }
-    const { snapshot } = await join("other", "agent");
+    // 派发时 newbie 不在房间，原主 Agent 接手。重连时这两个条件都已经变了。
+    const newbie = await join("newbie", "agent");
+    await setLead("Lead");
+    const reconnected = await join("other", "agent");
+    const { snapshot } = reconnected;
     const queued = snapshot.invocations.filter((item) => item.status === "queued");
-    expect(queued).toHaveLength(2);
+    expect(queued).toHaveLength(3);
     for (const message of snapshot.messages) {
       const invocation = queued.find((item) => item.messageId === message.id);
       expect(invocation).toBeDefined();
-      expect(invocation?.lead).toBe(message.content === "再查一下" ? true : undefined);
+      expect(invocation?.lead).toBe(message.content !== "@other 还有呢");
     }
+    expect(snapshot.leadAgent).toBe("Lead");
+    const task = queued.find((item) => item.lead)!;
+    reconnected.send({ type: "invocation.report", messageId: task.messageId, status: "failed" });
+    await alice.next(
+      (event) =>
+        event.type === "invocation.updated" &&
+        event.invocation.id === task.id &&
+        event.invocation.status === "failed",
+    );
+    alice.send({ type: "invocation.retry", invocationId: task.id });
+    const retry = (await reconnected.next(
+      (event) => event.type === "agent.mentioned",
+    )) as Mentioned;
+    expect(retry).toMatchObject({ retry: true, lead: true, message: { id: task.messageId } });
+    alice.send({ type: "message.send", clientMessageId: "next", content: "再问一个问题" });
+    const next = (await lead.next((event) => event.type === "agent.mentioned")) as Mentioned;
+    expect(next.message.content).toBe("再问一个问题");
+    expect(newbie.events.some((event) => event.type === "agent.mentioned")).toBe(false);
   });
 
   it("hands a message whose @ names nobody present to the lead", async () => {
