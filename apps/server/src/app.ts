@@ -4535,9 +4535,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /** 这次派发是不是把这个 Agent 当作主 Agent 唤醒（重试、批准后、重连补发都按同一规则算） */
-  function asLead(message: ChatMessage, agent: Participant): boolean {
+  function asLead(message: ChatMessage, agent: Participant, lead?: Participant): boolean {
     return (
-      unaddressed(message) && !repliedAgent(message) && leadAgentOf(message.roomId)?.id === agent.id
+      unaddressed(message) &&
+      !repliedAgent(message) &&
+      (lead ?? leadAgentOf(message.roomId))?.id === agent.id
     );
   }
 
@@ -11953,6 +11955,33 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       // 每个进二十多个房间，按网页的完整快照算（全房间 200 条调用、白板、待办、定时）会把主线程占满几秒，
       // 监听队列溢出、新连接被重置，Agent 跟着重试又加重负担。白板、待办、定时 Agent 用工具按需读
       const agent = participant.type === "agent";
+      const messages = database.getRecentMessages(roomId);
+      const invocations = visibleInvocations(
+        agent
+          ? database.listAgentInvocations(roomId, participant.id)
+          : database.listInvocations(roomId),
+      );
+      // 离线时排队的消息由 Bridge 从快照接手，没有实时 agent.mentioned。只检查可接手的调用，
+      // 优先复用快照里的消息，避免重连时为每一条历史调用查库。
+      if (agent) {
+        let lead: Participant | undefined;
+        for (const invocation of invocations) {
+          if (
+            invocation.messageRecalled ||
+            invocation.resolution ||
+            (invocation.status !== "queued" &&
+              invocation.status !== "running" &&
+              invocation.status !== "timed_out")
+          )
+            continue;
+          lead ??= leadAgentOf(roomId);
+          if (lead?.id !== participant.id) break;
+          const message =
+            messages.find((item) => item.id === invocation.messageId) ??
+            database.getMessage(invocation.messageId);
+          if (message && asLead(message, participant, lead)) invocation.lead = true;
+        }
+      }
       // 访客看不了工作区时，成员里 Agent 的工作目录不给（mac-book #1782）
       const visible = hidesWorkspace(connection.principal, roomId)
         ? participantWithoutWorkspace
@@ -11967,15 +11996,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           : {}),
         self: visible(withAccess(participant)),
         participants: participantsOf(roomId).map(isOwnerPage(connection) ? withQuota : visible),
-        messages: database.getRecentMessages(roomId),
+        messages,
         latestSeq: database.latestSeq(roomId),
         firstSeq: database.firstSeq(roomId),
         ...optionalSeq("prunedThrough", database.prunedThrough(roomId)),
-        invocations: visibleInvocations(
-          agent
-            ? database.listAgentInvocations(roomId, participant.id)
-            : database.listInvocations(roomId),
-        ),
+        invocations,
         whiteboard: agent ? [] : database.listWhiteboard(roomId),
         todos: agent ? [] : database.listTodos(roomId),
         schedules: agent ? [] : database.listSchedules(roomId),

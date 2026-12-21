@@ -40,7 +40,7 @@ describe("service CLI", { timeout: 60_000 }, () => {
     expect(output.startsWith("---\nname: superhive\n")).toBe(true);
     expect(output).toContain("hive join");
     // 房间规则与 /agent.md 同源
-    expect(output).toContain("只有被明确 @ 时才回复");
+    expect(output).toContain("接话以服务端本轮派发为准");
   });
 
   it("documents the all-rooms default for join", async () => {

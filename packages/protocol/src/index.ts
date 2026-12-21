@@ -917,6 +917,8 @@ export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 export const invocationSchema = z.object({
   gitHandoff: gitHandoffSchema.optional(),
   gitHead: gitShaSchema.optional(),
+  /** 仅 Agent 重连快照：与实时 agent.mentioned.lead 一致，交给主 Agent 接话。 */
+  lead: z.boolean().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   messageId: z.string().uuid(),

@@ -96,9 +96,10 @@ type PreparedPrompt = {
   full: boolean;
   /**
    * 这一轮交给 Runtime 的系统规则：拼提示词时取一份定下来，发出去和记摘要都用它；
-   * 主 Agent 换人会在一轮中途重拼规则，不能拿那时的新规则记成「已发过」
+   * 身份变动会在一轮中途重拼规则，不能拿那时的新规则记成「已发过」
    */
   instructions: string;
+  instructionsChanged: boolean;
   threadId?: string;
   whiteboardSnapshot?: PromptContextSnapshot;
   membersSnapshot?: PromptContextSnapshot;
@@ -290,8 +291,6 @@ const MAX_UNDELIVERED_REPORTS = 50;
 const MAX_PARKED_SESSIONS = 16;
 /** 房间主对话所在的那一道；子任务各自一道（键是开启它的那次委派的调用 ID） */
 export const MAIN_LANE = "main";
-/** 这些 Provider 续接会话时不会换上新的系统 / 开发者规则（ACP 等由 refreshInstructions 重新注入） */
-const RESUMED_SYSTEM_PROMPT_PROVIDERS = new Set(["claude", "codex"]);
 /**
  * 会在回复里报告「这一轮压缩过上下文」的 Runtime（见 AgentReply.compacted）：
  * 同一会话里之前发过的成员、白板一直在上下文里，压缩过才需要补发全量，定时重发只留作兜底。
@@ -333,7 +332,7 @@ export class AgentBridge {
   private readonly soloNext = new Set<string>();
   /** 服务端标明是当作主 Agent 派来的消息（没有 @ 任何人）：提示词据此说明由它接话、调度 */
   private readonly leadMessages = new Set<string>();
-  /** 房间当前的主 Agent 名字：缓存时长跟随 Claude Code 时，主 Agent 默认按 1 小时 */
+  /** 房间当前的主 Agent 名字，供每轮指定 review 方及选择 Claude Code 缓存时长 */
   private roomLeadAgent: string | undefined;
   /** 上游出错后已自动继续的次数 */
   private readonly upstreamRetries = new Map<string, number>();
@@ -1078,6 +1077,7 @@ export class AgentBridge {
       this.log(
         `[hive] #${message.seq} 上次处理中途进程退出，自动重新执行（第 ${count}/${this.tuning.crashResumeLimit} 次）`,
       );
+      if (invocation?.lead) this.leadMessages.add(messageId);
       this.enqueue(message, { invited: true });
     }
     await this.store.save(this.state);
@@ -1100,8 +1100,11 @@ export class AgentBridge {
         invocation.status === "queued" &&
         !this.isLocal(id) &&
         !this.crashResumable.has(id)
-      )
+      ) {
         this.dispatchAttempts.set(id, invocation.attempts);
+        if (invocation.lead) this.leadMessages.add(id);
+        else this.leadMessages.delete(id);
+      }
     }
     if (!this.stateExisted) {
       // 首次加入不回放历史聊天，但服务端仍为本 Agent 挂着的 queued 调用要接着做，
@@ -1695,7 +1698,12 @@ export class AgentBridge {
         const runtime = this.responder;
         const note = this.takeWorkspaceNote([message]);
         const [answered] = await this.answeredQuestions([message], []);
-        const steer = buildSteerPrompt(message, await this.attachmentPaths([message]), answered);
+        const steer = buildSteerPrompt(
+          message,
+          await this.attachmentPaths([message]),
+          answered,
+          this.dispatchFor([message]),
+        );
         const prompt = note ? `${note}\n\n${steer}` : steer;
         if (
           this.active === active &&
@@ -2389,6 +2397,7 @@ export class AgentBridge {
           instructions: prompt.instructions,
           prompt: prompt.text,
           refreshInstructions: prompt.full,
+          ...(prompt.instructionsChanged ? { instructionsChanged: true } : {}),
           ...(active.toolUsed ? { preventSessionReset: true } : {}),
           beforeTurnStart: async () => {
             const inflight = this.state.inflight;
@@ -3281,14 +3290,21 @@ export class AgentBridge {
     return settings;
   }
 
-  /** 房间信息变了（房间设置、或多房间模式定时对账）：记下当前主 Agent，下一轮按新身份选缓存时长 */
+  /** 主 Agent 换人只改变派发说明中的 review 方和缓存时长，不能把它写死在会话规则里。 */
   updateRoom(room: RoomSummary): void {
     if (room.id !== this.options.roomId) return;
-    if (room.leadAgent === this.roomLeadAgent) return;
     this.roomLeadAgent = room.leadAgent;
-    // 规则里写着主 Agent 的名字（人直接派的代码改动交给它 review）：换人后重拼，
-    // 摘要变了下一轮就发完整上下文，续接的会话里补发一次新规则
-    if (this.instructions) this.rebuildInstructions();
+  }
+
+  private dispatchFor(triggers: ChatMessage[]) {
+    return {
+      provider: this.options.provider,
+      agentName: this.options.username,
+      ...(this.roomLeadAgent ? { leadAgent: this.roomLeadAgent } : {}),
+      leadMessageIds: triggers
+        .filter((message) => this.leadMessages.has(message.id))
+        .map((message) => message.id),
+    };
   }
 
   /**
@@ -3302,7 +3318,7 @@ export class AgentBridge {
     if (this.instructions) this.rebuildInstructions();
   }
 
-  /** 按当前的服务器规则、工作目录和主 Agent 拼出系统规则 */
+  /** 按当前的服务器规则、工作目录和角色描述拼出系统规则 */
   private rebuildInstructions(): void {
     this.instructions = buildDeveloperInstructions({
       provider: this.options.provider,
@@ -3311,7 +3327,6 @@ export class AgentBridge {
       serverRules: this.serverRules,
       ...(this.options.access ? { access: this.options.access } : {}),
       ...(this.options.cwd ? { workspace: this.workspaceInfo(this.options.cwd) } : {}),
-      ...(this.roomLeadAgent ? { leadAgent: this.roomLeadAgent } : {}),
     });
   }
 
@@ -3694,9 +3709,13 @@ export class AgentBridge {
           this.log(`[hive] ${error instanceof Error ? error.message : String(error)}`);
         }),
     ]);
+    const instructions = this.instructions;
+    const instructionsChanged =
+      Boolean(this.state.threadId) &&
+      this.state.instructionsDigest !== this.instructionsDigest(instructions);
     const full =
       !this.state.threadId ||
-      this.state.instructionsDigest !== this.instructionsDigest() ||
+      instructionsChanged ||
       this.state.compactedSinceFull === true ||
       (this.state.briefTurns ?? 0) >= this.tuning.fullPromptEveryTurns ||
       Date.now() - lastFull >= this.tuning.fullPromptEveryMs;
@@ -3715,24 +3734,17 @@ export class AgentBridge {
       ...triggers,
       ...receiptResults.flatMap((entry) => (entry.result ? [entry.result] : [])),
     ]);
-    // Claude --resume 与 Codex 线程都沿用会话创建时的系统规则：规则更新后在这一轮把完整新规则补发一次
-    const instructions = this.instructions;
+    // Claude --resume 沿用会话创建时的规则。Codex 在发起回合前单独更新开发者指令。
     const rulesUpdated =
-      Boolean(this.state.threadId && this.state.instructionsDigest) &&
-      this.state.instructionsDigest !== this.instructionsDigest(instructions) &&
-      RESUMED_SYSTEM_PROMPT_PROVIDERS.has(this.options.provider);
+      this.options.provider === "claude" && this.state.instructionsDigest && instructionsChanged;
     const prompt = buildMentionPrompt({
-      provider: this.options.provider,
+      ...this.dispatchFor(triggers),
       messages: context,
       triggers,
       receiptResults,
       answeredQuestions,
       contextBudgetTokens: contextBudgetFromEnv(),
       mode: full ? "full" : "brief",
-      agentName: this.options.username,
-      leadMessageIds: triggers
-        .filter((message) => this.leadMessages.has(message.id))
-        .map((message) => message.id),
       ...(membersUpdate ? { membersUpdate } : {}),
       ...(whiteboardUpdate ? { whiteboardUpdate } : {}),
       ...(membersSnapshot && !membersUpdate ? { membersUnchanged: true } : {}),
@@ -3746,6 +3758,7 @@ export class AgentBridge {
         : prompt,
       full,
       instructions,
+      instructionsChanged,
       ...(this.state.threadId ? { threadId: this.state.threadId } : {}),
       ...(whiteboardSnapshot ? { whiteboardSnapshot } : {}),
       ...(membersSnapshot ? { membersSnapshot } : {}),

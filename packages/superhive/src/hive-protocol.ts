@@ -169,6 +169,8 @@ export type InvocationStatus =
 export type Invocation = {
   gitHandoff?: GitHandoff;
   gitHead?: string;
+  /** 仅 Agent 重连快照：与实时 agent.mentioned.lead 一致，交给主 Agent 接话。 */
+  lead?: boolean;
   id: string;
   roomId: string;
   messageId: string;
