@@ -72,7 +72,11 @@ function fakeLocal(overrides: Partial<LocalAgentsState> = {}): LocalAgentsState 
         provider: "claude",
       },
     ],
-    providers: [{ provider: "codex", installed: true }],
+    providers: [
+      { provider: "codex", installed: true },
+      { provider: "mcode", installed: true },
+      { provider: "hermes", installed: true },
+    ],
     refreshAgents: vi.fn(async () => undefined),
     refreshProviders: vi.fn(async () => undefined),
     joinRemote: vi.fn(async () => ({ id: "j1", status: "starting" })),
@@ -728,6 +732,7 @@ describe("别人的房间里点了「带入我的 Agent」：一个面板带进�
     await screen.findByRole("dialog");
     expect(screen.getByText(/^它只能进这个房间，和你一样.*到期；/)).toBeTruthy();
     fireEvent.click(screen.getByRole("combobox", { name: "用哪个本机 Agent" }));
+    expect(screen.queryByRole("option", { name: /Hermes Agent|MiniMax Code/ })).toBeNull();
     fireEvent.click(await screen.findByRole("option", { name: /Codex CLI/ }));
     const name = screen.getByLabelText(/^它在房间里的名字/) as HTMLInputElement;
     expect(name.value).toBe("alice-codex");

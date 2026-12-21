@@ -46,6 +46,8 @@ import { createKimiResponder } from "./kimi-client.js";
 import { createQoderResponder } from "./qoder-client.js";
 import { createQwenResponder } from "./qwen-client.js";
 import { createCodebuddyResponder } from "./codebuddy-client.js";
+import { createMcodeResponder } from "./mcode-client.js";
+import { createHermesResponder } from "./hermes-client.js";
 import { createKiroResponder } from "./kiro-client.js";
 import { createPiCliResponder } from "./pi-cli-client.js";
 import { agentCliVersionGap } from "./cli-min-versions.js";
@@ -65,6 +67,7 @@ import { createInterface } from "node:readline/promises";
 import { bindGitProject } from "./git-handoff.js";
 import { allowedWorkspaceRoots, resolveRoomWorkspace } from "./workspace.js";
 import {
+  assertRuntimeAccess,
   EchoResponder,
   type AgentAccessMode,
   type AgentProvider,
@@ -109,10 +112,11 @@ SuperHive Agent
   --room ID         只加入指定房间；省略时加入服务器上所有未归档房间，
                     并自动跟随房间的新建与归档
   --provider NAME   codex、claude、copilot、openclaw、opencode、omp、gemini、agy、grok、
-                    qoder、qodercn、kimi、dsh、qwen、codebuddy、kiro、picli 或 bee
+                    qoder、qodercn、kimi、dsh、qwen、codebuddy、mcode、hermes、kiro、picli 或 bee
                     （默认 codex；bee 是 Hive 内置的 Agent，不用另装 CLI，key 在 ~/.superhive/bee；
                     picli 是你自己装的 pi，用你 ~/.pi 里的配置和扩展）
   --access MODE     read-only、workspace 或 full（默认 read-only）
+                    mcode 和 hermes 需明确选 workspace 或 full，并用 --cwd 指定目录
   --persona TEXT    Agent 的角色描述
   --room-persona ID:BASE64URL    接入向导生成的单个房间的角色描述
   --background      在后台运行：关掉终端也在线，日志写到 ~/.superhive/remote-joins/。
@@ -148,6 +152,8 @@ SuperHive Agent
   --dsh PATH        DeepSeek Harness 命令（默认 dsh）
   --qwen PATH       Qwen Code 命令（默认 qwen）
   --codebuddy PATH  CodeBuddy Code 命令（默认 codebuddy）
+  --mcode PATH      MiniMax Code 命令（默认 mcode）
+  --hermes PATH     Hermes Agent 命令（默认 hermes，需要 ACP 依赖）
   --kiro PATH       Kiro CLI 命令（默认 kiro-cli）
   --picli PATH      你自己装的 pi 命令（默认 pi）
   --model NAME      provider 使用的可选模型（opencode 为 provider/model 格式）
@@ -286,6 +292,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       dsh: { type: "string", default: "dsh" },
       qwen: { type: "string", default: "qwen" },
       codebuddy: { type: "string", default: "codebuddy" },
+      mcode: { type: "string", default: "mcode" },
+      hermes: { type: "string", default: "hermes" },
       kiro: { type: "string", default: "kiro-cli" },
       picli: { type: "string", default: "pi" },
       model: { type: "string" },
@@ -338,6 +346,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     "dsh",
     "qwen",
     "codebuddy",
+    "mcode",
+    "hermes",
     "kiro",
     "picli",
     "bee",
@@ -345,7 +355,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   ];
   if (!supportedProviders.includes(providerValue as AgentProvider)) {
     throw new Error(
-      `不支持的 provider “${providerValue}”；当前可用：codex、claude、copilot、openclaw、opencode、omp、gemini、agy、grok、qoder、qodercn、kimi、dsh、qwen、codebuddy、kiro、picli、bee。`,
+      `不支持的 provider “${providerValue}”；当前可用：codex、claude、copilot、openclaw、opencode、omp、gemini、agy、grok、qoder、qodercn、kimi、dsh、qwen、codebuddy、mcode、hermes、kiro、picli、bee。`,
     );
   }
   const provider = providerValue as AgentProvider;
@@ -355,6 +365,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     throw new Error(`不支持的 access “${accessValue}”；当前可用：read-only、workspace、full。`);
   }
   const access = accessValue as AgentAccessMode;
+  assertRuntimeAccess(provider, access);
   const codexTransport = parsed.values["codex-transport"];
   if (codexTransport === "mcp") {
     throw new Error(
@@ -437,6 +448,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     dsh: "通用协作 Agent",
     qwen: "通用协作 Agent",
     codebuddy: "通用协作 Agent",
+    mcode: "通用协作 Agent",
+    hermes: "通用协作 Agent",
     kiro: "通用协作 Agent",
     picli: "通用协作 Agent",
     bee: "通用协作 Agent",
@@ -463,6 +476,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     dsh: parsed.values.dsh,
     qwen: parsed.values.qwen,
     codebuddy: parsed.values.codebuddy,
+    mcode: parsed.values.mcode,
+    hermes: parsed.values.hermes,
     kiro: parsed.values.kiro,
     picli: parsed.values.picli,
     // 内置的 Bee，在本进程里跑，没有命令
@@ -485,6 +500,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     dsh: "DeepSeek Harness",
     qwen: "Qwen Code",
     codebuddy: "CodeBuddy",
+    mcode: "MiniMax Code",
+    hermes: "Hermes Agent",
     kiro: "Kiro",
     picli: "pi",
     bee: "Bee",
@@ -679,6 +696,17 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
           access,
           ...(parsed.values.model ? { model: parsed.values.model } : {}),
         });
+      case "mcode":
+      case "hermes": {
+        const create = provider === "mcode" ? createMcodeResponder : createHermesResponder;
+        return create({
+          command,
+          cwd,
+          hive,
+          access,
+          ...(parsed.values.model ? { model: parsed.values.model } : {}),
+        });
+      }
       case "kiro":
         return createKiroResponder({
           command,
@@ -1000,6 +1028,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       "dsh",
       "qwen",
       "codebuddy",
+      "mcode",
+      "hermes",
       "kiro",
       "picli",
       "bee",
@@ -1022,6 +1052,11 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   if (provider === "grok" && access === "workspace") {
     console.warn(
       "[hive] Grok Build 的 agent 模式不认它自己的沙箱：工作区档只把写文件限制在工作目录内，跑命令不受目录限制（和本机用户权限一样）。需要命令也隔离时请改用 codex 或 claude。",
+    );
+  }
+  if ((provider === "mcode" || provider === "hermes") && access === "workspace") {
+    console.warn(
+      `[hive] ${providerLabels[provider]} 可直接编辑工作区，终端命令不受工作目录限制。运行时也可能允许写入临时目录。`,
     );
   }
   if (

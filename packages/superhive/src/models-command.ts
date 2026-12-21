@@ -40,14 +40,14 @@ import { noSelfUpdateEnv } from "./cli-self-update.js";
 const usage = `
 用法：
   hive models --provider codex|claude|copilot|opencode|omp|openclaw|gemini|agy|grok|qoder|qodercn|kimi|dsh|
-                         qwen|codebuddy|kiro|picli|bee
+                         qwen|codebuddy|mcode|hermes|kiro|picli|bee
               [--command PATH] [--cwd DIR] [--json]
 
 列出这个 Agent CLI 能用的模型，供网页上选择模型、「换个模型重试」使用。
 codex 走自定义网关（当前 provider 有 base_url）时按它实际生效的配置（--cwd 是 Agent 的工作目录，
 项目里的 .codex/config.toml 会盖过全局配置）请求 {base_url}/models，拉不到或用官方接口、账号登录时用 app-server 的
 model/list，配置里的 model 不在列表里也补在最前；opencode 用 opencode models，omp 用 omp models --json，
-openclaw 用 openclaw models list --json，gemini、agy、copilot、qoder、qodercn、kimi、dsh、qwen 经 ACP 开一个空会话读它给的模型
+openclaw 用 openclaw models list --json，gemini、agy、copilot、qoder、qodercn、kimi、dsh、qwen、mcode、hermes 经 ACP 开一个空会话读它给的模型
 （kimi、dsh 顺带读当前模型能选的思考强度；dsh 的模型写成 服务商/模型；qwen 去掉服务商后缀），
 kiro 用 kiro-cli chat --list-models --format json，codebuddy 读 codebuddy --help 里 --model 列出的模型
 （copilot 的 auto 在最前；没登录 GitHub、ACP 起不来或超时就给常用选项并说明原因），grok 经 ACP 握手读它给的模型和
@@ -77,6 +77,8 @@ export type ModelProvider =
   | "dsh"
   | "qwen"
   | "codebuddy"
+  | "mcode"
+  | "hermes"
   | "kiro"
   | "picli"
   | "bee";
@@ -123,7 +125,17 @@ export type AcpModelLister = (provider: AcpListedProvider, command: string) => P
 
 /** 从 ACP 会话里读模型的运行时 */
 export type AcpListedProvider =
-  "gemini" | "agy" | "copilot" | "grok" | "qoder" | "qodercn" | "kimi" | "dsh" | "qwen";
+  | "gemini"
+  | "agy"
+  | "copilot"
+  | "grok"
+  | "qoder"
+  | "qodercn"
+  | "kimi"
+  | "dsh"
+  | "qwen"
+  | "mcode"
+  | "hermes";
 
 /** 命令名和运行时 ID 不一样的（Server 没传命令时用） */
 const DEFAULT_COMMANDS: Partial<Record<ModelProvider, string>> = {
@@ -168,6 +180,8 @@ export const RUNTIME_EFFORTS: Partial<Record<ModelProvider, string[]>> = {
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
   grok: ["low", "medium", "high", "xhigh"],
   kimi: ["off", "low", "medium", "high", "max"],
+  mcode: ["default", "low", "medium", "high", "xhigh", "max"],
+  hermes: ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   dsh: ["off", "low", "high", "max"],
   picli: [...PI_EFFORTS],
   bee: [...PI_EFFORTS],
@@ -297,9 +311,11 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
       if (error) reject(error);
       else resolve(result);
     };
+    // Hermes 首次拉起 Gateway 并读取模型目录，冷启动可能超过普通 CLI 的探测时限。
+    const timeout = provider === "hermes" ? 45_000 : TIMEOUT_MS;
     const timer = setTimeout(
-      () => finish(new Error(`${command} 没有在 20 秒内返回模型列表`)),
-      TIMEOUT_MS,
+      () => finish(new Error(`${command} 没有在 ${timeout / 1000} 秒内返回模型列表`)),
+      timeout,
     );
     const call = (method: string, params: unknown) =>
       new Promise<any>((done, fail) => {
@@ -367,7 +383,9 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
         const closeWith =
           provider === "kimi" && init?.agentCapabilities?.sessionCapabilities?.delete
             ? "session/delete"
-            : provider === "copilot" || provider === "dsh"
+            : provider === "copilot" ||
+                provider === "dsh" ||
+                (provider === "mcode" && init?.agentCapabilities?.sessionCapabilities?.close)
               ? "session/close"
               : undefined;
         if (closeWith && typeof session?.sessionId === "string")
@@ -899,6 +917,8 @@ export async function listModels(options: {
       provider === "qodercn" ||
       provider === "kimi" ||
       provider === "dsh" ||
+      provider === "mcode" ||
+      provider === "hermes" ||
       provider === "qwen"
     )
       models = parseAcpSession(
@@ -1195,6 +1215,8 @@ const PROVIDERS: readonly ModelProvider[] = [
   "dsh",
   "qwen",
   "codebuddy",
+  "mcode",
+  "hermes",
   "kiro",
   "picli",
   "bee",

@@ -684,7 +684,10 @@ export function SidePanel({
                         className="member-invite-action"
                         data-entry="bring-agent"
                         aria-haspopup="dialog"
-                        onClick={openGuestAgentDialog}
+                        onClick={(event) => {
+                          event.currentTarget.focus({ preventScroll: true });
+                          openGuestAgentDialog();
+                        }}
                       >
                         <Icon name="plug" size={16} />
                         <span>

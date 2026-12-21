@@ -201,6 +201,21 @@
   padding: 20px 24px 24px;
 }
 
+/* 列表长时把标题和过滤框留在原位。窗口过矮时也至少能看到一项。 */
+.agent-dialog-body:has(.provider-filter) {
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-dialog-body .provider-choices {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.agent-dialog-body .provider-choices:has(.provider-group) {
+  min-height: 100px;
+}
+
 .agent-step-heading {
   margin-bottom: 16px;
 }
@@ -216,6 +231,27 @@
   flex: 0 0 auto;
   margin-left: auto;
   font-size: var(--text-sm);
+}
+
+.agent-step-title:has(.provider-filter) {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.agent-step-title .provider-filter {
+  width: min(220px, 100%);
+}
+@container agent-step (max-width: 560px) {
+  .agent-step-title .provider-filter {
+    order: 1;
+    width: 100%;
+  }
+}
+
+@container agent-step (max-width: 300px) {
+  .agent-step-title {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
 }
 
 .agent-step-heading h3 {
@@ -638,6 +674,10 @@
   gap: 8px;
 }
 
+.access-selector:has(> button:nth-child(2):last-child) {
+  --access-count: 2;
+}
+
 .access-selector button {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr);
@@ -728,7 +768,7 @@
 
 @container agent-step (min-width: 760px) {
   .agent-access-choices {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(var(--access-count, 3), minmax(0, 1fr));
   }
 }
 
@@ -1441,6 +1481,13 @@
 
   .connection-details[open] dl {
     width: min(320px, calc(100vw - 32px));
+  }
+}
+
+/* 超窄屏聚焦过滤框时，避免浏览器按页面的 320px 最小宽度横移底部弹窗。 */
+@media (max-width: 319px) {
+  body:has(.agent-dialog-layer, .room-dialog.invite-dialog) {
+    min-width: 0;
   }
 }
 
