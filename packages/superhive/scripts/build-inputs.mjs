@@ -39,6 +39,7 @@ export const BUILD_INPUTS = [
   "apps/server/tsconfig.json",
   // 网页：src、public、index.html，还有 vite 配置和它引用的插件
   "apps/web",
+  "examples/plugins/testing",
 ];
 
 /** 构建产物：缺一个就要重新构建；上次构建以后哪个被单独重写过（大小或修改时间变了），也不再信这条记录 */

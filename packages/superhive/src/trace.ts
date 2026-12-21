@@ -457,6 +457,8 @@ const readOnlyHiveTools = new Set([
   "hive_members_list",
   "hive_board_read",
   "hive_todo_list",
+  "hive_plugin_list",
+  "hive_plugin_read",
   "hive_attachment_read",
   "hive_schedule_list",
   "hive_wait",

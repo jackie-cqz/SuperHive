@@ -427,7 +427,7 @@ export function registerLocalAgentRoutes(
   function ownerOnly(
     request: FastifyRequest,
   ): Partial<Pick<Extract<LocalSessionResponse, { enabled: false }>, "owner">> {
-    if (!rooms.storage) return {};
+    if (!rooms.storage && !rooms.plugins) return {};
     const device = deviceOf(request);
     if (staleDevice(request, device)) return {};
     if (device) return { owner: { mode: "device", hostLabel } };
@@ -1047,6 +1047,7 @@ export function registerLocalAgentRoutes(
     rooms.plugins.setMcpWriter(
       runtimeConfig
         ? {
+            canInstall: Boolean(supervisor),
             put: (provider, entry, server) =>
               runtimeConfig.putMcp(provider, entry, { transport: "stdio", ...server }),
             remove: (provider, entry) => runtimeConfig.deleteMcp(provider, entry),
@@ -1055,7 +1056,7 @@ export function registerLocalAgentRoutes(
     );
     registerPluginLocalRoutes(app, {
       registry: rooms.plugins,
-      authorizeLocal: (request, reply) => Boolean(authorize(request, reply)),
+      authorizeLocal: (request, reply) => Boolean(authorize(request, reply, "owner", true)),
       audit: (action, id, detail) =>
         app.log.info({ plugin: id, action, detail }, "plugin grant changed"),
     });

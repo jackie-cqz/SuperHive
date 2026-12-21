@@ -675,7 +675,11 @@ export function App({
   }, [telemetryReady, local.mode, locale]);
   // 「Agent 运行时」「插件」「其他设备」只给房主：本机页面或房主凭据登录的设备（两者同等）
   const visibleSettingsTabs = settingsTabs.filter((tab) =>
-    tab.id === "runtimes" || tab.id === "plugins" || tab.id === "devices" ? local.enabled : true,
+    tab.id === "plugins"
+      ? local.ownerAccess
+      : tab.id === "runtimes" || tab.id === "devices"
+        ? local.enabled
+        : true,
   );
   useEffect(() => {
     if (!isOwner || !local.enabled) return;
