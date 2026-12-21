@@ -108,7 +108,8 @@ export function registerRemoteJoinRoutes(
       });
     }
     const runtime = body.runtime ?? base!.provider;
-    const access = body.access ?? base?.access ?? "read-only";
+    // 本机 Agent 的授权只适用于原运行时。换运行时后，未指定权限时按新接入处理。
+    const access = body.access ?? (base?.provider === runtime ? base.access : "read-only");
     const cwd = body.cwd ?? base?.cwd ?? undefined;
     const model = body.model ?? base?.model ?? undefined;
     if (access === "read-only" && !supportsReadOnlyAccess(runtime)) {

@@ -87,7 +87,7 @@ export const createRemoteJoinRequestSchema = z
     /** workspace / full 必填：本机绝对路径 */
     cwd: z.string().trim().min(1).max(4096).optional(),
     model: z.string().trim().min(1).max(200).optional(),
-    /** 沿用某个本机 Agent 的运行时、模型、工作目录和权限档（body 里填的优先） */
+    /** 沿用本机 Agent 的运行时、模型和工作目录，权限只在运行时相同时沿用。显式传入的字段优先。 */
     agentId: z.string().uuid().optional(),
   })
   .refine((value) => value.runtime !== undefined || value.agentId !== undefined, {

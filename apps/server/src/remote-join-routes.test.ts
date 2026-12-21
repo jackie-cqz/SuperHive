@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  CreateRemoteJoinRequest,
+  LocalAgentAccess,
+  LocalAgentProvider,
+} from "@superhive/protocol";
 import { buildApp } from "./app.js";
+import { HiveDatabase } from "./database.js";
 import type { RunJoinCli } from "./remote-join-routes.js";
 import { readRecord, remoteJoinId, writeRecord, type RemoteJoinRecord } from "./remote-joins.js";
 
@@ -45,9 +51,9 @@ describe("/api/local/remote-joins", () => {
     };
   }
 
-  async function setup(runJoinCli?: RunJoinCli) {
+  async function setup(runJoinCli?: RunJoinCli, databasePath = ":memory:") {
     const app = await buildApp({
-      databasePath: ":memory:",
+      databasePath,
       token: "join-token",
       staticDir: "/definitely-not-present",
       remoteJoins: { dir, ...(runJoinCli ? { runJoinCli } : {}) },
@@ -63,6 +69,41 @@ describe("/api/local/remote-joins", () => {
       ownerToken?: string;
     };
     return { app, owner: { "x-hive-owner": session.ownerToken ?? "" } };
+  }
+
+  async function joinFromAgent(
+    provider: LocalAgentProvider,
+    access: LocalAgentAccess,
+    overrides: Pick<CreateRemoteJoinRequest, "runtime" | "access">,
+  ) {
+    const databasePath = path.join(dir, "hive.sqlite");
+    const db = new HiveDatabase(databasePath);
+    const { id } = db.createLocalAgent({ provider, name: "local", access, cwd: dir, model: null });
+    db.setLocalAgentAutostart(id, false);
+    db.close();
+    const runJoinCli = vi.fn<RunJoinCli>(async (_, args) => {
+      const option = (name: string) => args.find((arg) => arg.startsWith(name))!.slice(name.length);
+      writeRecord(
+        dir,
+        record({ runtime: option("--provider="), access: option("--access="), cwd: dir }),
+      );
+      return { ok: true };
+    });
+    const { app, owner } = await setup(runJoinCli, databasePath);
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/local/remote-joins",
+      headers: owner,
+      payload: {
+        server: SERVER,
+        roomId: "kx001",
+        name: "win-claude",
+        token: "t",
+        agentId: id,
+        ...overrides,
+      },
+    });
+    return { response, launches: runJoinCli.mock.calls.length };
   }
 
   it("lists the shared registry and needs the owner", async () => {
@@ -102,6 +143,36 @@ describe("/api/local/remote-joins", () => {
       expect(runJoinCli).not.toHaveBeenCalled();
     },
   );
+
+  describe.each(["workspace", "full"] as const)("saved %s access", (access) => {
+    it.each([
+      ["codex", "mcode"],
+      ["codex", "hermes"],
+      ["mcode", "hermes"],
+      ["hermes", "mcode"],
+    ] as const)("does not carry permissions from %s to %s", async (provider, runtime) => {
+      const { response, launches } = await joinFromAgent(provider, access, { runtime });
+      expect(launches).toBe(0);
+      expect(response.statusCode).toBe(400);
+      expect(response.json().code).toBe("LOCAL_AGENT_ACCESS_UNSUPPORTED");
+    });
+
+    it.each(["hermes", "mcode"] as const)("can reuse the same %s runtime", async (provider) => {
+      const { response } = await joinFromAgent(provider, access, { runtime: provider });
+      expect(response.statusCode).toBe(201);
+      expect(response.json().join).toMatchObject({ runtime: provider, access });
+    });
+  });
+
+  it.each([
+    [{}, "hermes", "full"],
+    [{ runtime: "codex" }, "codex", "read-only"],
+    [{ runtime: "mcode", access: "workspace" }, "mcode", "workspace"],
+  ] as const)("resolves remote join overrides %j", async (overrides, runtime, access) => {
+    const { response } = await joinFromAgent("hermes", "full", overrides);
+    expect(response.statusCode).toBe(201);
+    expect(response.json().join).toMatchObject({ runtime, access });
+  });
 
   it("brings an agent in through hive join --background, token in the environment only", async () => {
     const runJoinCli = vi.fn<RunJoinCli>(async () => {
