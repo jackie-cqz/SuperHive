@@ -1391,7 +1391,7 @@
 }
 
 .access-selector.compact {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--access-count, 3), minmax(0, 1fr));
 }
 
 .access-selector.compact button {

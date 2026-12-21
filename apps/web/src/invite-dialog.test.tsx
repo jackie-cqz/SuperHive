@@ -464,6 +464,91 @@ describe("InviteDialog 撤销邀请", () => {
 });
 
 describe("GuestAgentDialog（浏览器里、老版本桌面端里的「带入我的 Agent」）", () => {
+  it("先关运行时列表，再关授权弹窗，焦点回到入口", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const view = render(
+      <GuestAgentDialog
+        base="http://hive:8787"
+        guestToken="hvs_guest"
+        roomId="build"
+        username="alice"
+        expiresAt={null}
+        onClose={onClose}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    const name = screen.getByLabelText(/^Agent 名字/);
+    await user.click(name);
+    fireEvent.keyDown(name, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    const picker = screen.getByRole("combobox", { name: "用哪个 Agent" });
+    await user.click(picker);
+    await screen.findByRole("listbox");
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(picker);
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
+  it.each(["MiniMax Code", "Hermes Agent"])(
+    "requires explicit workspace permission before generating a guest command for %s",
+    async (label) => {
+      const user = userEvent.setup();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                username: "guest",
+                expiresAt: null,
+                command:
+                  "hive join --server http://hive:8787 --room build --name guest --token hvs_agent12345",
+              }),
+              { status: 201 },
+            ),
+        ),
+      );
+      render(
+        <GuestAgentDialog
+          base="http://hive:8787"
+          guestToken="hvs_guest"
+          roomId="build"
+          username="alice"
+          expiresAt={null}
+          onClose={vi.fn()}
+        />,
+      );
+      await user.click(screen.getByRole("combobox", { name: "用哪个 Agent" }));
+      await user.click(await screen.findByRole("option", { name: label }));
+      const submit = screen.getByRole("button", { name: "生成接入命令" }) as HTMLButtonElement;
+      expect(submit.disabled).toBe(true);
+      await user.click(screen.getByRole("checkbox", { name: /工作区权限/ }));
+      await user.click(submit);
+      expect(await screen.findByText(/--access workspace --cwd \. --background/)).toBeTruthy();
+      await user.click(screen.getByRole("combobox", { name: "用哪个 Agent" }));
+      const other = label === "MiniMax Code" ? "Hermes Agent" : "MiniMax Code";
+      await user.click(await screen.findByRole("option", { name: other }));
+      expect(screen.queryByRole("status")).toBeNull();
+      expect((screen.getByLabelText(/^Agent 名字/) as HTMLInputElement).value).toBe("guest");
+      expect(screen.getByRole("checkbox", { checked: false })).toBeTruthy();
+      await user.click(screen.getByRole("checkbox"));
+      expect(screen.getByRole("status").textContent).toContain(
+        other === "MiniMax Code" ? "--provider mcode" : "--provider hermes",
+      );
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
+
   it("一个对话框：名字先替人填好、跟着运行时换；生成后命令和「用客户端带进来」都在这里，没有第二个窗口", async () => {
     const user = userEvent.setup();
     const posted: unknown[] = [];

@@ -150,6 +150,7 @@ function ProviderCopy({
 
 export function ProviderChoices({
   local,
+  providers = selectableAgentProviders,
   provider,
   chosen,
   choose,
@@ -159,6 +160,7 @@ export function ProviderChoices({
   cliNote,
 }: {
   local: LocalAgentsState;
+  providers?: readonly SelectableAgentProvider[];
   provider: SelectableAgentProvider;
   /** 选过、并且装了（没装的就算之前选过也不算） */
   chosen: boolean;
@@ -171,16 +173,14 @@ export function ProviderChoices({
   cliNote?: ReactNode;
 }) {
   const ids = useId();
-  const ready = selectableAgentProviders.filter((item) => providerSelectable(local, item));
+  const ready = providers.filter((item) => providerSelectable(local, item));
   const clis = ready.filter((item) => !isBuiltinRuntime(item));
-  const broken = selectableAgentProviders.filter(
-    (item) => providerBroken(local, item) && !isBuiltinRuntime(item),
-  );
-  const outdated = selectableAgentProviders.filter(
+  const broken = providers.filter((item) => providerBroken(local, item) && !isBuiltinRuntime(item));
+  const outdated = providers.filter(
     (item) => providerTooOld(local, item) && !isBuiltinRuntime(item),
   );
   // 内置的 Bee 不进「未安装」：用不了也在「内置」一组说明原因
-  const missing = selectableAgentProviders.filter(
+  const missing = providers.filter(
     (item) => providerMissing(local, item) && !isBuiltinRuntime(item),
   );
   const beeProblem = builtinBeeProblem(providerInfo(local, "bee"));
@@ -305,7 +305,8 @@ export function ProviderChoices({
             }
           : {})}
       >
-        {builtin}
+        {providers.length === 0 && <p role="status">{t("没有匹配的 Agent")}</p>}
+        {providers.includes("bee") && builtin}
         {clis.length + broken.length > 0 && (
           <section className="provider-group" role="group" aria-labelledby={`${ids}-cli`}>
             <GroupHead

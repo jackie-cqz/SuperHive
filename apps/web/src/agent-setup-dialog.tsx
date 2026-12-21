@@ -1,4 +1,8 @@
-import type { MetaResponse, RemovedLocalAgent } from "@superhive/protocol";
+import {
+  supportsReadOnlyAccess,
+  type MetaResponse,
+  type RemovedLocalAgent,
+} from "@superhive/protocol";
 import { t } from "./i18n";
 import { Icon } from "./app-icons";
 import { DocsLink } from "./docs-link";
@@ -6,6 +10,7 @@ import {
   agentSetupSteps,
   agentCommandFor,
   agentProviderLabel,
+  selectableAgentProviders,
   agentAccessOptions,
   AgentSetupStep,
   type AgentAccessMode,
@@ -20,6 +25,8 @@ import { LanShareNote } from "./host-settings";
 import { useCallback, useState, type RefObject, type Dispatch, type SetStateAction } from "react";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
+import { Input } from "./input";
+import { SELECT_FILTER_THRESHOLD } from "./select";
 import { AccessSelector } from "./access-selector";
 import { ShareAddressSelect, useShareAddress, withServerUrl } from "./share-address";
 import { BeeCard, BeeCardShell } from "./bee-card";
@@ -60,6 +67,14 @@ function cliLoginNote(provider: SelectableAgentProvider): string | undefined {
     case "codebuddy":
       return t(
         "CodeBuddy 要先登录：在这台电脑的终端运行一次 codebuddy，输入 /login 登录 CodeBuddy 账号（国内版用微信，国际版用 Google 或 GitHub）；也可以在启动 Hive 的环境里设 CODEBUDDY_API_KEY。没登录时它会在房间里说明原因，不会卡住。",
+      );
+    case "mcode":
+      return t(
+        "运行 mcode login 登录 MiniMax Code，或使用已配置的自定义模型。如果看到 NODE_MODULE_VERSION 错误，请确认登录终端里运行 mcode 的 Node.js 版本与安装时一致。",
+      );
+    case "hermes":
+      return t(
+        "先运行 hermes setup 配置模型，再运行 hermes acp --check 检查 ACP 依赖。Hermes 通过 Gateway 运行，支持工作区和完全访问。",
       );
     case "kiro":
       return t(
@@ -164,19 +179,34 @@ export function AgentSetupDialog({
   }
   // 没装、装了跑不起来、版本太旧的不能选：之前选过、后来发现用不了（或重新接入时运行时已经卸了）也当没选，
   // 「下一步」不可用
-  const chosen = agentProviderChosen && providerSelectable(local, agentProvider);
+  const [filter, setFilter] = useState("");
+  const query = filter.trim().toLowerCase();
+  const providers = selectableAgentProviders.filter((item) =>
+    `${item} ${agentProviderLabel(item)}`.toLowerCase().includes(query),
+  );
+  const chosen =
+    agentProviderChosen &&
+    providers.includes(agentProvider) &&
+    providerSelectable(local, agentProvider);
   // Claude Code 会按环境里的 API key 计费（不走订阅）：选中它时说一声
   const apiKeyEnv = providerInfo(local, agentProvider)?.apiKeyEnv;
   const billingNote = apiKeyEnv ? apiKeyBillingNote(apiKeyEnv) : undefined;
   // 内置的 Bee 不用装，但要先有服务商、key 和模型：在这台电脑上能就地配的，配齐了才能下一步
   const [beeReady, setBeeReady] = useState(false);
   const beeChosen = chosen && agentProvider === "bee";
+  // 默认值和上一个运行时的选择都不能代替用户给当前运行时授权。
+  const [accessConfirmed, setAccessConfirmed] = useState(false);
+  const accessBlocked =
+    agentStep === 2 &&
+    !supportsReadOnlyAccess(agentProvider) &&
+    (!accessConfirmed || agentAccess === "read-only");
   const beeBlocked = agentStep === 1 && beeChosen && local.enabled === true && !beeReady;
   // Bee 卡片里选的模型：只给这次接入的 Bee 用（空串表示跟着 Bee 的默认模型）
   const [beeModel, setBeeModel] = useState("");
   const chooseProvider = useCallback(
     (provider: SelectableAgentProvider) => {
       if (provider !== agentProvider) {
+        setAccessConfirmed(false);
         setCustomName(undefined);
         setIdentity(rejoin?.identity ?? "");
       }
@@ -278,6 +308,19 @@ export function AgentSetupDialog({
                         : t("在本机启动")
                       : t("复制命令，到终端运行")}
               </h3>
+              {agentStep === 1 && selectableAgentProviders.length > SELECT_FILTER_THRESHOLD && (
+                <Input
+                  className="provider-filter"
+                  type="search"
+                  size="sm"
+                  prefix={<Icon name="search" size={14} />}
+                  aria-label={t("过滤 Agent")}
+                  placeholder={t("过滤 Agent")}
+                  value={filter}
+                  onChange={(event) => setFilter(event.target.value)}
+                  onClear={() => setFilter("")}
+                />
+              )}
               {agentStep === 1 && <DocsLink to="agentSetup">{t("接入指南")}</DocsLink>}
               {agentStep === 2 && <DocsLink to="permissions">{t("权限说明")}</DocsLink>}
             </div>
@@ -296,6 +339,7 @@ export function AgentSetupDialog({
           {agentStep === 1 && (
             <ProviderChoices
               local={local}
+              providers={providers}
               provider={agentProvider}
               chosen={chosen}
               choose={chooseProvider}
@@ -341,12 +385,20 @@ export function AgentSetupDialog({
             <>
               <AccessSelector
                 className="agent-access-choices"
-                value={agentAccess}
-                onChange={chooseAgentAccess}
+                value={accessBlocked ? undefined : agentAccess}
+                onChange={(access) => {
+                  setAccessConfirmed(true);
+                  chooseAgentAccess(access);
+                }}
                 provider={agentProvider}
                 hostPlatform={local.hostPlatform}
                 labelledBy="agent-step-title"
               />
+              {accessBlocked && (
+                <p className="openclaw-access-note">
+                  {t("这个运行时不支持只读限制，请明确选择权限。")}
+                </p>
+              )}
               {agentProvider === "openclaw" && (
                 <p className="openclaw-access-note">
                   {t(
@@ -557,12 +609,14 @@ export function AgentSetupDialog({
                     ? t("先选一个 Agent")
                     : beeBlocked
                       ? t("先填好 Bee 的服务商、API key 和模型")
-                      : undefined
+                      : accessBlocked
+                        ? t("这个运行时不支持只读限制，请明确选择权限。")
+                        : undefined
                 }
               >
                 <Button
                   variant="primary"
-                  disabled={(agentStep === 1 && !chosen) || beeBlocked}
+                  disabled={(agentStep === 1 && !chosen) || beeBlocked || accessBlocked}
                   onClick={() => goToAgentStep((agentStep + 1) as AgentSetupStep)}
                 >
                   <span>{t("下一步")}</span>

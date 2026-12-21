@@ -1,0 +1,51 @@
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    # main 的必过检查按这个名字匹配。不要按路径跳过整个工作流。
+    name: SuperHive CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # pull_request 默认检出预合并提交。不给 PR 脚本留下 Git 凭据。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - run: pnpm install --frozen-lockfile
+
+      # 集成测试会在临时 Git 仓库中提交。
+      - name: Configure Git for tests
+        run: |
+          git config --global user.name "SuperHive CI"
+          git config --global user.email "ci@superhive.invalid"
+
+      - name: Typecheck and test
+        run: pnpm test
+        env:
+          VITEST_MAX_FORKS: 2
+
+      - name: ESLint and Prettier
+        run: pnpm lint
+
+      - run: pnpm build

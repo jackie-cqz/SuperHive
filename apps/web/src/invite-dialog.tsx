@@ -10,7 +10,7 @@ import {
 import { trapTab } from "./app-dialog";
 import { returnFocus } from "./focus-return";
 import { confirmAction } from "./confirm-dialog";
-import type { Invite, Participant } from "@superhive/protocol";
+import { supportsReadOnlyAccess, type Invite, type Participant } from "@superhive/protocol";
 import {
   DURATION_PRESETS,
   createGuestAgent,
@@ -29,6 +29,7 @@ import { agentProviderLabel, guestAgentCommand, selectableAgentProviders } from 
 import { agentNameFor, type SelectableAgentProvider } from "./agent-name";
 import { localized, t } from "./i18n";
 import { Button, IconButton, buttonClass } from "./button";
+import { Checkbox } from "./checkbox";
 import { Input } from "./input";
 import { Select } from "./select";
 import { LanShareNote } from "./host-settings";
@@ -326,10 +327,45 @@ export type InvitingGuest = {
 
 type InviteView = "invite" | "sent";
 
-function focusInviteTab(dialog: HTMLElement | null) {
+function focusInviteStart(dialog: HTMLElement | null) {
   dialog
-    ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+    ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"], .dialog-close')
     ?.focus({ preventScroll: true });
+}
+
+function useInviteDialogFocus(onClose: () => void) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const opener = document.activeElement;
+    const dialog = dialogRef.current;
+    focusInviteStart(dialog);
+    return () => {
+      // 「去打开局域网访问」会转到设置，别从新面板抢回焦点。
+      const active = document.activeElement;
+      if (active && active !== document.body && !dialog?.contains(active)) return;
+      if (opener instanceof HTMLElement && opener.isConnected) returnFocus(opener);
+    };
+  }, []);
+  useEffect(() => {
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      // 续期等操作会移除正在聚焦的按钮。只在焦点已掉到页面、且邀请仍在最上层时接回。
+      if (event.key === "Tab" && event.target === document.body) {
+        const top = [...document.querySelectorAll('[aria-modal="true"], dialog[open]')].at(-1);
+        if (top !== dialogRef.current) return;
+        event.preventDefault();
+        focusInviteStart(dialogRef.current);
+        return;
+      }
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return dialogRef;
 }
 
 /** 标题右边的两个页签：邀请（主视图）、已发的邀请（N）。←→ 切换，Tab 只停在选中的那个 */
@@ -423,7 +459,7 @@ export function InviteDialog({
   const [copiedId, setCopiedId] = useState<string>();
   const [showInactive, setShowInactive] = useState(false);
   const [view, setView] = useState<InviteView>("invite");
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useInviteDialogFocus(onClose);
   /** 附近的人那块不出现（访客、Server 没有这个功能）：顶部只说邀请链接按这里的设置 */
   const [nearbyMissing, setNearbyMissing] = useState(false);
   const markNearbyMissing = useCallback(() => setNearbyMissing(true), []);
@@ -458,36 +494,6 @@ export function InviteDialog({
     const timer = window.setInterval(() => void refresh(), 5_000);
     return () => window.clearInterval(timer);
   }, [refresh, waitingDirected]);
-  useEffect(() => {
-    const opener = document.activeElement;
-    const dialog = dialogRef.current;
-    focusInviteTab(dialog);
-    return () => {
-      // 「去打开局域网访问」会转到设置，别从新面板抢回焦点。
-      const active = document.activeElement;
-      if (active && active !== document.body && !dialog?.contains(active)) return;
-      if (opener instanceof HTMLElement && opener.isConnected) returnFocus(opener);
-    };
-  }, []);
-  useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
-      // 续期等操作会移除正在聚焦的按钮。只在焦点已掉到页面、且邀请仍在最上层时接回。
-      if (event.key === "Tab" && event.target === document.body) {
-        const top = [...document.querySelectorAll('[aria-modal="true"], dialog[open]')].at(-1);
-        if (top !== dialogRef.current) return;
-        event.preventDefault();
-        focusInviteTab(dialogRef.current);
-        return;
-      }
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const fail = (reason: unknown) =>
     setError(reason instanceof Error ? reason.message : String(reason));
 
@@ -803,7 +809,7 @@ export function InviteDialog({
           // 点击标题或空状态后，正反向都从当前页签继续，避免直接落到生成或撤销按钮上。
           if (event.target === event.currentTarget) {
             event.preventDefault();
-            focusInviteTab(event.currentTarget);
+            focusInviteStart(event.currentTarget);
             return;
           }
           trapTab(event, dialogRef.current);
@@ -964,6 +970,7 @@ export function GuestAgentDialog({
   expiresAt: string | null;
   onClose: () => void;
 }) {
+  const dialogRef = useInviteDialogFocus(onClose);
   const [provider, setProvider] = useState<SelectableAgentProvider>("claude");
   // 人改过就不再替他填；没改过时跟着选的运行时换
   const [typedName, setTypedName] = useState<string>();
@@ -973,13 +980,26 @@ export function GuestAgentDialog({
   const [baseCommand, setBaseCommand] = useState<string>();
   const [copied, setCopied] = useState(false);
   // 服务端给的命令没有运行时和后台参数：在这里补上。--background 让它关掉终端也在线
-  const command = baseCommand && guestAgentCommand(baseCommand, provider);
+  const [allowWorkspace, setAllowWorkspace] = useState(false);
+  const needsWorkspace = !supportsReadOnlyAccess(provider);
+  const blocked = needsWorkspace && !allowWorkspace;
+  const command = baseCommand && guestAgentCommand(baseCommand, provider, allowWorkspace);
   const target = command ? parseJoinInput(command) : undefined;
   return (
     <div className="room-dialog-layer">
-      <Pressable className="room-dialog-scrim" aria-label={t("关闭")} onClick={onClose} />
+      <Pressable
+        className="room-dialog-scrim"
+        tabIndex={-1}
+        aria-label={t("关闭")}
+        onClick={onClose}
+      />
       <div
+        ref={dialogRef}
         className="room-dialog invite-dialog"
+        onKeyDown={(event) => {
+          if (event.key === "Tab" && !event.defaultPrevented && !event.nativeEvent.isComposing)
+            trapTab(event, dialogRef.current);
+        }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="guest-agent-title"
@@ -996,6 +1016,7 @@ export function GuestAgentDialog({
           className="room-dialog-body"
           onSubmit={(event) => {
             event.preventDefault();
+            if (blocked || busy) return;
             if (command) {
               onClose();
               return;
@@ -1005,7 +1026,11 @@ export function GuestAgentDialog({
             setBusy(true);
             setError(undefined);
             void createGuestAgent(base, guestToken, clean, roomId)
-              .then((result) => setBaseCommand(result.command))
+              .then((result) => {
+                // 凭证已经绑定这个名字，之后切换运行时只改命令里的参数。
+                setTypedName(result.username);
+                setBaseCommand(result.command);
+              })
               .catch((reason: unknown) =>
                 setError(reason instanceof Error ? reason.message : String(reason)),
               )
@@ -1020,14 +1045,14 @@ export function GuestAgentDialog({
               spellCheck={false}
               placeholder={t("例如 alice-claude")}
               // 命令里已经是这个名字了：要换名字就关掉重新生成
-              disabled={Boolean(command)}
+              disabled={busy || Boolean(baseCommand)}
               onChange={(event) => {
                 setTypedName(event.target.value);
                 setError(undefined);
               }}
             />
             <small>
-              {t("它只能进入这个房间，和你一样{0} ；你到期或被移除时，它也会一起离开。", {
+              {t("它只能进这个房间，和你一样{0}；你到期或被移除时，它也会一起离开。", {
                 0: formatDeadline(expiresAt),
               })}
             </small>
@@ -1037,12 +1062,14 @@ export function GuestAgentDialog({
             <span id="guest-agent-provider-label">{t("用哪个 Agent")}</span>
             <Select
               aria-labelledby="guest-agent-provider-label"
+              disabled={busy}
               value={provider}
               options={selectableAgentProviders.map((value) => ({
                 value,
                 label: agentProviderLabel(value),
               }))}
               onChange={(next) => {
+                setAllowWorkspace(false);
                 setProvider(next);
                 setCopied(false);
               }}
@@ -1052,6 +1079,20 @@ export function GuestAgentDialog({
             <p className="room-dialog-error" role="alert">
               {error}
             </p>
+          )}
+          {needsWorkspace && (
+            <label className="join-remote-check">
+              <Checkbox
+                checked={allowWorkspace}
+                onChange={(event) => {
+                  setAllowWorkspace(event.target.checked);
+                  setCopied(false);
+                }}
+              />
+              {t(
+                "以工作区权限接入。请在可信的项目目录运行命令，Agent 能改文件，终端命令也能访问目录外的文件。",
+              )}
+            </label>
           )}
           {command && (
             <div className="invite-created" role="status">
@@ -1095,9 +1136,17 @@ export function GuestAgentDialog({
             ) : (
               <>
                 <Button onClick={onClose}>{t("取消")}</Button>
-                <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
-                  {busy ? t("正在生成…") : t("生成接入命令")}
-                </Button>
+                <Tooltip
+                  content={blocked ? t("这个运行时不支持只读限制，请明确选择权限。") : undefined}
+                >
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={busy || blocked || !name.trim()}
+                  >
+                    {busy ? t("正在生成…") : t("生成接入命令")}
+                  </Button>
+                </Tooltip>
               </>
             )}
           </footer>

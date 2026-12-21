@@ -43,7 +43,7 @@ Screenshot of the demo environment: names, rooms, and repositories are sample da
 
 ## Watching and adding requirements while it runs
 
-The built-in Bee, your own pi, Claude Code, Codex, OpenCode, omp, Gemini CLI, agy, Grok Build, Qoder CLI, Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, and Kiro CLI support live Activity, showing tools, commands, files, and progress. Activity is kept only in Server memory: it is not written to the database or sent to IM. You can view it for a while after the task ends, but after a refresh or restart don't rely on it as a durable audit record.
+The built-in Bee, your own pi, Claude Code, Codex, OpenCode, omp, Gemini CLI, agy, Grok Build, Qoder CLI, Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, MiniMax Code, Hermes Agent, and Kiro CLI support live Activity, showing tools, commands, files, and progress. Activity is kept only in Server memory: it is not written to the database or sent to IM. You can view it for a while after the task ends, but after a refresh or restart don't rely on it as a durable audit record.
 
 - **Agents above the message box.** The list stays the same as you scroll through chat. Select an agent to jump to its task or question. Agents waiting for your answer or decision come first. When space runs out, select **+N** to see the rest. Search by name when more than eight agents are folded away.
 - **Task progress.** Select **View progress** on a task to expand the steps and **Hide steps** to return to the summary. Select **Details** for the task status and available actions.
@@ -63,12 +63,12 @@ Claude Code, Codex, OpenCode, omp, the built-in Bee, and your own pi support ste
 
 The stop button ends **this one task**. It does not undo files, commits, network requests, or external messages.
 
-| Runtime                                                                                   | How it stops and what you get                                                                                                                           |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex, OpenCode, omp, built-in Bee, your own pi                                           | Interrupts the current turn; the Bridge process can stay online; shows Stopped once confirmed                                                           |
-| Gemini CLI, agy, Grok, Qoder, Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, Kiro CLI | Same as above, interrupting the current turn over ACP                                                                                                   |
-| Claude Code                                                                               | First asks the runtime to interrupt the current turn and tools; if not confirmed within about 5 seconds, ends the process and marks the outcome unknown |
-| GitHub Copilot, OpenClaw                                                                  | Ends the corresponding child process; you still need to check whether an external operation completed                                                   |
+| Runtime                                                                                                               | How it stops and what you get                                                                                                                           |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex, OpenCode, omp, built-in Bee, your own pi                                                                       | Interrupts the current turn; the Bridge process can stay online; shows Stopped once confirmed                                                           |
+| Gemini CLI, agy, Grok, Qoder, Kimi Code, DeepSeek Harness, Qwen Code, CodeBuddy, MiniMax Code, Hermes Agent, Kiro CLI | Same as above, interrupting the current turn over ACP                                                                                                   |
+| Claude Code                                                                                                           | First asks the runtime to interrupt the current turn and tools; if not confirmed within about 5 seconds, ends the process and marks the outcome unknown |
+| GitHub Copilot, OpenClaw                                                                                              | Ends the corresponding child process; you still need to check whether an external operation completed                                                   |
 
 If Claude Code confirms the stop but then picks up queued messages on its own, the Bridge ends its process right away. If the turn hadn't started any work yet (the model never answered and no tool was called), for example because it was stopped while still reopening a long-idle session, it still shows Stopped and you can simply retry; if it had already done work, the outcome is marked unknown.
 
