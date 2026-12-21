@@ -1,3 +1,4 @@
+import type { GitProject } from "./git-handoff.js";
 import { bridgeText, bridgeTextZh, said, type BridgeText } from "./bridge-text.js";
 import { loadAnsweredQuestions } from "./question-context.js";
 import { loadReceiptResults } from "./receipt-context.js";
@@ -227,6 +228,8 @@ export function isServerUnavailable(error: unknown): boolean {
 }
 
 type ActiveBatch = {
+  gitHead?: string;
+  gitPublications?: Map<AbortController, string>;
   executionId: string;
   messages: ChatMessage[];
   controller: AbortController;
@@ -262,6 +265,12 @@ type ActiveBatch = {
     compactWindow?: number;
   };
 };
+
+/** 推送前的本机确认只对发起它的任务、回合和连接有效。 */
+function cancelGitPublications(active?: ActiveBatch) {
+  if (!active?.gitPublications) return;
+  for (const controller of active.gitPublications.keys()) controller.abort();
+}
 
 function describeRenewal(reason: RenewalReason): string {
   return reason.kind === "size"
@@ -428,6 +437,7 @@ export class AgentBridge {
        * 同一进程的各个房间共用一份（见 remote-settings.ts）
        */
       remote?: RemoteAgentControl;
+      gitProject?: GitProject;
       taskWorkspace?: {
         resolve: (
           messageId: string,
@@ -509,6 +519,7 @@ export class AgentBridge {
               },
             }
           : {}),
+        ...(options.gitProject ? { gitProject: options.gitProject.project } : {}),
         features: [
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,
@@ -519,6 +530,34 @@ export class AgentBridge {
         ],
       },
       {
+        onGitPublish: async (request) => {
+          const active = this.active;
+          if (
+            !options.gitProject ||
+            !active?.accepting ||
+            !active.workspace ||
+            active.controller.signal.aborted ||
+            active.cancelled.has(request.messageId) ||
+            !active.messages.some((m) => m.id === request.messageId)
+          )
+            throw new AgentNonRetryableError("Git 发布需要正在执行的本机任务。");
+          const controller = new AbortController();
+          const publications = (active.gitPublications ??= new Map());
+          publications.set(controller, request.messageId);
+          try {
+            return await options.gitProject.publish(
+              active.workspace,
+              request.taskId,
+              AbortSignal.any([
+                active.controller.signal,
+                controller.signal,
+                AbortSignal.timeout(85_000),
+              ]),
+            );
+          } finally {
+            publications.delete(controller);
+          }
+        },
         onSnapshot: (snapshot) => this.onSnapshot(snapshot),
         attemptFor: (id) => this.dispatchAttempts.get(id),
         onReportPending: (report) => {
@@ -614,9 +653,10 @@ export class AgentBridge {
               },
             }
           : {}),
-        ...(this.options.onConnectionChange
-          ? { onConnectionChange: this.options.onConnectionChange }
-          : {}),
+        onConnectionChange: (connected) => {
+          if (!connected) cancelGitPublications(this.active);
+          this.options.onConnectionChange?.(connected);
+        },
         ...(this.options.remote
           ? {
               onSettings: (settings: PushedSettings) => this.options.remote!.apply(settings),
@@ -1236,6 +1276,8 @@ export class AgentBridge {
   /** 有正在执行、还能吸收新消息的一轮，而且这个运行时支持引导 */
   private canSteer(message?: ChatMessage): boolean {
     return Boolean(
+      !message?.gitHandoff &&
+      !this.active?.messages[0]?.gitHandoff &&
       this.active?.accepting &&
       this.responder.steer &&
       !this.active.controller.signal.aborted &&
@@ -1781,7 +1823,7 @@ export class AgentBridge {
         const first = this.pending[0]!;
         const candidates = this.pending.slice(
           0,
-          this.soloNext.has(first.id) ? 1 : this.tuning.maxBatchSize,
+          first.gitHandoff || this.soloNext.has(first.id) ? 1 : this.tuning.maxBatchSize,
         );
         let prepared: { path: TaskWorkspaceSelection } | undefined;
         let count = candidates.length;
@@ -1791,6 +1833,7 @@ export class AgentBridge {
         const previous = this.state.pendingTools?.[first.id]?.executionId;
         const boundary = candidates.findIndex(
           (message) =>
+            (message !== first && !!message.gitHandoff) ||
             this.laneOf(message.id) !== lane ||
             this.state.pendingTools?.[message.id]?.executionId !== previous,
         );
@@ -1901,6 +1944,9 @@ export class AgentBridge {
         (message) => together.has(message.id) && !active.cancelled.has(message.id),
       );
       for (const message of stopping) active.cancelled.add(message.id);
+      for (const [controller, id] of active.gitPublications ?? []) {
+        if (active.cancelled.has(id)) controller.abort();
+      }
       // 合批中只要还有未被停止的消息，就继续这一轮
       if (active.messages.every((message) => active.cancelled.has(message.id))) {
         this.log("[hive] 收到停止请求，正在中断当前回合");
@@ -2179,6 +2225,21 @@ export class AgentBridge {
       }, this.tuning.heartbeatMs);
       heartbeat.unref?.();
 
+      const task = messages[0]!.gitHandoff;
+      if (task) {
+        if (!this.options.gitProject || !this.options.taskWorkspace || !this.defaultCwd)
+          throw new AgentNonRetryableError("本机未授权此 Git 交接，请配置项目后重试。");
+        reportProgress("Git · " + task.sha);
+        const checkout = await this.options.gitProject
+          .checkout(task, messages[0]!.id)
+          .catch((error: unknown) => {
+            if (error instanceof AgentNonRetryableError) throw error;
+            throw new AgentNonRetryableError("Git 交接暂停：请检查本机仓库和任务目录权限。");
+          });
+        active.gitHead = checkout.actual;
+        preparedWorkspace = { path: checkout.directory };
+        this.reportAll(active.messages, { status: "running", gitHead: checkout.actual });
+      }
       await this.selectTaskWorkspace(messages[0]!.id, preparedWorkspace, active.lane);
       // 没有任务目录的 Agent 也要换道：子任务在自己的会话里做
       if (this.currentLane() !== active.lane) {
@@ -2252,6 +2313,11 @@ export class AgentBridge {
           prompt = {
             ...prompt,
             text: `（系统提示）你上一轮调用 hive_worktree_create 后按 runtimeHandoff 结束了准备回合，但任务目录就是你当前所在的 ${this.options.cwd ?? "工作目录"}，不需要切换，会话也没有变。不要再停下等交接：接着把原任务做完。\n\n${prompt.text}`,
+          };
+        if (task)
+          prompt = {
+            ...prompt,
+            text: `（Git 交接）当前独立工作树已检出 ${task.sha}，基于此提交执行任务。发送方未提交的 ${task.excluded} 个文件不在其中。\n\n${prompt.text}`,
           };
         // 只在第一次开工时说：切到新任务目录之后，新会话里就不需要了
         const workspaceNote = handoff ? undefined : this.takeWorkspaceNote(messages);
@@ -2497,6 +2563,7 @@ export class AgentBridge {
           ...(this.state.threadId ? { threadId: this.state.threadId } : {}),
         });
         active.accepting = false;
+        cancelGitPublications(active);
         delivering = true;
         flushPendingTrace();
         if (reply.usage) turn.observed = reply.usage;
@@ -2538,7 +2605,7 @@ export class AgentBridge {
             { cause: error, settled: true },
           );
         });
-        const selected = selections.get(messages[0]!.id);
+        const selected = task ? preparedWorkspace?.path : selections.get(messages[0]!.id);
         if (
           this.options.taskWorkspace &&
           active.messages.some(
@@ -2749,6 +2816,8 @@ export class AgentBridge {
               { settled: true, cause: error },
             )
           : error;
+      active.accepting = false;
+      cancelGitPublications(active);
       await this.handleBatchError(active, failure, delivering);
     } finally {
       if (delivering) for (const message of active.messages) this.recalled.delete(message.id);
@@ -3042,6 +3111,7 @@ export class AgentBridge {
   ): Promise<void> {
     const terminal = (messageId: string) => ({
       messageId,
+      ...(active.gitHead ? { gitHead: active.gitHead } : {}),
       attempt: this.dispatchAttempts.get(messageId) ?? 1,
       ...result(messageId),
     });

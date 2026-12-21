@@ -49,6 +49,40 @@ function Timestamp({
   );
 }
 
+/** 同步状态和执行结果分开：基于正确版本执行的测试也可能失败。 */
+export function GitRevision({
+  invocation,
+  full = false,
+}: {
+  invocation: Invocation;
+  full?: boolean;
+}) {
+  const task = invocation.gitHandoff;
+  if (!task) return null;
+  const status = invocation.gitHead
+    ? t("Git 已检出")
+    : invocation.status === "running"
+      ? t("Git 同步中")
+      : invocation.status === "failed"
+        ? t("Git 同步失败")
+        : t("Git 未检出");
+  if (!full)
+    return (
+      <span className="invocation-progress">
+        {status} · {task.sha.slice(0, 10)}
+      </span>
+    );
+  return (
+    <div className="invocation-details-git">
+      <strong>{status}</strong>
+      <code>{task.branch}</code>
+      <code>{t("目标 {0}", { 0: task.sha })}</code>
+      {invocation.gitHead && <code>{t("实际 {0}", { 0: invocation.gitHead })}</code>}
+      {task.excluded > 0 && <span>{t("未同步的本地改动文件数：{0}", { 0: task.excluded })}</span>}
+    </div>
+  );
+}
+
 /** 消息预览只来自这个房间里可见的原消息、进度及回复。 */
 export type InvocationContext = {
   from: string;
@@ -331,6 +365,7 @@ export function InvocationDetails({
             {invocation.attempts > 1 && <span>{t("第{0}次", { 0: invocation.attempts })}</span>}
           </div>
         </div>
+        <GitRevision invocation={invocation} full />
         {snapshot && <p className="invocation-details-snapshot">{snapshot}</p>}
         {explanation && (
           <section

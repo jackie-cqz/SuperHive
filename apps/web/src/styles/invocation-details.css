@@ -118,6 +118,20 @@
   color: var(--chat-meta);
   font-size: var(--text-sm);
 }
+.invocation-details-git {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+  color: var(--chat-meta);
+  font-size: var(--text-sm);
+}
+.invocation-details-git strong {
+  color: var(--chat-ink);
+}
+.invocation-details-git code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .invocation-details-why,
 .invocation-details-callout,
 .invocation-details-snapshot {
