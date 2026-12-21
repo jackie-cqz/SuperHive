@@ -38,6 +38,8 @@ Run the tests for the affected package first. For a broad change, run `pnpm test
 
 ## Commits and pull requests
 
+When you open, reopen or push commits to a PR, [SuperHive CI](.github/workflows/pr-checks.yml) checks the proposed merge on Ubuntu with Node.js 24. It runs `pnpm test` (including type checking), `pnpm lint` (ESLint and Prettier) and `pnpm build` in order. Open **Checks → SuperHive CI** on the PR to see the first failed step and its log.
+
 Use concise, scoped commit messages such as `fix(web): preserve feedback preview` or `feat(server): expose safe diagnostics`. Keep related changes in one reviewable branch. PRs should explain the problem, change, test evidence, screenshots for UI changes and any remaining limitations. Reference the issue (`Fixes #123` only when the fix fully resolves it).
 
 ```sh
