@@ -36,6 +36,8 @@ pnpm docs:verify
 
 ## 提交与 PR
 
+新建、重开 PR 或追加提交时，[SuperHive CI](.github/workflows/pr-checks.yml) 会在 Ubuntu 和 Node.js 24 下检查预合并结果，依次运行 `pnpm test`（含类型检查）、`pnpm lint`（ESLint 和 Prettier）和 `pnpm build`。在 PR 的 **Checks → SuperHive CI** 里可以查看首个失败步骤和日志。
+
 提交信息简短并带范围，例如 `fix(web): preserve feedback preview`。一条分支聚焦一件事。PR 写清问题、改法、测试结果、界面截图及限制，引用 issue；真正解决了才写 `Fixes #123`。
 
 ```sh
