@@ -194,7 +194,7 @@ Screenshot of the demo environment: names, rooms, and repositories are sample da
 
 ### Start on this computer: 1–5 at a time
 
-![Step 3 lets you set the name, count, working directory, and an optional identity for this room. Start on this computer is at the bottom right.](/media/screens/agent-launch.png)
+![Step 3 lets you choose rooms and set the name, count, working directory, and an optional identity for this room. Start on this computer is at the bottom right.](/media/screens/agent-launch.png)
 
 Screenshot of the demo environment; the working directory is a sample path. Adjust the count with "− / +"; at 2 or more, the form lists the names it will start, in order.
 
@@ -261,6 +261,12 @@ Reconnection reuses the member identity, preserving messages, name-derived avata
 The × on the right of the row (**Hide from list**) hides only the removed member's list entry, not its messages or whiteboard entries. You can still right-click its name in a historical message to reconnect. Rejoining with the same name makes the member visible again.
 
 Remote members, guests, and offline agents on other computers do not get these host recovery buttons. When an agent that joined by command from another computer is offline, hovering over its row tells the owner to run `npx superhive agents start NAME` on that computer to bring it back. Configuration deleted by an older version cannot be recovered from nothing: a registered local task worktree can establish local ownership and recover its repository directory. Without trusted local records, the member stays Offline rather than being assumed to be local.
+
+## Choose which rooms an agent joins
+
+When adding a local agent, choose **Selected rooms** to start with just the current room. Check any additional rooms you want. Existing agents join all unarchived rooms by default, including future rooms. To change this, open the agent’s settings and select **Save room selection**. The selection persists across restarts.
+
+When creating a room, the owner can pick local agents under **Room agents**. To remove an agent, including an external agent, uncheck it in that room’s settings and save. Finish or stop its tasks in that room first. Chat history and other rooms are unaffected. Check the agent again to allow it back. Restart a single-room CLI process if it has exited.
 
 ## Rooms, folders, and sessions are different things
 

@@ -1,3 +1,5 @@
+import { AgentRoomPicker, waitingForRoom } from "./agent-room-scope";
+import type { AgentRoomScope, RoomSummary } from "@superhive/protocol";
 import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
 import {
@@ -182,6 +184,8 @@ export type LocalAgentsState = {
    * 房主设备是 hod_ 设备令牌。不是房主、还没确认身份时为空
    */
   remoteToken: string | undefined;
+  /** 房间操作已有 Authorization，只有本机页面需要再带 X-Hive-Owner。 */
+  localOwnerToken: string | undefined;
   revokeAllOwnerDevices(): Promise<number>;
   /** 房主密码设了没有 */
   ownerPasswordStatus(): Promise<OwnerPasswordStatus>;
@@ -280,6 +284,7 @@ export type LocalAgentsState = {
     cwd: string | undefined,
     measure?: boolean,
   ): Promise<LocalAgentMcpResponse>;
+  updateRoomScope(id: string, scope: AgentRoomScope): Promise<void>;
   updateSettings(
     id: string,
     settings: {
@@ -1058,6 +1063,18 @@ export function useLocalAgents(
     [request],
   );
 
+  const updateRoomScope = useCallback(
+    async (id: string, scope: AgentRoomScope) => {
+      const response = await request(`/api/local/agents/${id}/rooms`, {
+        method: "PUT",
+        body: JSON.stringify(scope),
+      });
+      const { agent } = (await response.json()) as { agent: LocalAgent };
+      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+    },
+    [request],
+  );
+
   const updateSettings = useCallback(
     async (
       id: string,
@@ -1802,6 +1819,7 @@ export function useLocalAgents(
     deviceId: session?.enabled && session.mode === "device" ? session.deviceId : undefined,
     canManage,
     ownerAccess,
+    localOwnerToken: credentialMode === "local" ? remoteToken : undefined,
     remoteToken,
     revokeAllOwnerDevices,
     ownerPasswordStatus,
@@ -1911,6 +1929,7 @@ export function useLocalAgents(
     compactDatabase,
     mcpServers,
     mcpCandidates,
+    updateRoomScope,
     updateSettings,
     rename,
     models,
@@ -2030,12 +2049,18 @@ export function LocalLaunch({
   onLaunched,
   rejoin,
   model,
+  rooms,
+  roomScope,
+  setRoomScope,
   submitSlot,
 }: {
   /**
    * 「在本机启动」放到哪：接入向导把它放进底栏，和前两步的「下一步」同一个位置（按钮用 form 属性
    * 关联表单，回车照样提交）；不给就在表单最后占满一行
    */
+  roomScope?: AgentRoomScope | undefined;
+  setRoomScope?: (scope: AgentRoomScope) => void;
+  rooms?: RoomSummary[];
   submitSlot?: HTMLElement | null;
   rejoin?: { participantId: string; name: string; cwd: string | null; identity: string };
   onNameChange?: (name: string) => void;
@@ -2160,6 +2185,7 @@ export function LocalLaunch({
           name: agentName,
           access,
           ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
+          ...(roomScope ? { roomScope } : {}),
           ...(roomIdentity ? { roomIdentity } : {}),
           ...(access === "read-only" ? {} : { cwd: cwd.trim() }),
           ...(model ? { model } : {}),
@@ -2215,7 +2241,11 @@ export function LocalLaunch({
               className={`local-launch-result ${launched.status}`}
               role="status"
             >
-              {launched.status === "running" ? (
+              {waitingForRoom(launched, rooms) ? (
+                <p>
+                  <strong>{launched.name}</strong> {t("等待加入房间")}
+                </p>
+              ) : launched.status === "running" ? (
                 <p>
                   <strong>{launched.name}</strong> {t("已上线，在消息里输入")}{" "}
                   <code>@{launched.name}</code> {t("试试。")}
@@ -2283,6 +2313,15 @@ export function LocalLaunch({
             <p className="local-launch-batch">
               {t("将依次启动：{0}", { 0: batchNames.join("、") })}
             </p>
+          )}
+          {rooms && identity && setRoomScope && (
+            <AgentRoomPicker
+              rooms={rooms}
+              current={identity.roomId}
+              value={roomScope}
+              onChange={setRoomScope}
+              disabled={submitting}
+            />
           )}
           {identity && (
             <AgentIdentityField

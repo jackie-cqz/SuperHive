@@ -1025,6 +1025,154 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
     return { client, connect: () => client.connect(transport as unknown as Transport) };
   }
 
+  it("托管 Agent 只加入所选房间，建房选择与编辑范围共用持久化规则", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "hive-room-scope-"));
+    const databasePath = path.join(directory, "hive.sqlite");
+    const seed = new HiveDatabase(databasePath);
+    seed.createRoom({ id: "other" });
+    const config = {
+      provider: "picli" as const,
+      access: "workspace" as const,
+      cwd: directory,
+      model: null,
+    };
+    const one = seed.createLocalAgent({ ...config, name: "one" }, undefined, {
+      mode: "selected",
+      rooms: ["general"],
+    });
+    const all = seed.createLocalAgent({ ...config, name: "everyone" });
+    for (const agent of [one, all]) seed.setLocalAgentAutostart(agent.id, false);
+    seed.close();
+    try {
+      const { app, join, port } = await startRoom(undefined, undefined, true, { databasePath });
+      const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json();
+      const headers = { authorization: "Bearer test-token", "x-hive-owner": ownerToken };
+      const rooms = async (name: string) =>
+        (
+          (await app.inject({ url: "/api/rooms?agent=" + name, headers })).json().rooms as Array<{
+            id: string;
+          }>
+        )
+          .map((r) => r.id)
+          .sort();
+      expect(await rooms("ONE")).toEqual(["general"]);
+      const { peer } = await join("one", "agent");
+      const create = { method: "POST" as const, url: "/api/rooms", headers };
+      expect(
+        (
+          await app.inject({
+            ...create,
+            payload: { id: "invalid", agentChanges: [{ id: randomUUID(), join: true }] },
+          })
+        ).statusCode,
+      ).toBe(400);
+      expect((await app.inject({ ...create, payload: { id: "future" } })).statusCode).toBe(201);
+      const payload = {
+        id: "team",
+        agentChanges: [
+          { id: one.id, join: true },
+          { id: all.id, join: false },
+        ],
+      };
+      expect(
+        (
+          await app.inject({
+            ...create,
+            headers: { authorization: headers.authorization },
+            payload,
+          })
+        ).statusCode,
+      ).toBe(401);
+      expect((await app.inject({ ...create, payload })).statusCode).toBe(201);
+      await peer.next((e) => e.type === "rooms.changed" && e.room.id === "team");
+      expect(peer.drain((e) => e.type === "rooms.changed" && e.room.id === "future")).toHaveLength(
+        0,
+      );
+      expect(await rooms("one")).toEqual(["general", "team"]);
+      expect(await rooms("everyone")).toEqual(["future", "general", "other"]);
+      const edit = {
+        method: "PUT" as const,
+        url: "/api/local/agents/" + one.id + "/rooms",
+        headers,
+      };
+      expect(
+        (await app.inject({ ...edit, payload: { mode: "selected", rooms: ["missing"] } }))
+          .statusCode,
+      ).toBe(400);
+      expect(
+        (await app.inject({ ...edit, payload: { mode: "selected", rooms: ["team"] } })).json().agent
+          .roomScope,
+      ).toEqual({ mode: "selected", rooms: ["team"] });
+      expect(await peer.next((e) => e.type === "error")).toMatchObject({
+        code: "ROOM_AGENT_EXCLUDED",
+      });
+      const retry = await TestPeer.connect(`ws://127.0.0.1:${port}/ws`);
+      peers.push(retry);
+      retry.send({
+        type: "participant.join",
+        participantType: "agent",
+        roomId: "general",
+        username: "One",
+        token: "test-token",
+      });
+      expect(await retry.next((e) => e.type === "error")).toMatchObject({
+        code: "ROOM_AGENT_EXCLUDED",
+      });
+      await closeApp?.();
+      closeApp = undefined;
+      const reopened = new HiveDatabase(databasePath);
+      try {
+        expect(reopened.agentRoomScope("one")).toEqual({ mode: "selected", rooms: ["team"] });
+        expect(reopened.agentRoomScope("everyone")).toEqual({ mode: "all", except: ["team"] });
+        expect(reopened.findParticipant("general", "one")).toMatchObject({
+          roomBlocked: true,
+          hidden: true,
+          status: "offline",
+        });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      await closeApp?.();
+      closeApp = undefined;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("仅从本房间移除外部 Agent，清除主 Agent，恢复时不补做屏蔽期间的提及", async () => {
+    const { app, join } = await startRoom();
+    const { peer: owner } = await join("owner", "human");
+    const { peer, snapshot } = await join("remote", "agent");
+    if (snapshot.type !== "room.snapshot") throw new Error();
+    const { ownerToken } = (await app.inject({ url: "/api/local/session" })).json().owner;
+    const headers = { authorization: "Bearer test-token", "x-hive-owner": ownerToken };
+    const update = (payload: object) =>
+      app.inject({ method: "PATCH", url: "/api/rooms/general", headers, payload });
+    const change = (join: boolean) => update({ agentChanges: [{ id: snapshot.self.id, join }] });
+    expect((await update({ leadAgent: "remote" })).statusCode).toBe(200);
+    expect((await change(false)).json().room.leadAgent).toBeFalsy();
+    await peer.next((e) => e.type === "error" && e.code === "ROOM_AGENT_EXCLUDED");
+    owner.send({ type: "message.send", clientMessageId: "ignore", content: "@remote hello" });
+    await owner.next((e) => e.type === "message.created" && e.message.content.includes("hello"));
+    expect((await change(true)).statusCode).toBe(200);
+    const again = await join("remote", "agent");
+    expect(again.snapshot).toMatchObject({
+      self: { id: snapshot.self.id, roomSinceSeq: expect.any(Number) },
+      invocations: [],
+    });
+    owner.send({ type: "message.send", clientMessageId: "active", content: "@remote now" });
+    await again.peer.next((e) => e.type === "agent.mentioned");
+    const rejected = await update({
+      name: "rollback",
+      agentChanges: [{ id: snapshot.self.id, join: false }],
+    });
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json()).toMatchObject({ code: "AGENT_ROOM_BUSY" });
+    expect((await app.inject({ url: "/api/rooms", headers })).json().rooms[0].name).not.toBe(
+      "rollback",
+    );
+  });
+
   it("tracks a mention from queued to running to completed and keeps it in snapshots", async () => {
     const { join } = await startRoom();
     const { peer: alice } = await join("Alice", "human");

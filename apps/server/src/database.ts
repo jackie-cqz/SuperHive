@@ -1,4 +1,8 @@
 import {
+  type AgentRoomScope,
+  agentRoomScopeSchema,
+  agentJoinsRoom,
+  withAgentRoom,
   agentAvatarSchema,
   type AgentAvatar,
   agentUsageSchema,
@@ -92,6 +96,8 @@ type ParticipantRow = {
   last_seen_at: string;
   /** 最近活跃（发消息、开始干活）；迁移前的老库补数前可能是 NULL */
   last_active_at: string | null;
+  room_blocked?: number;
+  room_since_seq?: number;
   hidden: number;
 };
 
@@ -506,7 +512,9 @@ function mapParticipant(row: ParticipantRow): Participant {
     joinedAt: row.joined_at,
     lastSeenAt: row.last_seen_at,
     lastActiveAt: row.last_active_at ?? row.joined_at,
-    ...(row.hidden ? { hidden: true } : {}),
+    ...(row.hidden || row.room_blocked ? { hidden: true } : {}),
+    ...(row.room_since_seq ? { roomSinceSeq: row.room_since_seq } : {}),
+    ...(row.room_blocked ? { roomBlocked: true } : {}),
   };
 }
 
@@ -1104,6 +1112,8 @@ export class HiveDatabase {
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
+    if (!localAgentColumns.some((c) => c.name === "room_scope"))
+      this.db.exec("ALTER TABLE local_agents ADD COLUMN room_scope TEXT");
     if (!localAgentColumns.some((column) => column.name === "pid")) {
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid INTEGER");
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid_started_at TEXT");
@@ -1133,6 +1143,10 @@ export class HiveDatabase {
     if (!participantColumns.some((column) => column.name === "provider")) {
       this.db.exec("ALTER TABLE participants ADD COLUMN provider TEXT");
     }
+    if (!participantColumns.some((c) => c.name === "room_since_seq"))
+      this.db.exec("ALTER TABLE participants ADD COLUMN room_since_seq INTEGER");
+    if (!participantColumns.some((c) => c.name === "room_blocked"))
+      this.db.exec("ALTER TABLE participants ADD COLUMN room_blocked INTEGER NOT NULL DEFAULT 0");
     if (!participantColumns.some((column) => column.name === "hidden")) {
       this.db.exec("ALTER TABLE participants ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
     }
@@ -1831,6 +1845,13 @@ export class HiveDatabase {
       } catch {
         // 置顶读不出来就不动它：只影响侧栏顺序
       }
+    }
+    // 同 ID 重建的房间不能继承旧房间的显式选中或排除。
+    for (const row of this.db
+      .prepare("SELECT name, room_scope FROM local_agents WHERE room_scope IS NOT NULL")
+      .all() as Array<{ name: string; room_scope: string }>) {
+      const scope = agentRoomScopeSchema.parse(JSON.parse(row.room_scope));
+      this.writeRoomScope(row.name, withAgentRoom(scope, roomId, scope.mode === "all"));
     }
     this.db.prepare("DELETE FROM rooms WHERE id = ?").run(roomId);
     return { messages, invocations, whiteboard, todos, schedules, members };
@@ -4269,6 +4290,68 @@ export class HiveDatabase {
     return [...removed.values()].filter((agent) => !current.has(agent.name.toLocaleLowerCase()));
   }
 
+  agentRoomScope(name: string): AgentRoomScope | undefined {
+    const row = this.db
+      .prepare("SELECT room_scope FROM local_agents WHERE name_key = ?")
+      .get(name.toLocaleLowerCase()) as { room_scope: string | null } | undefined;
+    if (!row?.room_scope) return undefined;
+    return agentRoomScopeSchema.parse(JSON.parse(row.room_scope));
+  }
+
+  agentAllowed(roomId: string, name: string, guest = false): boolean {
+    const scope = guest ? undefined : this.agentRoomScope(name);
+    if (scope) return agentJoinsRoom(scope, roomId);
+    return !this.findParticipant(roomId, name)?.roomBlocked;
+  }
+
+  private writeRoomScope(name: string, scope: AgentRoomScope) {
+    this.db
+      .prepare("UPDATE local_agents SET room_scope = ? WHERE name_key = ?")
+      .run(
+        scope.mode === "all" && !scope.except.length ? null : JSON.stringify(scope),
+        name.toLocaleLowerCase(),
+      );
+  }
+
+  setRoomBlocked(member: Participant, blocked: boolean) {
+    if (blocked === !!member.roomBlocked) return;
+    if (blocked && (member.status === "busy" || this.listOpenInvocationsForAgent(member.id).length))
+      throw new HiveError(
+        "AGENT_ROOM_BUSY",
+        serverText("error.room.busyAgent", { name: member.username, room: member.roomId }),
+      );
+    this.db
+      .prepare("UPDATE participants SET room_blocked = ?, room_since_seq = ? WHERE id = ?")
+      .run(blocked ? 1 : 0, blocked ? null : this.latestSeq(member.roomId), member.id);
+  }
+
+  setAgentRoomScope(name: string, scope: AgentRoomScope): string[] {
+    return this.db.transaction(() => {
+      const rooms = this.db.prepare("SELECT id FROM rooms").all() as Array<{ id: string }>;
+      const ids = scope.mode === "all" ? scope.except : scope.rooms;
+      const known = new Set(rooms.map((room) => room.id));
+      if (ids.some((id) => !known.has(id)))
+        throw new HiveError("ROOM_SCOPE_INVALID", serverText("error.room.invalidScope"));
+      const previous = this.agentRoomScope(name);
+      const changed = rooms
+        .filter((room) => agentJoinsRoom(previous, room.id) !== agentJoinsRoom(scope, room.id))
+        .map((room) => room.id);
+      const guest = this.tableExists("access_sessions")
+        ? this.db.prepare(
+            "SELECT 1 FROM access_sessions WHERE kind='agent' AND room_id=? AND username_key=?",
+          )
+        : undefined;
+      for (const member of this.participantsNamed(name)) {
+        if (member.type !== "agent" || guest?.get(member.roomId, name.toLocaleLowerCase()))
+          continue;
+        const blocked = !agentJoinsRoom(scope, member.roomId);
+        this.setRoomBlocked(member, blocked);
+      }
+      this.writeRoomScope(name, scope);
+      return changed;
+    })();
+  }
+
   hideParticipant(id: string): Participant {
     this.db.prepare("UPDATE participants SET hidden = 1 WHERE id = ?").run(id);
     return this.getParticipant(id)!;
@@ -4277,10 +4360,14 @@ export class HiveDatabase {
   createLocalAgent(
     input: Omit<LocalAgentConfig, "id" | "createdAt" | "autostart">,
     roomIdentity?: CreateLocalAgentRequest["roomIdentity"],
+    scope?: AgentRoomScope,
   ): LocalAgentConfig {
     // 配置和身份一起落库，再启动 Bridge。首次快照直接带上身份，重连仍走原来的覆盖规则。
     return this.db.transaction(() => {
+      if (roomIdentity && !agentJoinsRoom(scope, roomIdentity.roomId))
+        throw new HiveError("ROOM_SCOPE_INVALID", serverText("error.room.identityScope"));
       const config = this.insertLocalAgent(input);
+      this.setAgentRoomScope(config.name, scope ?? { mode: "all", except: [] });
       if (roomIdentity) {
         const { roomId, identity, ownerName } = roomIdentity;
         let member = this.findParticipant(roomId, input.name);

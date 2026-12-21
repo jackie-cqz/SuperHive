@@ -677,7 +677,10 @@ export class AgentBridge {
             return;
           }
           this.log(`[hive] ${error.message}`);
-          if (error instanceof RoomClientError && error.code === "ROOM_ARCHIVED") {
+          if (
+            error instanceof RoomClientError &&
+            (error.code === "ROOM_ARCHIVED" || error.code === "ROOM_AGENT_EXCLUDED")
+          ) {
             this.options.onArchived?.();
           }
           // 房间被房主彻底删除：离开，不再重连（重连也会被拒）
@@ -1158,6 +1161,8 @@ export class AgentBridge {
     await this.resumeCrashedMentions(known, missed.messages, snapshot);
     for (const message of missed.messages) {
       const invocation = known.get(message.id);
+      // 被移出期间的 @ 没有派发任务，重新加入也不补做。
+      if (!invocation && message.seq <= (snapshot.self.roomSinceSeq ?? 0)) continue;
       if (!this.isEligible(message, Boolean(invocation))) continue;
       // 服务端是调用状态的权威：被拦下、已停止或已结束的提及不再补做
       if (snapshot.invocations && invocation && invocation.status !== "queued") {

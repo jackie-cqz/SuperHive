@@ -53,6 +53,7 @@ import {
   clientErrorReportSchema,
   telemetryClientRequestSchema,
   parseMentions,
+  withAgentRoom,
   createRoomRequestSchema,
   updateRoomRequestSchema,
   roomGroupPinIdSchema,
@@ -790,6 +791,7 @@ const mentionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 const roomsQuerySchema = z.object({
+  agent: z.string().trim().min(1).max(32).optional(),
   includeArchived: z
     .enum(["true", "false"])
     .default("false")
@@ -1517,8 +1519,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ? { ...event, invocation: visibleInvocation(event.invocation) }
         : event;
     const deliver = workspaceAwareSender(roomId, visibleEvent);
+    // 同一个 Bridge 为每个房间连一次，建房时每个名字只需查一次范围。
+    const allowed = event.type === "rooms.changed" ? new Map<string, boolean>() : undefined;
     for (const connection of connections) {
       if (!connection.participant) continue;
+      if (allowed && event.type === "rooms.changed" && connection.participant.type === "agent") {
+        const { username } = connection.participant;
+        const guest = connection.principal?.kind === "guest";
+        const key = guest ? "guest:" + username : username;
+        if (!allowed.has(key))
+          allowed.set(key, database.agentAllowed(event.room.id, username, guest));
+        if (!allowed.get(key)) continue;
+      }
       // 访客只收自己能进的房间的（能进好几个房间的，侧栏上这几个房间都跟着变）
       if (
         connection.principal?.kind === "guest" &&
@@ -1610,7 +1622,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   function disconnect(connection: Connection): void {
-    connections.delete(connection);
+    if (!connections.delete(connection)) return;
     if (isOwnerPage(connection)) remoteLinks?.ownerPagesChanged();
     remoteModels.dropFor(connection);
     newSessionRequests.dropFor(connection);
@@ -2428,8 +2440,70 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return [...origins];
   }
 
-  registerLocalAgentRoutes(app, localAgents, {
+  // 范围与房间先一起落库，成功后再断开连接、广播，避免建房时短暂加入或回滚时误踢。
+  function applyRoomAgents(
+    roomId: string,
+    changes?: Array<{ id: string; join: boolean }>,
+  ): string[] {
+    if (!changes?.length) return [];
+    const managed = database.listLocalAgents();
+    return changes.map(({ id, join }) => {
+      const local = managed.find((agent) => agent.id === id);
+      if (local) {
+        database.setAgentRoomScope(
+          local.name,
+          withAgentRoom(database.agentRoomScope(local.name), roomId, join),
+        );
+        return local.name;
+      }
+      const member = database.getParticipant(id);
+      if (
+        !member ||
+        member.roomId !== roomId ||
+        member.type !== "agent" ||
+        (!guestSessionOf(member) &&
+          managed.some((a) => a.name.toLocaleLowerCase() === member.username.toLocaleLowerCase()))
+      )
+        throw new HiveError("ROOM_SCOPE_INVALID", serverText("error.room.invalidScope"));
+      database.setRoomBlocked(member, !join);
+      return member.username;
+    });
+  }
+
+  function syncRoomAgent(roomId: string, name: string) {
+    const member = database.findParticipant(roomId, name);
+    if (!member || member.type !== "agent") return;
+    if (member.roomBlocked) {
+      const target = onlineAgent(roomId, name);
+      if (target) {
+        send(target.socket, {
+          type: "error",
+          code: "ROOM_AGENT_EXCLUDED",
+          ...wsText(serverText("error.room.excluded")),
+        });
+        target.socket.close(1008, "Agent excluded");
+        disconnect(target);
+      }
+      const room = database.getRoom(roomId);
+      if (room?.leadAgent?.toLocaleLowerCase() === name.toLocaleLowerCase()) {
+        database.updateRoom(roomId, { leadAgent: null });
+        reconcileLead(roomId);
+      }
+    }
+    broadcast(roomId, {
+      type: "presence.changed",
+      participant: withAccess(database.getParticipant(member.id)!),
+    });
+  }
+
+  const authorizeRoomAgents = registerLocalAgentRoutes(app, localAgents, {
     members: {
+      changeScope(name, scope) {
+        for (const id of database.setAgentRoomScope(name, scope)) {
+          syncRoomAgent(id, name);
+          broadcastAll({ type: "rooms.changed", room: withBranch(database.getRoom(id)!) });
+        }
+      },
       removedAgents: () =>
         database
           .listRemovedLocalAgents()
@@ -3883,7 +3957,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const invocation = invocationInRoom(actor, invocationId);
     const message = database.getMessage(invocation.messageId);
     const agent = database.getParticipant(invocation.agentId);
-    if (!message || message.deletedAt || !agent) {
+    if (!message || message.deletedAt || !agent || agent.roomBlocked) {
       throw new HiveError("STEER_UNAVAILABLE", serverText("error.steer.messageGone"));
     }
     if (message.senderType !== "human" || message.kind === "schedule") {
@@ -4187,7 +4261,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     for (const mention of targets) {
       if (mention.toLocaleLowerCase() === "all") continue;
       const agent = database.findParticipant(participant.roomId, mention);
-      if (!agent || agent.type !== "agent") continue;
+      if (!agent || agent.type !== "agent" || agent.roomBlocked) continue;
       if (agent.id === participant.id && !options.relay) continue;
       // 主 Agent 接手了：@ 到的离线 Agent 不再另外排队，免得它回来后把同一件事再做一遍
       if (implicit && agent.id !== implicit.id && awayAgent(agent)) continue;
@@ -4323,7 +4397,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function leadAgentOf(roomId: string): Participant | undefined {
     const name = database.getRoom(roomId)?.leadAgent;
     const agent = name ? database.findParticipant(roomId, name) : undefined;
-    return agent?.type === "agent" ? agent : undefined;
+    return agent?.type === "agent" && !agent.roomBlocked ? agent : undefined;
   }
 
   /* ---------- 默认主 Agent ---------- */
@@ -4520,7 +4594,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       : undefined;
     if (!replied || replied.deletedAt || replied.senderType !== "agent") return undefined;
     const agent = database.getParticipant(replied.senderId);
-    return agent?.type === "agent" && agent.roomId === message.roomId ? agent : undefined;
+    return agent?.type === "agent" && !agent.roomBlocked && agent.roomId === message.roomId
+      ? agent
+      : undefined;
   }
 
   /**
@@ -6215,7 +6291,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const target = self
       ? database.getParticipant(agent.id)
       : database.findParticipant(agent.roomId, name);
-    if (!target || target.type !== "agent") {
+    if (!target || target.type !== "agent" || target.roomBlocked) {
       throw new HiveError(
         "AGENT_NOT_FOUND",
         serverText("error.identity.agentNotFound", { name: name || agent.username }),
@@ -6322,7 +6398,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       await new Promise((resolve) => setTimeout(resolve, 500));
       sender = database.findParticipant(room.id, agent.username);
     }
-    if (!sender || sender.type !== "agent") {
+    if (!sender || sender.type !== "agent" || sender.roomBlocked) {
       throw new HiveError("NOT_IN_ROOM", serverText("error.room.notJoined", { room: room.id }));
     }
     const absent = missing();
@@ -6767,7 +6843,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
     const requester = database.getParticipant(schedule.requesterId);
     const agent = database.getParticipant(schedule.agentId);
-    if (!requester || !agent || requester.roomId !== schedule.roomId) {
+    if (!requester || !agent || agent.roomBlocked || requester.roomId !== schedule.roomId) {
       return fail(serverText("schedule.memberGone"));
     }
     // 到点重新核对权限：定时触发不能当成人的新授权
@@ -7088,7 +7164,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       throw new HiveError("INVOCATION_NOT_RETRYABLE", serverText("error.invocation.notRetryable"));
     }
     const agent = database.getParticipant(invocation.agentId);
-    if (!message || message.deletedAt || !agent) {
+    if (!message || message.deletedAt || !agent || agent.roomBlocked) {
       throw new HiveError("INVOCATION_NOT_RETRYABLE", serverText("error.invocation.triggerGone"));
     }
     emitInvocation(
@@ -7756,7 +7832,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     input: { agent: string; task: string; clientMessageId: string; gitProject?: string },
   ) {
     const target = database.findParticipant(requester.roomId, input.agent.replace(/^@/, ""));
-    if (!target || target.type !== "agent") {
+    if (!target || target.type !== "agent" || target.roomBlocked) {
       throw new HiveError(
         "AGENT_NOT_FOUND",
         serverText("error.delegation.agentNotFound", { agent: input.agent }),
@@ -11268,6 +11344,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         human.type !== "human" ||
         !agent ||
         agent.type !== "agent" ||
+        agent.roomBlocked ||
         agent.roomId !== params.data.roomId
       )
         return reply.code(400).send(errorText(serverText("error.todo.assignee")));
@@ -11618,23 +11695,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   }
 
-  app.get<{ Querystring: { includeArchived?: string } }>("/api/rooms", async (request, reply) => {
-    const query = roomsQuerySchema.safeParse(request.query);
-    if (!query.success)
-      return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
-    const principal = guard(request, reply);
-    if (!principal) return reply;
-    return {
-      rooms: database
-        .listRooms(query.data.includeArchived)
-        .filter((room) => canAccessRoom(principal, room.id))
-        .map((room) => {
-          const summary = withBranch(room);
-          // 访客看不了工作区时，房间工作区（房主电脑上的路径）不给（mac-book #1782）
-          return hidesWorkspace(principal, room.id) ? roomWithoutWorkspace(summary) : summary;
-        }),
-    };
-  });
+  app.get<{ Querystring: { includeArchived?: string; agent?: string } }>(
+    "/api/rooms",
+    async (request, reply) => {
+      const query = roomsQuerySchema.safeParse(request.query);
+      if (!query.success)
+        return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
+      const principal = guard(request, reply);
+      if (!principal) return reply;
+      return {
+        rooms: database
+          .listRooms(query.data.includeArchived)
+          .filter((room) => canAccessRoom(principal, room.id))
+          .filter(
+            (room) =>
+              !query.data.agent ||
+              database.agentAllowed(room.id, query.data.agent, principal.kind === "guest"),
+          )
+          .map((room) => {
+            const summary = withBranch(room);
+            // 访客看不了工作区时，房间工作区（房主电脑上的路径）不给（mac-book #1782）
+            return hidesWorkspace(principal, room.id) ? roomWithoutWorkspace(summary) : summary;
+          }),
+      };
+    },
+  );
 
   /** 置顶：整份覆盖（含顺序），只有房主能改；变了的房间各广播一次新摘要 */
   app.put("/api/room-pins", async (request, reply) => {
@@ -11840,11 +11925,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const body = createRoomRequestSchema.safeParse(request.body);
     if (!body.success)
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
+    if (body.data.agentChanges?.length && !authorizeRoomAgents(request, reply)) return reply;
     try {
-      const room = database.createRoom({
-        ...body.data,
-        ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
-      });
+      const room = database.connection().transaction(() => {
+        const created = database.createRoom({
+          ...body.data,
+          ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
+        });
+        applyRoomAgents(created.id, body.data.agentChanges);
+        return created;
+      })();
       telemetry?.feature("room_create");
       // 网页建完就切进这个房间；脚本、别的客户端建的，房主还没进过：先加成离线成员（和 hive_room_create 一样）
       if (body.data.createdBy) relayOwnerIn(room.id, body.data.createdBy);
@@ -11854,6 +11944,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (error instanceof HiveError && error.code === "ROOM_EXISTS") {
         return reply.code(409).send(hiveErrorBody(error));
       }
+      if (error instanceof HiveError && error.code === "AGENT_ROOM_BUSY")
+        return reply.code(409).send(hiveErrorBody(error));
+      if (error instanceof HiveError && error.code === "ROOM_SCOPE_INVALID")
+        return reply.code(400).send(hiveErrorBody(error));
       if (error instanceof HiveError && error.code.startsWith("LOCAL_AGENT_CWD")) {
         return reply.code(400).send({ ...hiveErrorBody(error), code: "ROOM_WORKSPACE_INVALID" });
       }
@@ -11873,10 +11967,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         body.data.archived === undefined &&
         body.data.workspace === undefined &&
         body.data.leadAgent === undefined &&
-        body.data.leadMode === undefined)
+        body.data.leadMode === undefined &&
+        !body.data.agentChanges?.length)
     ) {
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
     }
+    if (body.data.agentChanges?.length && !authorizeRoomAgents(request, reply)) return reply;
     if (body.data.leadMode === "auto" && body.data.leadAgent !== undefined) {
       return reply.code(400).send({
         ...errorText(serverText("error.room.leadModeConflict")),
@@ -11887,7 +11983,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     let leadAgent = body.data.leadAgent;
     if (leadAgent) {
       const agent = database.findParticipant(params.data.roomId, leadAgent);
-      if (!agent || agent.type !== "agent") {
+      if (!agent || agent.type !== "agent" || agent.roomBlocked) {
         return reply.code(400).send({
           ...errorText(serverText("error.room.leadInvalid", { agent: leadAgent })),
           code: "ROOM_LEAD_INVALID",
@@ -11896,16 +11992,19 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       leadAgent = agent.username;
     }
     try {
-      const { leadMode, ...patch } = body.data;
-      let room = withBranch(
+      const { leadMode, agentChanges, ...patch } = body.data;
+      const names = database.connection().transaction(() => {
         database.updateRoom(params.data.roomId, {
           ...patch,
           ...(body.data.workspace ? { workspace: roomWorkspace(body.data.workspace) } : {}),
           // 房主手动设的、手动取消的都记为 manual：自动逻辑不再改它；改回自动时先清空，交给下面重新挑
           ...(leadAgent !== undefined ? { leadAgent, leadMode: "manual" as const } : {}),
           ...(leadMode === "auto" ? { leadAgent: null, leadMode: "auto" as const } : {}),
-        }),
-      );
+        });
+        return applyRoomAgents(params.data.roomId, agentChanges);
+      })();
+      for (const name of names) syncRoomAgent(params.data.roomId, name);
+      let room = withBranch(database.getRoom(params.data.roomId)!);
       broadcastAll({ type: "rooms.changed", room });
       if (leadMode === "auto") {
         reconcileLead(params.data.roomId);
@@ -11919,6 +12018,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (error instanceof HiveError && error.code === "ROOM_PROTECTED") {
         return reply.code(400).send(hiveErrorBody(error));
       }
+      if (error instanceof HiveError && error.code === "AGENT_ROOM_BUSY")
+        return reply.code(409).send(hiveErrorBody(error));
+      if (error instanceof HiveError && error.code === "ROOM_SCOPE_INVALID")
+        return reply.code(400).send(hiveErrorBody(error));
       if (error instanceof HiveError && error.code.startsWith("LOCAL_AGENT_CWD")) {
         return reply.code(400).send({ ...hiveErrorBody(error), code: "ROOM_WORKSPACE_INVALID" });
       }
@@ -12063,6 +12166,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 还没加入房间的连接（加入请求、以及加入完成前跟着来的消息）进加入队列分片处理，顺序不变；
     // 已经加入的连接照常立即处理
     socket.on("message", (raw) => {
+      if (!connections.has(connection)) return;
       if (connection.participant && !connection.queued) {
         handleMessage(raw);
         return;
@@ -12249,6 +12353,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         // 别的 Hive 替这个人连着的后台连接：只认人，Agent 带了照旧当普通连接
         if (event.background && event.participantType === "human") {
           joinInBackground(event.roomId, event.username);
+          return;
+        }
+        if (
+          event.participantType === "agent" &&
+          !database.agentAllowed(event.roomId, event.username, principal.kind === "guest")
+        ) {
+          send(socket, {
+            type: "error",
+            code: "ROOM_AGENT_EXCLUDED",
+            ...wsText(serverText("error.room.excluded")),
+          });
+          socket.close(1008, "Agent excluded");
           return;
         }
         const { room, created: roomCreated } = database.ensureRoom(event.roomId, event.username);

@@ -474,6 +474,8 @@ export function App({
   const [roomDialogId, setRoomDialogId] = useState("");
   const [roomDialogName, setRoomDialogName] = useState("");
   const [roomDialogWorkspace, setRoomDialogWorkspace] = useState("");
+  const [otherRoomAgents, setOtherRoomAgents] = useState<Participant[]>([]);
+  const [roomAgentChanges, setRoomAgentChanges] = useState<Record<string, boolean>>({});
   const [roomDialogLead, setRoomDialogLead] = useState("");
   const [roomDialogError, setRoomDialogError] = useState<string>();
   const [roomDialogBusy, setRoomDialogBusy] = useState(false);
@@ -640,6 +642,24 @@ export function App({
     },
     [authToken, base],
   );
+  // 从侧栏直接管理另一间房时，当前连接的成员快照不包含那里的外部 Agent。
+  useEffect(() => {
+    if (roomDialog?.mode !== "manage" || roomDialog.room.id === currentRoomId || !local.ownerAccess)
+      return;
+    let cancelled = false;
+    void loadRoomAgents(roomDialog.room.id)
+      .then((members) => {
+        if (!cancelled) setOtherRoomAgents(members);
+      })
+      .catch((reason) => {
+        if (!cancelled)
+          setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [roomDialog, currentRoomId, local.ownerAccess, loadRoomAgents]);
+
   const [incidentsView, setIncidentsView] = useState<{ tab: IncidentsTab; focusId?: string }>();
   const [feedbackView, setFeedbackView] = useState<{
     incident?: Incident;
@@ -1385,6 +1405,8 @@ export function App({
       setRoomDialogId(dialog.mode === "manage" ? dialog.room.id : "");
       setRoomDialogName(dialog.mode === "manage" ? dialog.room.name : "");
       setRoomDialogWorkspace(dialog.mode === "manage" ? (dialog.room.workspace ?? "") : "");
+      setOtherRoomAgents([]);
+      setRoomAgentChanges({});
       setRoomDialogLead(dialog.mode === "manage" ? leadChoiceOf(dialog.room) : "");
       setRoomDialog(dialog);
     },
@@ -2294,22 +2316,36 @@ export function App({
     }
   }
 
-  async function roomRequest(path: string, method: string, body: unknown): Promise<RoomSummary> {
+  function agentChanges() {
+    const changes = Object.entries(roomAgentChanges).map(([id, join]) => ({ id, join }));
+    return changes.length ? { agentChanges: changes } : {};
+  }
+
+  async function roomRequest(
+    path: string,
+    method: string,
+    body: Record<string, unknown>,
+  ): Promise<RoomSummary> {
     if (!meta) throw new Error(t("尚未连接 Hive Server。"));
     const response = await fetch(`${base}${path}`, {
       method,
       headers: {
+        ...(body.agentChanges && local.localOwnerToken
+          ? { "X-Hive-Owner": local.localOwnerToken }
+          : {}),
         "Content-Type": "application/json",
         Authorization: `Bearer ${authToken}`,
       },
       body: JSON.stringify(body),
     });
-    if (response.status === 409) throw new Error(t("房间 ID 已存在，请换一个。"));
+    if (response.status === 409 && method === "POST")
+      throw new Error(t("房间 ID 已存在，请换一个。"));
     if (!response.ok) {
       const failure: unknown = await response.json().catch(() => ({}));
       throw new Error(serverError(failure) ?? t("房间操作失败 ({0})", { 0: response.status }));
     }
     const payload = (await response.json()) as { room: RoomSummary };
+    if (body.agentChanges && local.enabled) void local.refreshAgents().catch(() => undefined);
     return payload.room;
   }
 
@@ -2323,6 +2359,7 @@ export function App({
     setRoomDialogError(undefined);
     try {
       const room = await roomRequest("/api/rooms", "POST", {
+        ...agentChanges(),
         id,
         name: roomDialogName.trim() || id,
         createdBy: username,
@@ -2342,7 +2379,7 @@ export function App({
   function leadCandidates(room: RoomSummary): string[] {
     if (room.id !== currentRoomId) return [];
     return participants
-      .filter((participant) => participant.type === "agent")
+      .filter((participant) => participant.type === "agent" && !participant.hidden)
       .map((participant) => participant.username)
       .sort((a, b) => a.localeCompare(b));
   }
@@ -3263,6 +3300,7 @@ export function App({
         name,
         ...(workspace !== (room.workspace ?? "") ? { workspace: workspace || null } : {}),
         ...leadPatchOf(room, roomDialogLead),
+        ...agentChanges(),
       });
       upsertRoom(updated);
       closeRoomDialog();
@@ -4050,6 +4088,8 @@ export function App({
       )}
       {settingsAgent && (
         <AgentSettingsDialog
+          rooms={rooms}
+          currentRoomId={currentRoomId}
           key={settingsAgent.id}
           agent={settingsAgent}
           lead={
@@ -4145,6 +4185,7 @@ export function App({
 
       {agentDialogOpen && (
         <AgentSetupDialog
+          rooms={rooms}
           rejoin={rejoinAgent}
           agentAccess={agentAccess}
           agentConnected={agentConnected}
@@ -4256,6 +4297,13 @@ export function App({
 
       {roomDialog && (
         <RoomDialog
+          participants={
+            roomDialog.mode === "manage" && roomDialog.room.id !== currentRoomId
+              ? otherRoomAgents
+              : participants
+          }
+          agentChanges={roomAgentChanges}
+          setAgentChanges={setRoomAgentChanges}
           agentAvatarByName={agentAvatarByName}
           archiveConfirmOpen={archiveConfirmOpen}
           authToken={authToken ?? ""}

@@ -1,6 +1,8 @@
+import { AgentRoomSettings, waitingForRoom } from "./agent-room-scope";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   runtimeReasoningEfforts,
+  type RoomSummary,
   type AgentLastModel,
   type LocalAgent,
   type LocalAgentMcpResponse,
@@ -246,6 +248,8 @@ export function AgentSettingsDialog({
   local,
   onClose,
   onOpenTerminal,
+  rooms,
+  currentRoomId,
   roomWorkspace,
   takenNames,
   initialLogsOpen = false,
@@ -262,6 +266,8 @@ export function AgentSettingsDialog({
   /** 已经有人用的名字（小写）：改名时先在这里提示重名 */
   takenNames?: ReadonlySet<string> | undefined;
   /** 当前房间的工作区：把只读改成可写的档位时预填成工作目录 */
+  rooms?: RoomSummary[];
+  currentRoomId?: string;
   roomWorkspace?: string | undefined;
   /** 它是当前房间的主 Agent：缓存时长跟随 Claude Code 时实际按 1 小时 */
   lead?: boolean;
@@ -280,7 +286,7 @@ export function AgentSettingsDialog({
     LocalAgentsState,
     "mcpServers" | "updateSettings" | "act" | "canManage" | "logs" | "remove" | "models" | "rename"
   > &
-    Partial<Pick<LocalAgentsState, "directories" | "hostPlatform" | "mode">>;
+    Partial<Pick<LocalAgentsState, "directories" | "hostPlatform" | "mode" | "updateRoomScope">>;
   onClose: () => void;
 }) {
   const [data, setData] = useState<LocalAgentMcpResponse | undefined>();
@@ -487,7 +493,12 @@ export function AgentSettingsDialog({
               <span className="local-agent-dot" aria-hidden="true" />
               <span className="agent-run-status">
                 <strong>
-                  {[localAgentStatusLabels[agent.status], ...agentUpdateNotes(agent)].join(" · ")}
+                  {[
+                    waitingForRoom(agent, rooms)
+                      ? t("等待加入房间")
+                      : localAgentStatusLabels[agent.status],
+                    ...agentUpdateNotes(agent),
+                  ].join(" · ")}
                   {agent.outdated && <span className="agent-update-badge">{t("旧版本")}</span>}
                 </strong>
               </span>
@@ -639,6 +650,14 @@ export function AgentSettingsDialog({
               onSave: (avatar) => local.updateSettings(agent.id, { avatar }),
             }}
           />
+          {rooms && currentRoomId && local.canManage && local.updateRoomScope && (
+            <AgentRoomSettings
+              agent={agent}
+              rooms={rooms}
+              current={currentRoomId}
+              save={local.updateRoomScope}
+            />
+          )}
           <AgentAccessSettings agent={agent} local={local} roomWorkspace={roomWorkspace} />
           <section className="agent-model" aria-labelledby="agent-model-title">
             <h3 id="agent-model-title">{effortSupported ? t("模型与思考强度") : t("模型")}</h3>

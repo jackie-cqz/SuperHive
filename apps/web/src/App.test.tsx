@@ -5362,6 +5362,8 @@ describe("App mention autocomplete", () => {
 
     const identity = screen.getByRole("textbox", { name: "身份" });
     expect(identity).toHaveProperty("value", "");
+    expect(screen.getByRole("radio", { name: /全部未归档房间/ })).toHaveProperty("checked", true);
+    await user.click(screen.getByRole("radio", { name: "指定房间" }));
     fireEvent.change(identity, { target: { value: " 负责开发\n和测试 " } });
     await user.click(screen.getByRole("button", { name: "上一步" }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
@@ -5377,6 +5379,7 @@ describe("App mention autocomplete", () => {
         provider: "opencode",
         name: "Alice-opencode",
         access: "read-only",
+        roomScope: { mode: "selected", rooms: ["general"] },
         roomIdentity: { roomId: "general", ownerName: "Alice", identity: "负责开发 和测试" },
       },
     });

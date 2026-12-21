@@ -533,3 +533,37 @@
 .local-launch-count .stepper {
   width: 104px;
 }
+
+.agent-room-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-sm);
+}
+.agent-room-picker legend {
+  padding: 0 4px;
+  font-weight: var(--weight-medium);
+}
+.agent-room-picker label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.agent-room-picker small {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+.agent-room-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  max-height: 156px;
+  overflow: auto;
+  gap: 8px;
+  padding: 4px;
+}

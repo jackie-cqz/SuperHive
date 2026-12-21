@@ -1,5 +1,7 @@
 import {
   supportsReadOnlyAccess,
+  type AgentRoomScope,
+  type RoomSummary,
   type MetaResponse,
   type RemovedLocalAgent,
 } from "@superhive/protocol";
@@ -113,6 +115,7 @@ export function AgentSetupDialog({
   local,
   meta,
   openRuntimeSettings,
+  rooms,
   roomId,
   setAgentConnected,
   setAgentProvider,
@@ -145,6 +148,7 @@ export function AgentSetupDialog({
     provider: SelectableAgentProvider | undefined,
     returnFocus?: string,
   ) => void;
+  rooms?: RoomSummary[];
   roomId: string;
   setAgentConnected: Dispatch<SetStateAction<boolean>>;
   setAgentProvider: Dispatch<SetStateAction<SelectableAgentProvider>>;
@@ -157,6 +161,7 @@ export function AgentSetupDialog({
   const shareAddress = useShareAddress();
   // 名字和身份都留在向导里，往返权限步骤不会丢；换运行时后重新建议。
   const [customName, setCustomName] = useState<string>();
+  const [roomScope, setRoomScope] = useState<AgentRoomScope>();
   const [identity, setIdentity] = useState(rejoin?.identity ?? "");
   const name = rejoin?.name ?? customName ?? agentNameFor(username, agentProvider, takenAgentNames);
   const nameProblem = agentNameProblem(name);
@@ -500,6 +505,9 @@ export function AgentSetupDialog({
               return local.enabled ? (
                 <>
                   <LocalLaunch
+                    rooms={rooms}
+                    roomScope={roomScope}
+                    setRoomScope={setRoomScope}
                     local={local}
                     provider={agentProvider}
                     access={agentAccess}

@@ -1814,6 +1814,7 @@ export class LocalAgentSupervisor {
           : {}),
       },
       request.roomIdentity,
+      request.roomScope,
     );
     const runtime = this.track(config);
     void this.launch(runtime);
@@ -2314,6 +2315,7 @@ export class LocalAgentSupervisor {
 
   private view(runtime: Runtime, busy?: ReadonlySet<string>): LocalAgent {
     const { config } = runtime;
+    const roomScope = this.options.database.agentRoomScope(config.name);
     const running = runtime.child ? this.options.runningVersion?.(config.name) : undefined;
     const outdated = this.outdated(runtime);
     const current = this.current?.version;
@@ -2326,6 +2328,7 @@ export class LocalAgentSupervisor {
     }
     return {
       id: config.id,
+      ...(roomScope ? { roomScope } : {}),
       provider: config.provider,
       name: config.name,
       access: config.access,

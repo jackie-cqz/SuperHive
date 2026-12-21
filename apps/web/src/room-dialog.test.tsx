@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { createRef, useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RoomDeletePreview, RoomSummary } from "@superhive/protocol";
+import { AgentRoomSettings } from "./agent-room-scope";
 import { RoomDialog } from "./room-dialog";
 import { AUTO_LEAD } from "./lead-agent";
 import type { LocalAgentsState } from "./local-agents";
@@ -65,6 +66,70 @@ function dialogProps(
 function dialog(overrides: Partial<ComponentProps<typeof RoomDialog>> = {}) {
   return render(<RoomDialog {...dialogProps(overrides)} />);
 }
+
+describe("房间和 Agent 双向选择", () => {
+  afterEach(cleanup);
+  const agents = [
+    { id: "all", name: "AllRooms" },
+    { id: "one", name: "OnlyHere", roomScope: { mode: "selected", rooms: ["product"] } },
+  ] as LocalAgentsState["agents"];
+
+  it("创建时默认只勾选跟随新房间的 Agent，提交时只发送修改项", async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn();
+    function Fixture() {
+      const [changes, setChanges] = useState<Record<string, boolean>>({});
+      return (
+        <RoomDialog
+          {...dialogProps({
+            roomDialog: { mode: "create" },
+            local: { ownerAccess: true, agents } as LocalAgentsState,
+            agentChanges: changes,
+            setAgentChanges: setChanges,
+            submitCreateRoom: async () => {
+              submit(changes);
+            },
+          })}
+        />
+      );
+    }
+    render(<Fixture />);
+    const all = screen.getByRole("checkbox", { name: "@AllRooms" }) as HTMLInputElement;
+    const one = screen.getByRole("checkbox", { name: "@OnlyHere" }) as HTMLInputElement;
+    expect(all.checked).toBe(true);
+    expect(one.checked).toBe(false);
+    await user.click(all);
+    await user.click(one);
+    await user.click(one);
+    await user.click(document.querySelector('.room-dialog button[type="submit"]')!);
+    expect(submit).toHaveBeenCalledWith({ all: false });
+  });
+
+  it("设置可只选当前房间，其他未归档房间可追加", async () => {
+    const user = userEvent.setup();
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AgentRoomSettings
+        rooms={[
+          room,
+          { ...room, id: "dev", name: "开发" },
+          { ...room, id: "old", name: "旧群", archivedAt: "2026-01-01" },
+        ]}
+        current={room.id}
+        agent={agents[0]!}
+        save={save}
+      />,
+    );
+    await user.click(screen.getByRole("radio", { name: "指定房间" }));
+    expect((screen.getByRole("checkbox", { name: /产品群/ }) as HTMLInputElement).checked).toBe(
+      true,
+    );
+    expect(screen.queryByText(/旧群/)).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: /开发/ }));
+    await user.click(screen.getByRole("button", { name: "保存房间范围" }));
+    expect(save).toHaveBeenCalledWith("all", { mode: "selected", rooms: ["product", "dev"] });
+  });
+});
 
 describe("房间设置 → 飞书群的「更新授权」", () => {
   afterEach(() => {

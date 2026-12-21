@@ -33,6 +33,7 @@ export type Participant = {
   id: string;
   roomId: string;
   username: string;
+  roomSinceSeq?: number;
   type: ParticipantType;
   status: ParticipantStatus;
   /** 角色描述：房主或 Agent 在 Hive 里设过的身份优先，没设过是接入时 --room-persona 或 --persona 报的 */

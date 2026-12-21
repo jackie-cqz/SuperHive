@@ -141,6 +141,9 @@ describe("房主设备上的本机功能", () => {
       await waitFor(() => expect(result.current.ownerAccess).toBe(true));
       expect(result.current.enabled).toBe(false);
       expect(result.current.canManage).toBe(false);
+      expect(result.current.localOwnerToken).toBe(
+        owner.mode === "local" ? "owner-token" : undefined,
+      );
       await act(async () => void (await result.current.dataUsage()));
       const storage = calls.find((call) => call.url.endsWith("/api/local/storage"))!;
       if (owner.mode === "local") expect(storage.headers.get("X-Hive-Owner")).toBe("owner-token");

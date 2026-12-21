@@ -922,6 +922,10 @@ export const imTexts = {
     zh: "修改了熄屏后保持在线的设置",
     en: "changed the stay-online-when-asleep setting",
   },
+  "im.audit.agentRooms": {
+    zh: "更改了本机 Agent {name} 加入的房间",
+    en: "changed room membership for local agent {name}",
+  },
   "im.audit.agentCreated": {
     zh: "启动了本机 Agent {name}（{provider}，{access}）",
     en: "started local agent {name} ({provider}, {access})",
