@@ -35,9 +35,11 @@ export class PluginClientError extends Error {
   }
 }
 
+// Every client in a frame receives the same replies, including late ones after disposal.
+const lastRequestId = new WeakMap<Window, number>();
+
 /** No dependency on the host's DOM, storage, network or runtime libraries. */
 export function createPluginClient(frame: Window = window) {
-  let counter = 0;
   const pending = new Map<
     number,
     (response: Extract<PluginHostMessage, { kind: "result" | "error" }>) => void
@@ -58,7 +60,8 @@ export function createPluginClient(frame: Window = window) {
     return new Promise<T>((resolve, reject) => {
       if (disposed || frame.parent === frame)
         return reject(new PluginClientError("DISCONNECTED", "Plugin host unavailable"));
-      const id = ++counter;
+      const id = (lastRequestId.get(frame) ?? 0) + 1;
+      lastRequestId.set(frame, id);
       const timer = frame.setTimeout(() => {
         pending.delete(id);
         reject(new PluginClientError("DISCONNECTED", "Plugin request timed out"));

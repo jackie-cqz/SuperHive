@@ -84,7 +84,15 @@ it("renders the sandbox panel on development server startup and hot rebuild", as
       publicDir: false,
       server: { middlewareMode: true, hmr: false, watch: null },
       optimizeDeps: { noDiscovery: true },
-      plugins: [plugin],
+      plugins: [
+        {
+          name: "observe-panel-inputs",
+          configureServer({ watcher }) {
+            vi.spyOn(watcher, "add");
+          },
+        },
+        plugin,
+      ],
     });
     try {
       const dir = path.join(root, "dist/bundled-plugins/testing");
@@ -92,9 +100,28 @@ it("renders the sandbox panel on development server startup and hot rebuild", as
       for (const filename of ["panel.html", "panel.css", "panel.js"])
         expect((await readFile(path.join(dir, filename))).length).toBeGreaterThan(100);
       await renderTestingPanel(dir);
-      await rm(path.join(dir, "panel.js"));
-      await plugin.handleHotUpdate({ file: path.join(import.meta.dirname, "testing-plugin.tsx") });
+      const watched = server.watcher.add.mock.calls.flatMap(([files]) => files);
+      for (const source of [
+        "select.tsx",
+        "i18n/en.json",
+        "styles/tokens.css",
+        "../../../packages/protocol/src/plugin-sdk.ts",
+        "../../../examples/plugins/testing/panel.html",
+        "../../../examples/plugins/testing/superhive-plugin.json",
+      ]) {
+        expect(watched).toContain(path.resolve(import.meta.dirname, source));
+      }
+      const script = path.join(dir, "panel.js");
+      const original = await readFile(script, "utf8");
+      for (const source of ["testing-plugin.tsx", "select.tsx"]) {
+        await rm(script);
+        await plugin.handleHotUpdate({ file: path.resolve(import.meta.dirname, source) });
+        expect(await readFile(script, "utf8"), source).toBe(original);
+      }
       await renderTestingPanel(dir);
+      await writeFile(script, "untouched");
+      await plugin.handleHotUpdate({ file: path.join(import.meta.dirname, "App.tsx") });
+      expect(await readFile(script, "utf8")).toBe("untouched");
     } finally {
       await server.close();
     }

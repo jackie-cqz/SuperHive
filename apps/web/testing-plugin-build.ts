@@ -1,6 +1,6 @@
 import { copyFile } from "node:fs/promises";
 import path from "node:path";
-import { build, type Plugin } from "vite";
+import { build, type Plugin, type ViteDevServer } from "vite";
 import react from "@vitejs/plugin-react";
 
 // A sandboxed panel cannot load same-origin modules. Build its classic script separately,
@@ -10,20 +10,29 @@ export function bundledTestingPlugin(): Plugin {
   const protocol = path.resolve(import.meta.dirname, "../../packages/protocol/src");
   const files = ["panel.html", "superhive-plugin.json"];
   const entry = path.resolve(import.meta.dirname, "src/testing-entry.tsx");
-  const watched = new Set([
-    ...files.map((file) => path.join(source, file)),
-    entry,
-    path.resolve(import.meta.dirname, "src/testing-plugin.tsx"),
-    path.resolve(import.meta.dirname, "src/styles/testing-plugin.css"),
-    path.join(protocol, "plugin-sdk.ts"),
-  ]);
+  let watcher: ViteDevServer["watcher"] | undefined;
+  let watched = new Set<string>();
   let outDir: string;
   let buildQueue = Promise.resolve();
   async function bundle() {
+    const inputs = new Set(files.map((file) => path.join(source, file)));
     await build({
       root: import.meta.dirname,
       configFile: false,
-      plugins: [react()],
+      plugins: [
+        react(),
+        watcher && {
+          name: "hive-testing-panel-inputs",
+          generateBundle() {
+            // The nested build has its own module graph, separate from the app's HMR graph.
+            for (const id of Array.from(this.getModuleIds())) {
+              if (!path.isAbsolute(id) || id.includes("\0")) continue;
+              const file = path.normalize(id.split("?")[0]);
+              if (!file.split(path.sep).includes("node_modules")) inputs.add(file);
+            }
+          },
+        },
+      ],
       publicDir: false,
       logLevel: "warn",
       // Dev Vite and the first protocol compilation start concurrently.
@@ -44,6 +53,11 @@ export function bundledTestingPlugin(): Plugin {
       },
     });
     for (const file of files) await copyFile(path.join(source, file), path.join(outDir, file));
+    if (watcher) {
+      const added = Array.from(inputs).filter((file) => !watched.has(file));
+      if (added.length) watcher.add(added);
+      watched = inputs;
+    }
   }
   return {
     name: "hive-testing-panel",
@@ -52,7 +66,7 @@ export function bundledTestingPlugin(): Plugin {
       outDir = path.resolve(config.root, config.build.outDir, "bundled-plugins/testing");
     },
     async configureServer(server) {
-      server.watcher.add(Array.from(watched));
+      watcher = server.watcher;
       await bundle();
     },
     async handleHotUpdate({ file }) {

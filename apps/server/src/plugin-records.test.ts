@@ -6,10 +6,16 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { PLUGIN_ACCEPT } from "@superhive/protocol";
-import type { LocalPlugin, PluginPage, PluginRecord, PluginRoom } from "@superhive/protocol";
+import type {
+  LocalPlugin,
+  PluginPage,
+  PluginRecord,
+  PluginResource,
+  PluginRoom,
+} from "@superhive/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "./app.js";
-import type { HiveDatabase } from "./database.js";
+import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
 
 const peers: Peer[] = [];
@@ -32,15 +38,39 @@ const report = (title = "Defect") => ({
   input: { title },
   clientMessageId: randomUUID(),
 });
-async function start(existing?: string) {
+async function start({
+  existing,
+  readOnlyAgent,
+}: { existing?: string; readOnlyAgent?: string } = {}) {
   dir = existing ?? mkdtempSync(path.join(tmpdir(), "hive-plugin-records-"));
   if (!existing) cpSync(source, path.join(dir, "plugins", "testing"), { recursive: true });
+  const databasePath = path.join(dir, "room.sqlite");
+  if (readOnlyAgent) {
+    const db = new HiveDatabase(databasePath);
+    const { id } = db.createLocalAgent({
+      provider: "codex",
+      name: readOnlyAgent,
+      access: "read-only",
+      cwd: null,
+      model: null,
+    });
+    db.setLocalAgentAutostart(id, false);
+    db.close();
+  }
   const app = await buildApp({
     plugins: { dir: path.join(dir, "plugins"), hostVersion: "0.9.10" },
-    databasePath: path.join(dir, "room.sqlite"),
+    databasePath,
     token: "test-token",
     staticDir: path.join(dir, "none"),
-    sandbox: true,
+    sandbox: !readOnlyAgent,
+    ...(readOnlyAgent && {
+      localAgents: {
+        cli: { command: "fake", args: [] },
+        serverUrl: "http://127.0.0.1",
+        spawn: vi.fn(),
+        probe: async () => ({ installed: false, version: null }),
+      },
+    }),
   });
   close = () => app.close();
   const base = await app.listen({ host: "127.0.0.1", port: 0 });
@@ -72,8 +102,11 @@ async function start(existing?: string) {
   }
   const user = await join("owner");
   const session = (await app.inject({ url: "/api/local/session" })).json();
-  expect(session.enabled).toBe(false);
-  const headers = { accept: PLUGIN_ACCEPT, "x-hive-owner": session.owner.ownerToken as string };
+  expect(session.enabled).toBe(Boolean(readOnlyAgent));
+  const headers = {
+    accept: PLUGIN_ACCEPT,
+    "x-hive-owner": (session.ownerToken ?? session.owner.ownerToken) as string,
+  };
   const list = async () =>
     (await app.inject({ url: "/api/local/plugins", headers })).json() as {
       rooms: { id: string; createdAt: string }[];
@@ -106,15 +139,15 @@ async function start(existing?: string) {
       payload,
     });
   };
-  const mcp = async (name: string, token = "test-token") => {
-    await join(name, "agent", token);
+  const mcp = async (name: string, token = "test-token", roomId = "general") => {
+    await join(name, "agent", token, roomId);
     const client = new Client({ name: "plugin-test", version: "1" });
     clients.push(client);
     const transport = new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
       requestInit: {
         headers: {
           authorization: "Bearer " + token,
-          "X-Hive-Room": "general",
+          "X-Hive-Room": roomId,
           "X-Hive-Agent-Name": name,
         },
       },
@@ -342,7 +375,7 @@ describe("shared records in an isolated Hive", () => {
     });
     for (const peer of peers.splice(0)) peer.socket.close();
     await app.close();
-    const next = await start(dir);
+    const next = await start({ existing: dir });
     expect(await next.user.call("storage.get", { key })).toEqual({ value: "open" });
     await next.user.call("storage.delete", { key });
     expect(await next.user.call("storage.get", { key })).toEqual({ value: null });
@@ -425,8 +458,7 @@ describe("shared records in an isolated Hive", () => {
     );
     expect((await next.call("records.list", { resource: "issues" })).records).toEqual([]);
   });
-  it("separates guest groups and stops access on removal", async () => {
-    const { app, user, join, mcp, grant } = await start();
+  async function inviteGuest({ app, join, mcp }: Awaited<ReturnType<typeof start>>) {
     const invite = (
       await app.inject({
         method: "POST",
@@ -453,6 +485,51 @@ describe("shared records in an isolated Hive", () => {
       })
     ).json();
     const agent = await mcp("guest-bot", bot.token);
+    return { agent, guest, headers };
+  }
+  it("keeps a guest agent's grants separate from a same-named read-only local agent", async () => {
+    const hive = await start({ readOnlyAgent: "guest-bot" });
+    const { grant, mcp, list } = hive;
+    const create = { pluginId: "testing", ...report() };
+    const local = await mcp("guest-bot", "test-token", "other");
+    async function actions(client: typeof local) {
+      const { plugins } = (await client("list")).structuredContent as {
+        plugins: { resources: PluginResource[] }[];
+      };
+      return plugins[0]?.resources.find((r) => r.name === "issues")?.actions.map((a) => a.name);
+    }
+
+    const other = (await list()).rooms.find((room) => room.id === "other")!;
+    expect((await grant({ roomId: other.id, createdAt: other.createdAt })).statusCode).toBe(200);
+    expect(await actions(local)).toEqual([]);
+    expect((await local("write", create)).isError).toBe(true);
+
+    const { agent } = await inviteGuest(hive);
+    await grant({ guestAgent: ["read", "create"] });
+    expect(await actions(agent)).toEqual(["report"]);
+    const result = (await agent("write", create)).structuredContent as { record: PluginRecord };
+    expect(result).toMatchObject({ record: { actor: { group: "guestAgent" } } });
+    const fix = {
+      pluginId: "testing",
+      resource: "issues",
+      action: "fix",
+      note: "patch",
+      id: result.record.id,
+      expectedVersion: 1,
+      clientMessageId: randomUUID(),
+    };
+    expect((await agent("write", fix)).isError).toBe(true);
+    await grant({ guestAgent: ["read", "update"] });
+    expect(await actions(agent)).toContain("fix");
+    expect(await actions(agent)).not.toContain("report");
+    expect((await agent("write", fix)).structuredContent).toMatchObject({
+      record: { actor: { group: "guestAgent" }, version: 2, data: { status: "review" } },
+    });
+  });
+  it("separates guest groups and stops access on removal", async () => {
+    const hive = await start();
+    const { app, user, grant } = hive;
+    const { agent, guest, headers } = await inviteGuest(hive);
     await grant();
     await user.call("actions.run", report());
     await expect(guest.call("records.list", { resource: "issues" })).rejects.toThrow(

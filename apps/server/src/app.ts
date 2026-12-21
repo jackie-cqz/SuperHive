@@ -3699,6 +3699,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       group: guest ? (agent ? "guestAgent" : "guest") : agent ? "agent" : "owner",
       readOnly:
         agent &&
+        !guest &&
         localAgents?.list().find((a) => a.name === member.username)?.access === "read-only",
     };
   }
