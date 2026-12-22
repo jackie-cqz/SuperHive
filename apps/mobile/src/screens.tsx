@@ -351,7 +351,7 @@ export function Task({
     <>
       <ScrollView contentContainerStyle={page} keyboardShouldPersistTaps="handled">
         {question?.context ? (
-          <View style={{ paddingLeft: 12, borderLeftWidth: 3, borderColor: p.line, gap: 4 }}>
+          <View style={{ padding: 12, backgroundColor: p.surface, borderRadius: 8, gap: 4 }}>
             <Label size={13} bold color={p.muted}>
               原始任务
             </Label>

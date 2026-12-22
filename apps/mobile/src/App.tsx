@@ -297,10 +297,10 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
                     borderRadius: 14,
                     alignItems: "center",
                     justifyContent: "center",
-                    backgroundColor: active ? p.selected : "transparent",
+                    backgroundColor: active ? p.active : "transparent",
                   }}
                 >
-                  <Icon name={tab.icon} size={20} color={active ? p.amber : color} />
+                  <Icon name={tab.icon} size={20} color={color} />
                 </View>
                 <Label bold={active} size={12} color={color}>
                   {tab.label}

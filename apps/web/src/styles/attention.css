@@ -162,7 +162,6 @@
   padding: 0 6px 0 0;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--warning);
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-popover);
@@ -170,21 +169,10 @@
   animation: attention-toast-in var(--duration) var(--ease-out);
 }
 
-.attention-toast.question,
-.attention-toast.approval {
-  border-left-color: var(--accent);
-}
-
-.attention-toast.failed {
-  border-left-color: var(--danger);
-}
-
-.attention-toast.unseen {
-  border-left-color: var(--success);
-}
-
+/* 由图标和标题区分提醒，卡片统一用中性边框。 */
 .attention-toast.question .attention-toast-icon,
-.attention-toast.approval .attention-toast-icon {
+.attention-toast.approval .attention-toast-icon,
+.attention-toast.mention .attention-toast-icon {
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -203,16 +191,6 @@
 .attention-toast.unseen .attention-toast-icon {
   background: var(--success-soft);
   color: var(--success);
-}
-
-/* 别人房间里 @ 你的（remote-mentions.tsx）：和侧栏的 @ 角标同一个颜色 */
-.attention-toast.mention {
-  border-left-color: var(--accent);
-}
-
-.attention-toast.mention .attention-toast-icon {
-  background: var(--accent-soft);
-  color: var(--accent);
 }
 
 .attention-toast-icon {

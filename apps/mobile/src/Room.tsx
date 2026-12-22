@@ -399,7 +399,9 @@ export function Room({
                     )}
                     {job && <Badge text="等你回答" tone="warn" />}
                     {highlighted ? (
-                      <Badge text={"#" + m.seq} tone="warn" />
+                      <Label size={12} color={p.muted} style={{ flexShrink: 0 }}>
+                        #{m.seq}
+                      </Label>
                     ) : (
                       <Label color={p.muted} size={12} style={{ flexShrink: 0 }}>
                         {relative(m.createdAt)}
@@ -412,7 +414,7 @@ export function Room({
                     <>
                       {m.withdrawn && (
                         <View style={{ gap: 5 }}>
-                          <Badge text="已收回" tone="warn" />
+                          <Badge text="已收回" />
                           <Label color={p.muted} selectable>
                             {m.withdrawn.reason}
                           </Label>

@@ -5,6 +5,14 @@ import { light, dark } from "./palette";
 import logos from "./provider-logos.json";
 
 const tokens = readFileSync(new URL("../../web/src/styles/tokens.css", import.meta.url), "utf8");
+
+it("keeps question cards and their context free of leading accent bars", () => {
+  for (const file of ["ui.tsx", "screens.tsx", "Room.tsx"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    expect(source, file).not.toMatch(/border(?:Left|Start)(?:Color|Width)\s*:/);
+  }
+});
+
 const shared = {
   bg: "bg-main",
   sidebar: "bg-sidebar",
@@ -13,7 +21,6 @@ const shared = {
   inverse: "button-primary-text",
   question: "chat-question",
   questionLine: "chat-question-line",
-  marker: "chat-marker",
   amber: "chat-amber",
   selected: "chat-selected",
   link: "chat-blue",

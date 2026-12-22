@@ -325,7 +325,20 @@ export function Badge({
           }}
         />
       )}
-      <Label bold={tone === "warn"} size={12} color={color}>
+      <Label
+        bold={tone === "warn"}
+        size={12}
+        color={color}
+        style={
+          tone === "warn" && {
+            backgroundColor: p.selected,
+            paddingHorizontal: 7,
+            paddingVertical: 1,
+            borderRadius: 10,
+            overflow: "hidden",
+          }
+        }
+      >
         {text}
       </Label>
     </View>
@@ -336,9 +349,7 @@ export function questionStyle(p: ReturnType<typeof usePalette>): ViewStyle {
   return {
     backgroundColor: p.question,
     borderWidth: 1,
-    borderLeftWidth: 3,
     borderColor: p.questionLine,
-    borderLeftColor: p.marker,
     borderRadius: 12,
     padding: 12,
     gap: 8,

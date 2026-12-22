@@ -341,16 +341,10 @@
   padding-block: 6px;
 }
 
-/* 阻塞项：左侧 2px 警示条 */
-.whiteboard-slot.blocked .whiteboard-entry::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 2px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--warning);
-  content: "";
+/* 状态在分组标题标明，阻塞项加重摘要。 */
+.whiteboard-slot.blocked .whiteboard-summary {
+  color: var(--chat-amber);
+  font-weight: var(--weight-medium);
 }
 
 .whiteboard-entry p {

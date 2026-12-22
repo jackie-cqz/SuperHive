@@ -469,8 +469,7 @@ button.invocation-summary:hover .invocation-agent {
 
 .trace-text {
   margin: 2px 0 2px 12px;
-  padding-left: 8px;
-  border-left: 2px solid var(--border);
+  padding-inline-start: 10px;
   color: var(--text);
   font-size: var(--text-sm);
 }
