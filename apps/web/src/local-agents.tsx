@@ -1,3 +1,4 @@
+import type { AgentRoomScope } from "@superhive/protocol";
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
 import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
@@ -164,6 +165,8 @@ export type LocalAgentsState = {
    * 房主设备是 hod_ 设备令牌。不是房主、还没确认身份时为空
    */
   remoteToken: string | undefined;
+  /** 房间操作已有 Authorization，只有本机页面需要再带 X-Hive-Owner。 */
+  localOwnerToken: string | undefined;
   revokeAllOwnerDevices(): Promise<number>;
   /** 房主密码设了没有 */
   ownerPasswordStatus(): Promise<OwnerPasswordStatus>;
@@ -262,6 +265,7 @@ export type LocalAgentsState = {
     cwd: string | undefined,
     measure?: boolean,
   ): Promise<LocalAgentMcpResponse>;
+  updateRoomScope(id: string, scope: AgentRoomScope): Promise<void>;
   updateSettings(
     id: string,
     settings: {
@@ -1046,6 +1050,18 @@ export function useLocalAgents(
         `${remoteAgentPath(roomId, name)}/models${refresh ? "?refresh=1" : ""}`,
       );
       return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
+    },
+    [request],
+  );
+
+  const updateRoomScope = useCallback(
+    async (id: string, scope: AgentRoomScope) => {
+      const response = await request(`/api/local/agents/${id}/rooms`, {
+        method: "PUT",
+        body: JSON.stringify(scope),
+      });
+      const { agent } = (await response.json()) as { agent: LocalAgent };
+      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
     },
     [request],
   );
@@ -1835,6 +1851,7 @@ export function useLocalAgents(
     deviceId: session?.enabled && session.mode === "device" ? session.deviceId : undefined,
     canManage,
     ownerAccess,
+    localOwnerToken: credentialMode === "local" ? remoteToken : undefined,
     remoteToken,
     revokeAllOwnerDevices,
     ownerPasswordStatus,
@@ -1949,6 +1966,7 @@ export function useLocalAgents(
     compactDatabase,
     mcpServers,
     mcpCandidates,
+    updateRoomScope,
     updateSettings,
     rename,
     models,

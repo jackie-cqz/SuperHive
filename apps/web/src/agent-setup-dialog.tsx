@@ -1,5 +1,6 @@
 import {
   supportsReadOnlyAccess,
+  type RoomSummary,
   type MetaResponse,
   type RemovedLocalAgent,
 } from "@superhive/protocol";
@@ -123,6 +124,7 @@ export function AgentSetupDialog({
   local,
   meta,
   openRuntimeSettings,
+  rooms,
   roomId,
   setAgentConnected,
   setAgentProvider,
@@ -155,6 +157,7 @@ export function AgentSetupDialog({
     provider: SelectableAgentProvider | undefined,
     returnFocus?: string,
   ) => void;
+  rooms?: RoomSummary[];
   roomId: string;
   setAgentConnected: Dispatch<SetStateAction<boolean>>;
   setAgentProvider: Dispatch<SetStateAction<SelectableAgentProvider>>;
@@ -527,6 +530,7 @@ export function AgentSetupDialog({
                       setAgentConnected(false);
                       chooseAgentAccess(access);
                     }}
+                    rooms={rooms}
                     local={local}
                     provider={agentProvider}
                     access={agentAccess}

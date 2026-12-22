@@ -9,6 +9,9 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  agentJoinsRoom,
+  type AgentRoomScope,
+  type RoomSummary,
   supportsReadOnlyAccess,
   type LocalAgent,
   type LocalAgentMcpResponse,
@@ -17,6 +20,7 @@ import {
   type RuntimeProfiles,
 } from "@superhive/protocol";
 import { t } from "./i18n";
+import { AgentRoomPicker, waitingForRoom } from "./agent-room-scope";
 import {
   providerInfo,
   builtinBeeProblem,
@@ -53,6 +57,7 @@ type Draft = {
   id: number;
   name: string;
   manualName: boolean;
+  roomScope?: AgentRoomScope;
   cwd: string | undefined;
   access: AgentAccessMode | "";
   identity: string;
@@ -433,7 +438,7 @@ function DeviceLaunchLabel({ host }: { host: string }) {
   );
 }
 
-function LaunchResult({ agent }: { agent: LocalAgent }) {
+function LaunchResult({ agent, rooms }: { agent: LocalAgent; rooms: RoomSummary[] | undefined }) {
   const running = agent.status === "running";
   const crashed = agent.status === "crashed";
   const stopped = agent.status === "stopped";
@@ -447,7 +452,15 @@ function LaunchResult({ agent }: { agent: LocalAgent }) {
       </span>
       <LaunchName name={agent.name} />
       <span className="launch-state">
-        {running ? t("已上线") : crashed ? t("启动失败") : stopped ? t("已停止") : t("正在启动")}
+        {waitingForRoom(agent, rooms)
+          ? t("等待加入房间")
+          : running
+            ? t("已上线")
+            : crashed
+              ? t("启动失败")
+              : stopped
+                ? t("已停止")
+                : t("正在启动")}
       </span>
       {crashed && agent.lastError && <p className="local-agent-error">{agent.lastError}</p>}
     </div>
@@ -507,6 +520,7 @@ function DraftSummary({
 }
 
 type LaunchProps = {
+  rooms?: RoomSummary[] | undefined;
   memory?: RefObject<LaunchMemory | null>;
   onBusy?: (value: boolean) => void;
   onAccessChange?: (value: AgentAccessMode) => void;
@@ -586,6 +600,7 @@ function keepErrorVisible(
 }
 
 function LaunchForm({
+  rooms,
   memory,
   onBusy,
   onAccessChange,
@@ -839,7 +854,10 @@ function LaunchForm({
           name: row.name.trim(),
           access: row.access,
           ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
-          ...(identity && role !== (rejoin?.identity ?? "").trim()
+          ...(row.roomScope ? { roomScope: row.roomScope } : {}),
+          ...(identity &&
+          agentJoinsRoom(row.roomScope, identity.roomId) &&
+          role !== (rejoin?.identity ?? "").trim()
             ? {
                 roomIdentity: {
                   roomId: identity.roomId,
@@ -926,7 +944,7 @@ function LaunchForm({
   const results = launchedAgents.length > 0 && (
     <div className="local-launch-results">
       {launchedAgents.map((agent) => (
-        <LaunchResult agent={agent} key={agent.id} />
+        <LaunchResult rooms={rooms} agent={agent} key={agent.id} />
       ))}
     </div>
   );
@@ -1077,13 +1095,22 @@ function LaunchForm({
                 provider={provider}
                 profileState={profileState}
                 cwd={cwdOf(draft)}
-                showIdentity={!!identity}
+                showIdentity={!!identity && agentJoinsRoom(draft.roomScope, identity.roomId)}
                 rejoin={!!rejoin}
                 busy={submitting}
                 problem={problems[i]}
                 invalidName={!!nameProblems[i]}
                 edit={(patch) => edit(draft, patch)}
               />
+              {rooms && identity && (
+                <AgentRoomPicker
+                  rooms={rooms}
+                  current={identity.roomId}
+                  value={draft.roomScope}
+                  onChange={(roomScope) => edit(draft, { roomScope })}
+                  disabled={submitting}
+                />
+              )}
             </div>
           ))}
         </fieldset>
@@ -1114,6 +1141,7 @@ function LaunchForm({
           children &&
           drafts.length === 1 &&
           !!drafts[0]?.access &&
+          drafts[0].roomScope?.mode !== "selected" &&
           !launched.length &&
           !profileLoading &&
           !profileError &&

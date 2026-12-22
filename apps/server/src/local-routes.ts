@@ -13,6 +13,8 @@ import path from "node:path";
 import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  agentRoomScopeSchema,
+  type AgentRoomScope,
   createLocalAgentRequestSchema,
   launchModelsRequestSchema,
   localAgentAutoUpdateSchema,
@@ -123,6 +125,8 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_DIRECTORY_INVALID: 400,
   LOCAL_DIRECTORY_NOT_FOUND: 404,
   ROOM_NOT_FOUND: 404,
+  AGENT_ROOM_BUSY: 409,
+  ROOM_SCOPE_INVALID: 400,
   ROOM_PROTECTED: 409,
   ROOM_LAST: 409,
   ROOM_DELETE_CONFIRM: 400,
@@ -169,6 +173,7 @@ type Level = "owner" | "here";
 
 export type LocalRoomActions = {
   members?: {
+    changeScope?(name: string, scope: AgentRoomScope): void;
     removedAgents(): import("@superhive/protocol").RemovedLocalAgent[];
     requireRemoved(id: string, name?: string, roomId?: string): void;
     identityOwner(roomId: string, name: string): string;
@@ -367,7 +372,7 @@ export function registerLocalAgentRoutes(
   app: FastifyInstance,
   supervisor: LocalAgentSupervisor | undefined,
   rooms: LocalRoomActions,
-): void {
+) {
   const ownerToken = randomBytes(32).toString("hex");
   // 房主令牌：故障现场里出现原值就抹掉
   registerIncidentSecret(ownerToken);
@@ -1810,6 +1815,22 @@ export function registerLocalAgentRoutes(
     },
   );
 
+  app.put<{ Params: { id: string } }>("/api/local/agents/:id/rooms", async (request, reply) => {
+    const caller = authorize(request, reply);
+    if (!caller) return reply;
+    const scope = agentRoomScopeSchema.safeParse(request.body);
+    if (!scope.success || !rooms.members?.changeScope)
+      return reply.code(400).send(errorText(serverText("error.request.invalid")));
+    try {
+      const agent = supervisor!.get(request.params.id);
+      rooms.members.changeScope(agent.name, scope.data);
+      audit(request, caller, { key: "im.audit.agentRooms", params: { name: agent.name } }, true);
+      return { agent: supervisor!.get(agent.id) };
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
   app.put<{ Params: { id: string } }>("/api/local/agents/:id/settings", async (request, reply) => {
     const caller = authorize(request, reply);
     if (!caller) return reply;
@@ -2183,4 +2204,6 @@ export function registerLocalAgentRoutes(
       return fail(reply, error);
     }
   });
+  return (request: FastifyRequest, reply: FastifyReply) =>
+    !!authorize(request, reply, "owner", true);
 }

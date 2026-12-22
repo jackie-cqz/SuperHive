@@ -43,10 +43,17 @@ export function reconnectDelay(retry: number, random: () => number = Math.random
   return Math.round(ceiling * (0.5 + 0.5 * random()));
 }
 
-export async function fetchRooms(serverUrl: string, token: string): Promise<RoomSummary[]> {
-  const response = await fetch(`${serverUrl}/api/rooms`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+export async function fetchRooms(
+  serverUrl: string,
+  token: string,
+  agent?: string,
+): Promise<RoomSummary[]> {
+  const response = await fetch(
+    `${serverUrl}/api/rooms${agent ? "?agent=" + encodeURIComponent(agent) : ""}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
   if (!response.ok) throw new Error(`无法获取房间列表 (${response.status})`);
   return ((await response.json()) as { rooms: RoomSummary[] }).rooms;
 }

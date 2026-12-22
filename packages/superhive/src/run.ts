@@ -989,14 +989,14 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     stopAll = () => single.stop();
   } else {
     const manager = new AgentManager({
-      listRooms: () => fetchRooms(serverUrl, token),
+      listRooms: () => fetchRooms(serverUrl, token, username),
       createStack: (room, hooks) => buildStack(room, hooks),
     });
     const joined = await manager.start();
     console.log(
       `[hive] 已加入 ${joined.length} 个房间：${joined.map((id) => `#${id}`).join("、")}`,
     );
-    console.log("[hive] 将自动加入新建房间，并在房间归档时离开对应房间。");
+    console.log("[hive] 将按房主设置自动加入或离开房间。");
     stopAll = () => manager.stop();
   }
   const hiveForLogs: HiveMcpConnection = {

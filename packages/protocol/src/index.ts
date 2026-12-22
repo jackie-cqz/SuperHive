@@ -291,6 +291,8 @@ export const participantSchema = z.object({
    * 没有时界面按 provider 显示运行时的图标；认不出的值当作没有
    */
   avatar: agentAvatarSchema.optional().catch(undefined),
+  roomSinceSeq: z.number().int().nonnegative().optional(),
+  roomBlocked: z.boolean().optional(),
   hidden: z.boolean().optional(),
 });
 
@@ -2071,7 +2073,38 @@ export const roomWorkspaceSchema = z
     "请填写绝对路径（以 /、~ 或盘符如 C:\\ 开头）",
   );
 
+/** all 跟随新房间，except 只排除点名移出的房间；selected 只进入显式选择的房间。 */
+export const agentRoomScopeSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("all"), except: z.array(roomIdSchema) }).strict(),
+  z.object({ mode: z.literal("selected"), rooms: z.array(roomIdSchema) }).strict(),
+]);
+export type AgentRoomScope = z.infer<typeof agentRoomScopeSchema>;
+export function agentJoinsRoom(scope: AgentRoomScope | undefined, id: string): boolean {
+  return !scope || (scope.mode === "all" ? !scope.except.includes(id) : scope.rooms.includes(id));
+}
+export function withAgentRoom(
+  scope: AgentRoomScope | undefined,
+  id: string,
+  join: boolean,
+): AgentRoomScope {
+  const selected = scope?.mode === "selected";
+  const ids = new Set(selected ? scope.rooms : scope?.except);
+  if (join === selected) ids.add(id);
+  else ids.delete(id);
+  return selected ? { mode: "selected", rooms: [...ids] } : { mode: "all", except: [...ids] };
+}
+const roomAgentChangesSchema = z
+  .array(
+    z.object({
+      // 托管 Agent 用配置 ID，其他 Agent 用本房间成员 ID，不能由外部传入名字。
+      id: z.string().uuid(),
+      join: z.boolean(),
+    }),
+  )
+  .max(500);
+
 export const createRoomRequestSchema = z.object({
+  agentChanges: roomAgentChangesSchema.optional(),
   id: roomIdSchema,
   name: z.string().trim().min(1).max(64).optional(),
   createdBy: z.string().trim().min(1).max(32).optional(),
@@ -2079,6 +2112,7 @@ export const createRoomRequestSchema = z.object({
 });
 
 export const updateRoomRequestSchema = z.object({
+  agentChanges: roomAgentChangesSchema.optional(),
   name: z.string().trim().min(1).max(64).optional(),
   archived: z.boolean().optional(),
   workspace: roomWorkspaceSchema.nullable().optional(),
@@ -2628,6 +2662,7 @@ export const launchModelsRequestSchema = z.object({
 });
 
 export const createLocalAgentRequestSchema = z.object({
+  roomScope: agentRoomScopeSchema.optional(),
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
   profileId: agentProfileIdSchema.optional(),
@@ -2646,6 +2681,7 @@ export const localAgentSchema = z.object({
   profileId: agentProfileIdSchema.optional(),
   resolvedProfileId: runtimeProfileIdSchema.optional(),
   profilePendingRestart: z.boolean().optional(),
+  roomScope: agentRoomScopeSchema.optional(),
   id: z.string().uuid(),
   provider: localAgentProviderSchema,
   name: z.string(),

@@ -4027,6 +4027,18 @@ describe("AgentBridge", () => {
     });
   });
 
+  it("重新加回房间只处理恢复后的提及，不补做被移出期间的消息", async () => {
+    const excluded = chat({ content: "@agent-a 已移出" });
+    const next = chat({ content: "@agent-a 已恢复" });
+    room.messages.push(excluded, next);
+    await startBridge(baseState(), [], [], { ...self, roomSinceSeq: excluded.seq });
+    await waitUntil(() => responder.calls.length === 1);
+    expect(room.statuses(excluded.id)).toEqual([]);
+    responder.finish();
+    await waitUntil(() => room.statuses(next.id).includes("completed"));
+    expect(room.statuses(excluded.id)).toEqual([]);
+  });
+
   it("only replays queued mentions on reconnect and leaves blocked ones alone", async () => {
     const queued = chat();
     const blocked = chat({ content: "@agent-a 被拦下的" });

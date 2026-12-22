@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { LocalAgent } from "@superhive/protocol";
+import type { LocalAgent, RoomSummary } from "@superhive/protocol";
 import { LocalLaunch, type LocalAgentsState } from "./local-agents";
 import type { LaunchMemory } from "./local-launch";
 
@@ -104,6 +104,65 @@ describe("LocalLaunch 一次接入多个", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("按成员选择房间，排除当前房间时不提交其身份，失败重试只发送剩余成员的范围", async () => {
+    const { local, create } = makeLocal();
+    create
+      .mockResolvedValueOnce({ id: "a1", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(new Error("retry beta"))
+      .mockResolvedValueOnce({ id: "a2", name: "beta" } as LocalAgent);
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+        rooms={
+          [
+            { id: "build", name: "build" },
+            { id: "docs", name: "docs" },
+            { id: "old", name: "old", archivedAt: "2026-12-01" },
+          ] as RoomSummary[]
+        }
+        identity={{ roomId: "build", ownerName: "rd", value: "review", onChange: vi.fn() }}
+      >
+        <span />
+      </LocalLaunch>,
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "指定房间" }));
+    expect(screen.queryByRole("checkbox", { name: "old" })).toBeNull();
+    expect(screen.queryByText("或复制命令，到其他终端运行")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Agent 名称" }), {
+      target: { value: "beta" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "build" }));
+    expect(screen.queryByRole("textbox", { name: "身份" })).toBeNull();
+    expect(screen.getByText("未选中任何房间，Agent 将等待加入。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "docs" }));
+    fireEvent.click(screen.getByRole("button", { name: /^alpha/ }));
+    expect(screen.getByRole("checkbox", { name: "build" })).toHaveProperty("checked", true);
+    expect(screen.getByRole("checkbox", { name: "docs" })).toHaveProperty("checked", false);
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    await screen.findByText("retry beta");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+    const beta = { name: "beta", roomScope: { mode: "selected", rooms: ["docs"] } };
+    expect(create.mock.calls).toMatchObject([
+      [
+        {
+          name: "alpha",
+          roomIdentity: { roomId: "build", identity: "review" },
+          roomScope: { mode: "selected", rooms: ["build"] },
+        },
+      ],
+      [beta],
+      [beta],
+    ]);
+    for (const args of create.mock.calls.slice(1))
+      expect(args).not.toMatchObject([{ roomIdentity: expect.anything() }]);
   });
 
   it("切换、对比和返回编辑时只展示当前成员的字段，保留不同的设置", () => {

@@ -2440,6 +2440,22 @@ export const serverTexts = {
     zh: "#{room} 里还没有在线的 {agents}，稍后再试或换一个 Agent。",
     en: "{agents} isn't online in #{room} yet. Try again shortly or pick another agent.",
   },
+  "error.room.excluded": {
+    zh: "房主未允许这个 Agent 加入该房间。",
+    en: "The owner has excluded this agent from this room.",
+  },
+  "error.room.busyAgent": {
+    zh: "@{name} 在 #{room} 还有任务，请先完成或停止任务。",
+    en: "Finish or stop @{name}’s tasks in #{room} first.",
+  },
+  "error.room.invalidScope": {
+    zh: "房间或 Agent 不存在，请刷新后重试。",
+    en: "Room or agent not found. Refresh and try again.",
+  },
+  "error.room.identityScope": {
+    zh: "设置了身份的房间需要在所选范围内。",
+    en: "Include the room where you set this agent’s identity.",
+  },
   "error.room.archivedJoin": {
     zh: "这个房间已归档，不再接受新成员。",
     en: "This room is archived and no longer accepts new members.",

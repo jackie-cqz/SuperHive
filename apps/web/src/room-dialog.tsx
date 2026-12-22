@@ -1,3 +1,4 @@
+import { RoomAgentPicker } from "./agent-room-scope";
 import { AUTO_LEAD, isAutoLead, leadChoiceOf } from "./lead-agent";
 import { t } from "./i18n";
 import { Icon } from "./app-icons";
@@ -32,6 +33,9 @@ export function RoomDialog({
   deleteRoom,
   isOwner,
   leadCandidates,
+  participants,
+  agentChanges = {},
+  setAgentChanges,
   local,
   openImConnection,
   roomDialog,
@@ -71,6 +75,9 @@ export function RoomDialog({
   deleteRoom: (room: RoomSummary, confirmName: string) => Promise<void>;
   isOwner: boolean;
   leadCandidates: (room: RoomSummary) => string[];
+  participants?: import("@superhive/protocol").Participant[];
+  agentChanges?: Record<string, boolean>;
+  setAgentChanges?: Dispatch<SetStateAction<Record<string, boolean>>>;
   local: LocalAgentsState;
   /** 打开 IM 连接弹窗并定位到这个连接（飞书群区块的「更新授权」）；会先关掉房间设置 */
   openImConnection?: (connectionId: string) => void;
@@ -111,6 +118,7 @@ export function RoomDialog({
     const dirty =
       roomDialogName.trim() !== room.name ||
       roomDialogWorkspace.trim() !== (room.workspace ?? "") ||
+      Object.keys(agentChanges).length > 0 ||
       roomDialogLead !== leadChoiceOf(room);
     if (
       dirty &&
@@ -217,6 +225,16 @@ export function RoomDialog({
                 )}
               </small>
             </div>
+          )}
+          {isOwner && local.ownerAccess && setAgentChanges && (
+            <RoomAgentPicker
+              agents={local.agents ?? []}
+              participants={participants ?? []}
+              roomId={roomDialog.mode === "manage" ? roomDialog.room.id : undefined}
+              changes={agentChanges}
+              setChanges={setAgentChanges}
+              disabled={roomDialogBusy}
+            />
           )}
           {isOwner && roomDialog.mode === "manage" && (
             <div className="room-field" role="group" aria-labelledby="room-dialog-lead-label">

@@ -1641,6 +1641,19 @@ describe("fetchRooms", () => {
     });
   });
 
+  it("按 Agent 名称请求允许加入的房间，保留中文名称", async () => {
+    const request = vi.fn(async () => Response.json({ rooms: [] }));
+    vi.stubGlobal("fetch", request);
+    const agent = "协作助手";
+    expect(await fetchRooms("http://hive.test:8787", "test-token", agent)).toEqual([]);
+    expect(request).toHaveBeenCalledWith(
+      "http://hive.test:8787/api/rooms?agent=" + encodeURIComponent(agent),
+      {
+        headers: { Authorization: "Bearer test-token" },
+      },
+    );
+  });
+
   it("throws on non-2xx responses", async () => {
     vi.stubGlobal(
       "fetch",
