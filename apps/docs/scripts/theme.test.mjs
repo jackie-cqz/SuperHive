@@ -96,6 +96,11 @@ test("homepage and demo share the docs palette and respect reduced motion", () =
     "utf8",
   );
   assert.match(demo, /--accent: var\(--hl-c1\)/);
+  assert.doesNotMatch(
+    demo,
+    /inset\s+[1-9]\d*px\s+0(?:px)?\b|border-(?:left|inline-start)(?:-width)?:\s*(?:[2-9]|\d{2,})px/,
+  );
+  assert.match(declarations(".sl-markdown-content .starlight-aside"), /border: 0/);
   assert.doesNotMatch(landing + demo, /--hl-(?:grad|glow)|conic-gradient/);
   assert.ok(declarations(".hl-core .hl-hex", landing).includes("fill: var(--docs-honey)"));
   assert.match(landing, /@media \(prefers-reduced-motion: reduce\)/);

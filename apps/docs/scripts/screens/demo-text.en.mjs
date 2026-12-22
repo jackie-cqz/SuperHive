@@ -147,6 +147,11 @@ export const TEXT = {
   "前端不舍入，直接显示后端金额": "No rounding on the frontend; show backend amounts as is",
   // 左侧「需要你处理」把提问和选项拼成一行、按字数截断，第一个选项只剩开头一个字
   "A. 统": "A. Round",
+  // 「进展」摘要去掉了句号，和消息里的完整句子分开匹配。
+  "等荣顶定舍入口径的时候，先帮我看下移动端结算页的金额格式：千分位和货币符号跟 PC 端对齐":
+    "match mobile checkout prices to desktop",
+  "订单详情页的优惠改成「-¥20.00」的写法，和结算页用同一个 formatPrice":
+    "show discounts as “-¥20.00” in order details",
   "等荣顶定舍入口径的时候，先帮我看下移动端结算页的金额格式：千分位和货币符号跟 PC 端对齐。":
     "while Rong decides on rounding, look at the mobile checkout price format: match desktop's thousands separators and currency symbol.",
   先找两端格式化金额的地方: "Find where both sides format prices",
