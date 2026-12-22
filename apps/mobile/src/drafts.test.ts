@@ -49,6 +49,25 @@ describe("room drafts survive the composer", () => {
     expect(client.act.mock.calls[1]).toEqual(client.act.mock.calls[0]);
     expect(drafts.get("room")).toEqual({ content: "" });
   });
+  it("reuploads the photo only on an explicit send after the caption changes", async () => {
+    const { drafts, client } = setup();
+    client.act.mockRejectedValueOnce(new Error("reply lost"));
+    await expect(drafts.send("room", client)).rejects.toThrow("reply lost");
+    drafts.setText("room", "检查配色");
+    expect(drafts.get("room")).toEqual({ content: "检查配色", photo });
+    expect(client.upload).toHaveBeenCalledOnce();
+    expect(client.act).toHaveBeenCalledOnce();
+    client.upload.mockResolvedValueOnce({ id: "new-image" });
+    await drafts.send("room", client);
+    expect(client.upload).toHaveBeenCalledTimes(2);
+    expect(client.act).toHaveBeenLastCalledWith("room", {
+      type: "message.send",
+      content: "检查配色",
+      attachmentIds: ["new-image"],
+      clientMessageId: "request-2",
+    });
+    expect(drafts.get("room")).toEqual({ content: "" });
+  });
   it("retains a newer draft if an old receipt arrives late", async () => {
     const { drafts, client } = setup();
     const pending = drafts.send("room", client);

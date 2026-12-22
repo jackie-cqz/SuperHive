@@ -30,7 +30,10 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
   const [data, setData] = useState<MobileAccess>();
   const [grants, setGrants] = useState<MobileAccess["choices"]>([]);
   const [canAct, setCanAct] = useState(false);
-  const [pair, setPair] = useState<MobilePairCode & { canAct: boolean }>();
+  const [pair, setPair] = useState<
+    MobilePairCode & { canAct: boolean; cancellation?: "pending" | "failed" }
+  >();
+  const cancelling = pair?.cancellation === "pending";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -77,14 +80,22 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
     },
     [mobileDevices],
   );
-  const cancel = useCallback(() => {
-    const id = current.current;
-    current.current = undefined;
-    if (id) void revokeMobile(id, true).catch(() => setError(true));
-    focusAfter.current = "form";
-    setPair(undefined);
-  }, [revokeMobile]);
   const mounted = useRef(true);
+  const cancel = async () => {
+    if (!pair || cancelling) return;
+    setPair({ ...pair, cancellation: "pending" });
+    try {
+      await revokeMobile(pair.id, true);
+      if (!mounted.current || current.current !== pair.id) return;
+      current.current = undefined;
+      focusAfter.current = "form";
+      setPair(undefined);
+    } catch {
+      if (!mounted.current || current.current !== pair.id) return;
+      focusAfter.current = "code";
+      setPair({ ...pair, cancellation: "failed" });
+    }
+  };
   useEffect(() => {
     mounted.current = true;
     void reload();
@@ -95,13 +106,11 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
     };
   }, [reload, revokeMobile]);
   useEffect(() => {
-    if (!pair) return;
-    const timer = window.setInterval(() => {
-      if (Date.parse(pair.expiresAt) <= Date.now()) cancel();
-      else void reload();
-    }, 3000);
+    if (!pair?.id) return;
+    // 配对码是否已使用或过期以服务端的 pending 列表为准。
+    const timer = window.setInterval(() => void reload(), 3000);
     return () => window.clearInterval(timer);
-  }, [pair, reload, cancel]);
+  }, [pair?.id, reload]);
   const create = async () => {
     setBusy(true);
     setError(false);
@@ -144,22 +153,36 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                   {pair.canAct ? t("可派活和回答") : t("只读")} ·{" "}
                   {grants.map((c) => c.name + " (#" + c.roomId + ")").join(", ")}
                 </p>
-                <div className="owner-pair-actions">
-                  <Button
-                    size="sm"
-                    onClick={() =>
-                      void copyTextToClipboard(pair.code).then(
-                        () => setCopied(true),
-                        () => setError(true),
-                      )
-                    }
-                  >
-                    {copied ? t("已复制") : t("复制配对码")}
-                  </Button>
-                  <Button ref={cancelCode} size="sm" variant="ghost" onClick={cancel}>
-                    {t("取消配对")}
-                  </Button>
-                </div>
+                <Tooltip content={cancelling ? t("正在取消配对…") : undefined}>
+                  <div className="owner-pair-actions">
+                    <Button
+                      size="sm"
+                      disabled={cancelling}
+                      onClick={() =>
+                        void copyTextToClipboard(pair.code).then(
+                          () => setCopied(true),
+                          () => setError(true),
+                        )
+                      }
+                    >
+                      {copied ? t("已复制") : t("复制配对码")}
+                    </Button>
+                    <Button
+                      ref={cancelCode}
+                      size="sm"
+                      variant="ghost"
+                      loading={cancelling}
+                      onClick={cancel}
+                    >
+                      {t("取消配对")}
+                    </Button>
+                  </div>
+                </Tooltip>
+                {pair.cancellation === "failed" && (
+                  <p className="settings-note error" role="alert">
+                    {t("取消失败，配对码可能仍有效。请重试。")}
+                  </p>
+                )}
               </div>
             </div>
           ) : !data.origin ? (

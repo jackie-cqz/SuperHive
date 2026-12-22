@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -13,6 +13,7 @@ import {
   type MobilePairCode,
 } from "@superhive/protocol/mobile";
 import { buildApp } from "./app.js";
+import { AttachmentStore } from "./attachment-store.js";
 import { Peer } from "./test-peer.js";
 import { MobileDevices, mobileOrigin } from "./mobile-devices.js";
 import { DEVICE_IDLE_MS, DEVICE_MAX_AGE_MS, PAIR_TICKET_TTL_MS } from "./owner-devices.js";
@@ -203,6 +204,43 @@ describe("mobile pairing", () => {
     expect((await app.inject({ url: "/api/mobile/sync", headers: both.headers })).statusCode).toBe(
       401,
     );
+  });
+  it("reads only the latest 50 files from the store, preserving order within each message", async () => {
+    const { base, pair } = await setup();
+    const reader = await pair();
+    const newest: string[] = [];
+    for (const sender of [await pair(true), await pair(true)]) {
+      for (let batch = 0; batch < 3; batch++) {
+        const attachmentIds: string[] = [];
+        for (let i = 0; i < 9; i++) {
+          const form = new FormData();
+          form.append("file", new Blob(["test"]), "report.txt");
+          const uploaded = await fetch(base + "/api/mobile/rooms/general/attachments", {
+            method: "POST",
+            headers: sender.headers,
+            body: form,
+          });
+          expect(uploaded.status).toBe(201);
+          attachmentIds.push(((await uploaded.json()) as { id: string }).id);
+        }
+        const result = await sender.action({
+          type: "message.send",
+          clientMessageId: randomUUID(),
+          content: "附件",
+          attachmentIds,
+        });
+        expect(result.statusCode).toBe(200);
+        newest.unshift(...attachmentIds);
+      }
+    }
+    const list = vi.spyOn(AttachmentStore.prototype, "listSent");
+    try {
+      const { artifacts } = await reader.sync("?artifacts=1");
+      expect(artifacts?.map((item) => item.id)).toEqual(newest.slice(0, 50));
+      expect(list.mock.results[0]?.value).toHaveLength(50);
+    } finally {
+      list.mockRestore();
+    }
   });
   it("exposes only sent attachments in scope, with no local paths or access after recall", async () => {
     const { app, base, alice, pair } = await setup();

@@ -4235,6 +4235,8 @@
   "可派活和回答": "Can assign and answer",
   "复制配对码": "Copy pairing code",
   "取消配对": "Cancel pairing",
+  "正在取消配对…": "Cancelling pairing…",
+  "取消失败，配对码可能仍有效。请重试。": "The code may still be valid. Try cancelling again.",
   "请先保存手机可访问的 HTTPS 对外地址，再重新展开手机配对。": "Save a public HTTPS address your phone can reach, then reopen this section.",
   "先在电脑上加入一个房间。": "Join a room on this computer first.",
   "添加房间和署名": "Add a room and sender",

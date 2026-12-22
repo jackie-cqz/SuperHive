@@ -281,12 +281,7 @@ export function registerMobileRoutes(app: FastifyInstance, services: Services) {
       data.timeline = timeline(db, query.room, query);
     if (query.artifacts) {
       data.artifacts = rooms
-        .flatMap(({ id }) =>
-          attachments
-            .listSent(id)
-            .slice(0, 50)
-            .map((item) => ({ ...item, roomId: id })),
-        )
+        .flatMap(({ id }) => attachments.listSent(id, 50).map((item) => ({ ...item, roomId: id })))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     }
     const body = JSON.stringify(data);

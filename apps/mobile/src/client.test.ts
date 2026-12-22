@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
+import { download } from "./media.web";
 import {
   createClient,
   login,
@@ -15,6 +16,7 @@ const ticket = "hmp_" + "x".repeat(43);
 const code = origin + "/#superhive-mobile=" + ticket;
 const session = { origin, token: "hms_" + "a".repeat(43), expiresAt: "2030-01-01T00:00:00.000Z" };
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -65,7 +67,61 @@ describe("mobile client", () => {
       }),
     );
   });
+  it.each([
+    ["sync", 15000],
+    ["action", 15000],
+    ["upload", 60000],
+    ["file", 15000],
+  ] as const)("keeps the %s timeout active while reading the body", async (kind, timeout) => {
+    vi.useFakeTimers();
+    const read = vi.fn();
+    const fetch = vi.fn(async (_url: string, { signal }: RequestInit) => {
+      read.mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            signal!.addEventListener("abort", () => reject(Error("aborted")));
+          }),
+      );
+      return { ok: true, json: read, blob: read };
+    });
+    vi.stubGlobal("fetch", fetch);
+    const client = createClient(session);
+    const requests = {
+      sync: () => client.sync("/sync"),
+      action: () =>
+        client.act("studio", { type: "message.send", content: "继续", clientMessageId: "a" }),
+      upload: () => client.upload("studio", new FormData()),
+      file: () =>
+        download(
+          client,
+          {
+            id: "c923624d-5be9-470b-b2d0-a2937a38e438",
+            roomId: "studio",
+            messageId: "c0408058-5b83-4b33-89ee-7528c7b4aaa2",
+            createdAt: session.expiresAt,
+            senderName: "Alex",
+            name: "a.txt",
+            size: 1,
+            mime: "text/plain",
+            kind: "text",
+            sha256: "0".repeat(64),
+          },
+          new AbortController().signal,
+        ),
+    };
+    const result = requests[kind]().catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(timeout - 1);
+    expect(read).toHaveBeenCalledOnce();
+    const signal = fetch.mock.calls[0]![1].signal!;
+    expect(signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    expect(await result).toEqual(Error("aborted"));
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it("reuses a validated snapshot only for the same scope and never masks revocation", async () => {
+    vi.useFakeTimers();
     const data = { canAct: true, rooms: [] };
     const fetch = vi
       .fn()
@@ -82,6 +138,7 @@ describe("mobile client", () => {
     expect((await client.sync(syncPath({ artifacts: true }))).artifacts).toEqual([]);
     expect(fetch.mock.calls[2]?.[1].headers["If-None-Match"]).toBeUndefined();
     await expect(client.sync(path)).rejects.toMatchObject({ status: 401 });
+    expect(vi.getTimerCount()).toBe(0);
     expect(
       fetch.mock.calls.every(
         ([url, opts]) =>

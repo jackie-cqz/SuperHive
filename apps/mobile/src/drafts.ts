@@ -41,12 +41,12 @@ export function createDrafts(generate: () => string) {
     },
     setText(id: string, content: string) {
       const old = get(id);
-      if (old.content !== content)
-        save(id, {
-          ...old,
-          content,
-          clientMessageId: content.trim() === old.content.trim() ? old.clientMessageId : undefined,
-        });
+      if (old.content === content) return;
+      // 回执丢失时，已上传的附件可能已绑定原消息。改正文后只保留本地照片。
+      save(
+        id,
+        content.trim() === old.content.trim() ? { ...old, content } : { content, photo: old.photo },
+      );
     },
     setPhoto(id: string, photo?: ImagePickerAsset) {
       save(id, { content: get(id).content, photo });
