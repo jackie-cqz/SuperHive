@@ -183,6 +183,8 @@ import {
   type LocalAgentEndReason,
   type LocalAgentSupervisorOptions,
 } from "./local-agents.js";
+import { MobileDevices, mobileOrigin } from "./mobile-devices.js";
+import { registerMobileRoutes } from "./mobile-routes.js";
 import { registerLocalAgentRoutes } from "./local-routes.js";
 import { BridgeRequestError, BridgeRequests } from "./bridge-requests.js";
 import {
@@ -2496,7 +2498,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
+  const mobileDevices = new MobileDevices(database.connection(), clock);
+  const mobileOwner = (p: Participant) => p.type === "human" && !guestSessionOf(p);
   const authorizeRoomAgents = registerLocalAgentRoutes(app, localAgents, {
+    mobile: {
+      devices: mobileDevices,
+      origin: () => mobileOrigin(options.publicUrl ? resolveUrl(options.publicUrl) : webBase()),
+      choices: () =>
+        database.listRooms(false).flatMap(({ id: roomId, name }) =>
+          database
+            .listParticipants(roomId)
+            .filter(mobileOwner)
+            .map(({ id: memberId, username }) => ({ roomId, name, memberId, username })),
+        ),
+    },
     members: {
       changeScope(name, scope) {
         for (const id of database.setAgentRoomScope(name, scope)) {
@@ -3924,6 +3939,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return;
     }
     const laneKey = invocation?.laneKey;
+    const lead = invocation?.lead ?? legacyLeadDispatch(message, agent);
     send(target.socket, {
       type: "agent.mentioned",
       message,
@@ -3936,7 +3952,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(steer ? { steer: true } : {}),
       ...(first ? { first: true } : {}),
       ...(resume ? { resume: true } : {}),
-      ...(asLead(message, agent) ? { lead: true } : {}),
+      ...(lead ? { lead: true } : {}),
     });
   }
 
@@ -4244,7 +4260,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 房间设了主 Agent 时，人发的、没有 @ 任何人的消息也有人接（未授权访客的不算，免得闲聊堆满待批准）
     const implicit =
       !answered && !(senderGuest && !senderGuest.allowAgents) ? implicitTarget(message) : undefined;
-    if (implicit) targets.push(implicit.username);
+    if (implicit) targets.push(implicit.agent.username);
     if (
       answered &&
       !targets.some((name) => name.toLocaleLowerCase() === answered.agentName.toLocaleLowerCase())
@@ -4264,7 +4280,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (!agent || agent.type !== "agent" || agent.roomBlocked) continue;
       if (agent.id === participant.id && !options.relay) continue;
       // 主 Agent 接手了：@ 到的离线 Agent 不再另外排队，免得它回来后把同一件事再做一遍
-      if (implicit && agent.id !== implicit.id && awayAgent(agent)) continue;
+      if (implicit && agent.id !== implicit.agent.id && awayAgent(agent)) continue;
       // 访客自己带的 Agent 不用批准；房主的 Agent（本机的、房主接入的远端 Agent）要
       const targetGuest = guestSessionOf(agent);
       const needsApproval =
@@ -4281,6 +4297,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const { invocation: createdInvocation, created } = database.createInvocation({
         message,
         agent,
+        lead: implicit?.agent.id === agent.id && implicit.lead,
         status: blocked ? "blocked" : "queued",
         ...(blocked ? { blockReason: blocked.reason, detail: blocked.detail } : {}),
         ...(parentInvocation ? { parentInvocationId: parentInvocation.id } : {}),
@@ -4603,18 +4620,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 设了主 Agent 的房间里，没有 @ 任何人的消息交给谁：回复的是某个 Agent 的消息就交给它，
    * 否则交给主 Agent。没设主 Agent 时和以前一样没人接。
    */
-  function implicitTarget(message: ChatMessage): Participant | undefined {
+  function implicitTarget(message: ChatMessage): { agent: Participant; lead: boolean } | undefined {
     if (!unaddressed(message)) return undefined;
     const lead = leadAgentOf(message.roomId);
     if (!lead) return undefined;
-    return repliedAgent(message) ?? lead;
+    const replied = repliedAgent(message);
+    return replied ? { agent: replied, lead: false } : { agent: lead, lead: true };
   }
 
-  /** 这次派发是不是把这个 Agent 当作主 Agent 唤醒（重试、批准后、重连补发都按同一规则算） */
-  function asLead(message: ChatMessage, agent: Participant): boolean {
-    return (
-      unaddressed(message) && !repliedAgent(message) && leadAgentOf(message.roomId)?.id === agent.id
-    );
+  /** 只有升级前的调用没有保存派发原因，按原有逻辑尽量还原。 */
+  function legacyLeadDispatch(message: ChatMessage, agent: Participant): boolean {
+    const target = implicitTarget(message);
+    return target?.agent.id === agent.id && target.lead;
   }
 
   /** 重试沿用同一条调用和触发消息，同一轮又可能有多个问题，不能只认最新一条。 */
@@ -10133,49 +10150,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           .code(404)
           .send({ ...errorText(serverText("error.room.notFound")), code: "ROOM_NOT_FOUND" });
       }
-      if (!request.isMultipart()) {
-        return reply.code(415).send({
-          ...errorText(serverText("error.attachment.multipartRequired")),
-          code: "MULTIPART_REQUIRED",
-        });
-      }
-      const uploader = uploaderOf(principal);
-      try {
-        attachments.checkRate(uploader);
-        // 先按声明的长度预检配额，明知超限就不必把文件收下来
-        const declared = Number(request.headers["content-length"] ?? 0);
-        attachments.checkQuota(roomId, uploader, Number.isFinite(declared) ? declared : 0);
-        const file = await request.file();
-        if (!file) {
-          return reply.code(400).send({
-            ...errorText(serverText("error.attachment.fileRequired")),
-            code: "FILE_REQUIRED",
-          });
-        }
-        const stored = await attachments.save({
-          roomId,
-          uploader,
-          name: file.filename,
-          stream: file.file,
-          truncated: () => file.file.truncated,
-        });
-        return reply.code(201).send({
-          ...publicAttachment(stored),
-          roomId: stored.roomId,
-          expiresAt: stored.expiresAt,
-        });
-      } catch (error) {
-        const code = (error as { code?: string }).code;
-        if (code === "FST_REQ_FILE_TOO_LARGE") {
-          return attachmentError(
-            reply,
-            new HiveError("ATTACHMENT_TOO_LARGE", serverText("error.attachment.tooLarge")),
-          );
-        }
-        // 客户端中途取消：连接已断开，不再回复
-        if (request.raw.socket?.destroyed) return reply.hijack();
-        return attachmentError(reply, error);
-      }
+      return uploadAttachment(request, reply, roomId, uploaderOf(principal));
     },
   );
 
@@ -10212,6 +10187,60 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return reply.code(result.status).send({ error: result.error, code: result.code });
     }
     const { item } = result;
+    return downloadAttachment(reply, item);
+  });
+
+  async function uploadAttachment(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    roomId: string,
+    uploader: string,
+  ) {
+    if (!request.isMultipart()) {
+      return reply.code(415).send({
+        ...errorText(serverText("error.attachment.multipartRequired")),
+        code: "MULTIPART_REQUIRED",
+      });
+    }
+    try {
+      attachments.checkRate(uploader);
+      // 先按声明的长度预检配额，明知超限就不必把文件收下来
+      const declared = Number(request.headers["content-length"] ?? 0);
+      attachments.checkQuota(roomId, uploader, Number.isFinite(declared) ? declared : 0);
+      const file = await request.file();
+      if (!file) {
+        return reply.code(400).send({
+          ...errorText(serverText("error.attachment.fileRequired")),
+          code: "FILE_REQUIRED",
+        });
+      }
+      const stored = await attachments.save({
+        roomId,
+        uploader,
+        name: file.filename,
+        stream: file.file,
+        truncated: () => file.file.truncated,
+      });
+      return reply.code(201).send({
+        ...publicAttachment(stored),
+        roomId: stored.roomId,
+        expiresAt: stored.expiresAt,
+      });
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === "FST_REQ_FILE_TOO_LARGE") {
+        return attachmentError(
+          reply,
+          new HiveError("ATTACHMENT_TOO_LARGE", serverText("error.attachment.tooLarge")),
+        );
+      }
+      // 客户端中途取消：连接已断开，不再回复
+      if (request.raw.socket?.destroyed) return reply.hijack();
+      return attachmentError(reply, error);
+    }
+  }
+
+  function downloadAttachment(reply: FastifyReply, item: StoredAttachment) {
     if (!userFs.existsSync(item.filePath)) {
       return reply
         .code(410)
@@ -10230,6 +10259,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       .header("Cache-Control", "private, no-store")
       .header("X-Hive-Attachment-Sha256", item.sha256);
     return reply.send(userFs.createReadStream(item.filePath));
+  }
+
+  registerMobileRoutes(app, {
+    devices: mobileDevices,
+    db: database,
+    attachments,
+    avatarOf,
+    isOwner: mobileOwner,
+    waiting: waitingForQuestion,
+    post: createAndDispatchMessage,
+    answer: submitAnswer,
+    cancel: cancelInvocation,
+    upload: uploadAttachment,
+    download: downloadAttachment,
+    read: (roomId, seq) => {
+      const rooms = database.advanceReadPositions(
+        "owner",
+        { [roomId]: seq },
+        new Date(clock()).toISOString(),
+      );
+      if (Object.keys(rooms).length) sendReadState("owner", { type: "read-state.changed", rooms });
+    },
   });
 
   /**
@@ -12049,19 +12100,48 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
     connections.add(connection);
 
-    const sendRoomSnapshot = (pendingQuotaRequestId?: string) => {
+    const sendRoomSnapshot = (room: RoomSummary, pendingQuotaRequestId?: string) => {
       const participant = connection.participant!;
       const roomId = participant.roomId;
       // Agent（Bridge）只用快照里的成员、最近消息和自己的调用：Server 换代后十来个 Agent 同时重连、
       // 每个进二十多个房间，按网页的完整快照算（全房间 200 条调用、白板、待办、定时）会把主线程占满几秒，
       // 监听队列溢出、新连接被重置，Agent 跟着重试又加重负担。白板、待办、定时 Agent 用工具按需读
       const agent = participant.type === "agent";
+      const messages = database.getRecentMessages(roomId);
+      const invocations = visibleInvocations(
+        agent
+          ? database.listAgentInvocations(roomId, participant.id)
+          : database.listInvocations(roomId),
+      );
+      // 新调用按派发时的标记接话。只为旧版未落定的调用补算，避免重连时逐条查库。
+      if (
+        agent &&
+        room.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase()
+      ) {
+        for (const invocation of invocations) {
+          if (
+            invocation.lead !== undefined ||
+            invocation.messageRecalled ||
+            invocation.resolution ||
+            (invocation.status !== "queued" &&
+              invocation.status !== "running" &&
+              invocation.status !== "timed_out")
+          )
+            continue;
+          const message =
+            messages.find((item) => item.id === invocation.messageId) ??
+            database.getMessage(invocation.messageId);
+          if (message && legacyLeadDispatch(message, participant)) invocation.lead = true;
+        }
+      }
       // 访客看不了工作区时，成员里 Agent 的工作目录不给（mac-book #1782）
       const visible = hidesWorkspace(connection.principal, roomId)
         ? participantWithoutWorkspace
         : (item: Participant) => item;
       send(socket, {
         type: "room.snapshot",
+        // 离线期间可能错过 rooms.changed，当前 review 方独立于每条消息原来的接话人。
+        ...(agent ? { leadAgent: room.leadAgent ?? null } : {}),
         // 只向原 Bridge 核对编号，不把历史额度放进 Agent 的快照。
         ...(connection.quotaRefresh &&
         pendingQuotaRequestId &&
@@ -12070,15 +12150,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           : {}),
         self: visible(withAccess(participant)),
         participants: participantsOf(roomId).map(isOwnerPage(connection) ? withQuota : visible),
-        messages: database.getRecentMessages(roomId),
+        messages,
         latestSeq: database.latestSeq(roomId),
         firstSeq: database.firstSeq(roomId),
         ...optionalSeq("prunedThrough", database.prunedThrough(roomId)),
-        invocations: visibleInvocations(
-          agent
-            ? database.listAgentInvocations(roomId, participant.id)
-            : database.listInvocations(roomId),
-        ),
+        invocations,
         whiteboard: agent ? [] : database.listWhiteboard(roomId),
         todos: agent ? [] : database.listTodos(roomId),
         schedules: agent ? [] : database.listSchedules(roomId),
@@ -12160,7 +12236,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         lastSeenAt: now,
       };
       connection.lastHeartbeat = Date.now();
-      sendRoomSnapshot();
+      sendRoomSnapshot(room);
     };
 
     // 还没加入房间的连接（加入请求、以及加入完成前跟着来的消息）进加入队列分片处理，顺序不变；
@@ -12450,7 +12526,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               ...remoteSettings.get(participant.username),
             });
           }
-          sendRoomSnapshot(event.pendingQuotaRequestId);
+          sendRoomSnapshot(room, event.pendingQuotaRequestId);
           // 房主的页面开了：只在有页面时连的后台连接（对方没升级的）跟着连上
           if (isOwnerPage(connection)) remoteLinks?.ownerPagesChanged();
           if (participant.type === "agent") {
@@ -12568,7 +12644,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           return;
         }
         if (event.roomId === participant.roomId) {
-          sendRoomSnapshot();
+          sendRoomSnapshot(room);
           return;
         }
         const key = participantKey(event.roomId, participant.username);
@@ -12597,7 +12673,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           const activeConnections = namedConnections ?? new Set<Connection>();
           activeConnections.add(connection);
           onlineByName.set(key, activeConnections);
-          sendRoomSnapshot();
+          sendRoomSnapshot(room);
           if (!existingParticipant) {
             broadcast(event.roomId, { type: "presence.changed", participant: withAccess(next) });
             broadcastRoomActivity(event.roomId);

@@ -206,6 +206,18 @@ html {
   font-size: 0.92rem;
 }
 
+/* Starlight 默认给提示和展开项加左边线。提示由标题图标和底色区分。 */
+.sl-markdown-content .starlight-aside {
+  border: 0;
+  border-radius: 0.75rem;
+}
+
+.sl-markdown-content :is(details, blockquote):not(:where(.not-content *)) {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
+}
+
 .pagination-links {
   gap: 0.75rem;
 }

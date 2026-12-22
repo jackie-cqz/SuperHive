@@ -2013,23 +2013,33 @@ describe("AgentBridge", () => {
     expect(room.sent[0]?.content).toBe("做好了\n\n（附件没有发出：附件声明里没有写文件路径）");
   });
 
-  it("resends the full rules once when they changed for a resumed codex thread", async () => {
-    await startBridge({ ...baseState(), threadId: "thread-old", instructionsDigest: "stale" });
-    const first = chat();
-    room.messages.push(first);
-    room.handlers.onMention(first, first.seq, false);
-    await waitUntil(() => responder.calls.length === 1);
-    expect(responder.calls[0]?.prompt).toContain("<updated_rules>");
-    expect(responder.calls[0]?.prompt).toContain("server rules");
-    responder.finish("好");
-    await waitUntil(() => room.sent.length === 1);
+  it.each(["stale", undefined])(
+    "refreshes developer rules once on a persisted Codex thread (digest=%s)",
+    async (digest) => {
+      await startBridge({
+        ...baseState(),
+        threadId: "thread-old",
+        ...(digest ? { instructionsDigest: digest } : {}),
+      });
+      const first = chat();
+      room.messages.push(first);
+      room.handlers.onMention(first, first.seq, false);
+      await waitUntil(() => responder.calls.length === 1);
+      expect(responder.calls[0]?.instructionsChanged).toBe(true);
+      expect(responder.calls[0]?.instructions).toContain("server rules");
+      expect(responder.calls[0]?.prompt).not.toContain("<updated_rules>");
+      responder.finish("好", "thread-old");
+      await waitUntil(() => room.sent.length === 1);
 
-    const second = chat({ seq: first.seq + 10 });
-    room.messages.push(second);
-    room.handlers.onMention(second, second.seq, false);
-    await waitUntil(() => responder.calls.length === 2);
-    expect(responder.calls[1]?.prompt).not.toContain("<updated_rules>");
-  });
+      const second = chat({ seq: first.seq + 10 });
+      room.messages.push(second);
+      room.handlers.onMention(second, second.seq, false);
+      await waitUntil(() => responder.calls.length === 2);
+      expect(responder.calls[1]?.threadId).toBe("thread-old");
+      expect(responder.calls[1]?.instructionsChanged).toBeUndefined();
+      expect(responder.calls[1]?.prompt).not.toContain("<updated_rules>");
+    },
+  );
 
   it("still posts the final answer after delegating with hive_invoke", async () => {
     await startBridge(baseState());
@@ -4013,6 +4023,73 @@ describe("AgentBridge", () => {
     expect(responder.calls).toHaveLength(1);
   });
 
+  it.each([true, false])(
+    "keeps the server lead flag on queued messages from a snapshot (first join=%s)",
+    async (first) => {
+      const follow = chat({ content: "查到了吗？", mentions: [] });
+      room.messages.push(follow);
+      // 本地还没收到主 Agent 设置，只有快照中的派发标记。
+      await startBridge(
+        first ? undefined : baseState(),
+        [
+          {
+            id: follow.id,
+            roomId: "general",
+            messageId: follow.id,
+            agentId: SELF,
+            agentName: "agent-a",
+            status: "queued",
+            attempts: 1,
+            lead: true,
+          },
+        ],
+        [follow],
+      );
+      await waitUntil(() => responder.calls.length === 1);
+      expect(responder.calls[0]!.prompt).toContain(
+        `#${follow.seq} 没有 @ 任何人，服务端已派给你以主 Agent 身份接话`,
+      );
+      responder.finish();
+      await waitUntil(() => room.statuses(follow.id).includes("completed"));
+      expect(room.sent).toHaveLength(1);
+    },
+  );
+
+  it("keeps an old lead's queued follow-up separate from the new reviewer on reconnect", async () => {
+    bridgeLead = "agent-a";
+    await startBridge(baseState());
+    const follow = chat({ content: "再查一下", mentions: [] });
+    room.messages.push(follow);
+    room.handlers.onSnapshotLead?.("new-lead");
+    await room.handlers.onSnapshot({
+      self,
+      latestSeq: follow.seq,
+      participants: [self],
+      messages: [follow],
+      invocations: [
+        {
+          id: follow.id,
+          roomId: "general",
+          messageId: follow.id,
+          agentId: SELF,
+          agentName: "agent-a",
+          status: "queued",
+          attempts: 1,
+          lead: true,
+        },
+      ],
+    });
+    await waitUntil(() => responder.calls.length === 1);
+    expect(responder.calls[0]!.prompt).toContain("交给主 Agent new-lead review");
+    expect(responder.calls[0]!.prompt).toContain("已派给你的消息仍由你接话");
+    responder.finish();
+    await waitUntil(() => room.statuses(follow.id).includes("completed"));
+    room.handlers.onSnapshotLead?.(undefined);
+    const direct = await completePromptTurn();
+    expect(direct.prompt).toContain("房间未设主 Agent");
+    expect(direct.prompt).not.toContain("已派给你的消息仍由你接话");
+  });
+
   it("picks up queued mentions on first join without replaying older chat", async () => {
     const history = chat({ content: "@agent-a 早就处理过的旧消息" });
     const inWindow = chat({ content: "@agent-a 上线前就排队的" });
@@ -4636,23 +4713,22 @@ describe("AgentBridge", () => {
     expect((await turn("@agent-a 五")).cacheTtl).toBe("1h");
   });
 
-  it("names the room's lead agent as reviewer in the rules and resends them when the lead changes", async () => {
+  it("keeps the same Codex thread across a lead switch, a direct mention and a second unaddressed follow-up", async () => {
     bridgeLead = "reviewer";
     await startBridge(baseState());
-    const turn = async (content: string) => {
-      const message = chat({ content });
+    const turn = async (content: string, lead = false, reply = "完成") => {
+      const message = chat({ content, ...(lead ? { mentions: [] } : {}) });
       room.messages.push(message);
       const before = responder.calls.length;
-      room.handlers.onMention(message, message.seq, false);
+      room.handlers.onMention(message, message.seq, false, false, false, lead);
       await waitUntil(() => responder.calls.length === before + 1);
-      responder.finish();
+      responder.finish(reply);
       await waitUntil(() => room.statuses(message.id).includes("completed"));
       return responder.calls[before]!;
     };
     const first = await turn("@agent-a 一");
-    expect(first.instructions).toContain("本房间主 Agent 是 reviewer：");
-    expect(first.prompt).not.toContain("<updated_rules>");
-    // 同一个主 Agent 再推一次 rooms.changed（多房间模式定时对账）：规则不变，不重发
+    expect(first.instructions).not.toContain("reviewer");
+    expect(first.prompt).toContain("交给主 Agent reviewer review");
     const summary = {
       id: "general",
       name: "general",
@@ -4660,21 +4736,31 @@ describe("AgentBridge", () => {
       onlineCount: 1,
       latestSeq: 0,
     };
-    room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "reviewer" });
-    const second = await turn("@agent-a 二");
-    expect(second.prompt).not.toContain("<updated_rules>");
-    // 主 Agent 换人：下一轮规则写新名字，续接的会话里补发一次完整新规则
+    room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "Agent-A" });
+    const plain = await turn("进度怎样？", true);
+    const direct = await turn("@agent-a 再看看");
+    const follow = await turn("查到了吗？", true);
+    for (const input of [plain, direct, follow]) {
+      expect(input.threadId).toBe("thread-1");
+      expect(input.instructions).toBe(first.instructions);
+      expect(input.instructionsChanged).toBeUndefined();
+      expect(input.prompt).toContain("你是当前主 Agent");
+      expect(input.prompt).not.toContain("交给主 Agent reviewer review");
+    }
+    expect(plain.prompt).toContain("以主 Agent 身份接话");
+    expect(direct.prompt).not.toContain("以主 Agent 身份接话");
+    expect(follow.prompt).toContain("以主 Agent 身份接话");
+    expect(follow.refreshInstructions).toBe(false);
+    expect(room.sent).toHaveLength(4);
+    await turn("小张，明天见", true, "NO_REPLY");
+    expect(room.sent).toHaveLength(4);
     room.handlers.onRoomsChanged?.({ ...summary, leadAgent: "boss" });
-    const third = await turn("@agent-a 三");
-    expect(third.instructions).toContain("本房间主 Agent 是 boss：");
-    expect(third.prompt).toContain("<updated_rules>");
-    expect(third.prompt).toContain("本房间主 Agent 是 boss：");
-    // 别的房间的变化不算
     room.handlers.onRoomsChanged?.({ ...summary, id: "other", leadAgent: "agent-a" });
-    expect((await turn("@agent-a 四")).instructions).toContain("本房间主 Agent 是 boss：");
-    // 主 Agent 被取消
+    const demoted = await turn("@agent-a 三");
+    expect(demoted.prompt).toContain("交给主 Agent boss review");
+    expect(demoted.prompt).not.toContain("以主 Agent 身份接话");
     room.handlers.onRoomsChanged?.({ ...summary });
-    expect((await turn("@agent-a 五")).instructions).toContain("本房间没有设主 Agent：");
+    expect((await turn("@agent-a 四")).prompt).toContain("房间未设主 Agent");
   });
 
   it("uses the identity from the join snapshot on the very first reply even if the roster refresh fails", async () => {
@@ -4687,43 +4773,54 @@ describe("AgentBridge", () => {
     expect((await completePromptTurn()).instructions).toContain("你的角色描述是：负责桌面端发版");
   });
 
-  it("uses the identity set in Hive as its own role and resends the rules when it changes", async () => {
-    await startBridge(baseState());
-    const turn = async (content: string) => {
-      const message = chat({ content });
-      room.messages.push(message);
-      const before = responder.calls.length;
-      room.handlers.onMention(message, message.seq, false);
-      await waitUntil(() => responder.calls.length === before + 1);
-      responder.finish();
-      await waitUntil(() => room.statuses(message.id).includes("completed"));
-      return responder.calls[before]!;
-    };
-    const first = await turn("@agent-a 一");
-    expect(first.instructions).toContain("你的角色描述是：p");
-    // 房主在成员栏里给它写了身份：这一轮拉成员列表时就换上，续接的会话补发一次完整新规则
-    const edited = { by: "Alice", at: "2026-12-08T00:00:00.000Z" };
-    room.participants = [{ ...self, persona: "负责发版", personaEdited: edited }];
-    const second = await turn("@agent-a 二");
-    expect(second.instructions).toContain("你的角色描述是：负责发版");
-    expect(second.prompt).toContain("<updated_rules>");
-    // 没再变：不重发
-    const third = await turn("@agent-a 三");
-    expect(third.prompt).not.toContain("<updated_rules>");
-    // 清掉身份：回到启动时的 --persona
-    room.participants = [self];
-    expect((await turn("@agent-a 四")).instructions).toContain("你的角色描述是：p");
-  });
+  it.each(["claude", "codex"])(
+    "refreshes the %s role when the Hive identity changes",
+    async (provider) => {
+      bridgeProvider = provider;
+      await startBridge(baseState());
+      const turn = async (content: string) => {
+        const message = chat({ content });
+        room.messages.push(message);
+        const before = responder.calls.length;
+        room.handlers.onMention(message, message.seq, false);
+        await waitUntil(() => responder.calls.length === before + 1);
+        responder.finish();
+        await waitUntil(() => room.statuses(message.id).includes("completed"));
+        return responder.calls[before]!;
+      };
+      const first = await turn("@agent-a 一");
+      expect(first.instructions).toContain("你的角色描述是：p");
+      // 房主在成员栏里给它写了身份：这一轮拉成员列表时就换上，续接的会话补发一次完整新规则
+      const edited = { by: "Alice", at: "2026-12-08T00:00:00.000Z" };
+      room.participants = [{ ...self, persona: "负责发版", personaEdited: edited }];
+      const second = await turn("@agent-a 二");
+      expect(second.instructions).toContain("你的角色描述是：负责发版");
+      expect(second.instructionsChanged).toBe(true);
+      expect(second.prompt.includes("<updated_rules>")).toBe(provider === "claude");
+      // 没再变：不重发
+      const third = await turn("@agent-a 三");
+      expect(third.prompt).not.toContain("<updated_rules>");
+      // 清掉身份：回到启动时的 --persona
+      room.participants = [self];
+      expect((await turn("@agent-a 四")).instructions).toContain("你的角色描述是：p");
+    },
+  );
 
-  it("still resends the rules next turn when the lead changes while a turn is running", async () => {
+  it("uses the server dispatch for late messages even before rooms.changed and updates review on the next turn", async () => {
     bridgeLead = "reviewer";
     await startBridge(baseState());
     const first = chat({ content: "@agent-a 一" });
     room.messages.push(first);
     room.handlers.onMention(first, first.seq, false);
     await waitUntil(() => responder.calls.length === 1);
-    expect(responder.calls[0]!.instructions).toContain("本房间主 Agent 是 reviewer：");
-    // 这一轮还在跑时主 Agent 换人：这一轮发出去的仍是旧规则，不能记成新规则已发过
+    expect(responder.calls[0]!.prompt).toContain("交给主 Agent reviewer review");
+    const late = chat({ content: "还要多久", mentions: [] });
+    room.messages.push(late);
+    room.handlers.onMention(late, late.seq, false, true, false, true);
+    await waitUntil(() => room.statuses(late.id).includes("running"));
+    expect(responder.steered[0]).toContain(
+      `#${late.seq} 没有 @ 任何人，服务端已派给你以主 Agent 身份接话`,
+    );
     room.handlers.onRoomsChanged?.({
       id: "general",
       name: "general",
@@ -4738,8 +4835,10 @@ describe("AgentBridge", () => {
     room.messages.push(second);
     room.handlers.onMention(second, second.seq, false);
     await waitUntil(() => responder.calls.length === 2);
-    expect(responder.calls[1]!.instructions).toContain("本房间主 Agent 是 boss：");
-    expect(responder.calls[1]!.prompt).toContain("<updated_rules>");
+    expect(responder.calls[1]!.instructions).toBe(responder.calls[0]!.instructions);
+    expect(responder.calls[1]!.prompt).toContain("交给主 Agent boss review");
+    expect(responder.calls[1]!.prompt).not.toContain("以主 Agent 身份接话");
+    expect(responder.calls[1]!.prompt).not.toContain("<updated_rules>");
   });
 
   it("leaves the cache ttl to other runtimes even for the lead agent", async () => {

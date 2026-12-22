@@ -48,8 +48,8 @@ export const SHOTS = [
       `__shot.find(".worktree-batch")`,
       `__shot.click(".terminal-toggle")`,
       `__shot.find(".xterm-rows")`,
-      // 终端占了下半截：把执行中的卡片滚到输入框上方，提问卡片和执行过程都在画面里
-      `__shot.find("article.thinking-card").then((el) => el.scrollIntoView({ block: "end" }))`,
+      // 以问题开头对齐，英文选项换行时也能看到整张待答卡片。
+      `__shot.scrollTo((el) => el.matches(".awaiting"), 16)`,
     ],
   },
   {
@@ -57,12 +57,13 @@ export const SHOTS = [
     name: "terminal",
     room: "web",
     desktop: true,
+    height: 1040,
     terminal: { height: 250 },
     prepare: [
       `__shot.find(".worktree-batch")`,
       `__shot.click(".terminal-toggle")`,
       `__shot.find(".xterm-rows")`,
-      `__shot.find("article.thinking-card").then((el) => el.scrollIntoView({ block: "end" }))`,
+      `__shot.scrollTo((el) => el.matches(".awaiting"), 16)`,
     ],
     clip: `__shot.union([".chat-header", ".terminal-panel"])`,
   },
@@ -113,8 +114,10 @@ export const SHOTS = [
   {
     name: "progress",
     room: "web",
+    // 摘要页底部固定了待办和白板入口，留足高度显示「最新结果」。
+    height: 1120,
     prepare: [`__shot.click("#side-tab-whiteboard")`],
-    clip: `__shot.until(".members-panel", ".progress-board", 12)`,
+    clip: `__shot.until(".members-panel", ".progress-footer")`,
   },
   {
     name: "worktrees",

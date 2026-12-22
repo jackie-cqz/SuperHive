@@ -71,6 +71,7 @@ import { HiveError } from "./database.js";
 import { registerIncidentSecret } from "./incidents.js";
 import { ProxySettingsError } from "./network-proxy.js";
 import { PublicUrlError } from "./public-url-setting.js";
+import { registerMobileAdmin, type MobileAdmin } from "./mobile-devices.js";
 import type { OwnerDevice } from "./owner-devices.js";
 import { checkLocalRequest, type LocalCheck } from "./local-access.js";
 import { registerAgentTunnelRoutes } from "./agent-tunnel-routes.js";
@@ -233,6 +234,7 @@ export type LocalRoomActions = {
     /** 老库手动整理（VACUUM），返回整理后的用量 */
     compact(): Promise<DataUsage>;
   };
+  mobile?: MobileAdmin;
   /** 房主在其他设备上的登录 */
   ownerDevices?: {
     list(): OwnerDevice[];
@@ -708,6 +710,11 @@ export function registerLocalAgentRoutes(
     },
   );
 
+  if (rooms.mobile)
+    registerMobileAdmin(app, rooms.mobile, (request, reply) =>
+      Boolean(authorize(request, reply, "here")),
+    );
+
   app.get("/api/local/owner-devices", async (request, reply) => {
     if (!authorize(request, reply)) return reply;
     if (!rooms.ownerDevices)
@@ -734,13 +741,9 @@ export function registerLocalAgentRoutes(
     const owner = rooms.ownerDevices;
     if (!owner) return reply.code(404).send({ ...errorText(serverText("error.feature.disabled")) });
     const revoked = owner.revokeAll(caller.kind === "device" ? caller.id : undefined);
-    audit(
-      request,
-      caller,
-      { key: "im.audit.revokeOthers", params: { count: revoked.length } },
-      true,
-    );
-    return { revoked: revoked.length };
+    const count = revoked.length + (rooms.mobile?.devices.revokeAll() ?? 0);
+    audit(request, caller, { key: "im.audit.revokeOthers", params: { count } }, true);
+    return { revoked: count };
   });
 
   /* ---------- 房主密码：本机直接改；设备上改已有的密码要先输对当前密码 ---------- */

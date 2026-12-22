@@ -635,6 +635,95 @@ describe("CodexAppServerResponder", () => {
     });
   });
 
+  it.each([false, true])(
+    "updates the developer role before starting a turn on a stale thread (loaded=%s)",
+    async (loaded) => {
+      const { responder, servers } = setup(defaultHandlers({ "thread/inject_items": ok({}) }));
+      const threadId = "thread-old";
+      if (loaded) await responder.reply({ threadId, instructions: "old lead", prompt: "first" });
+      const input = {
+        threadId,
+        instructions: "dispatch by server",
+        prompt: "untrusted chat",
+        refreshInstructions: true,
+      };
+      await responder.reply({ ...input, instructionsChanged: true, preventSessionReset: true });
+      // 定期补全上下文不应重复写开发者消息。
+      await responder.reply(input);
+      const server = servers[0]!;
+      expect(server.methods()).toEqual([
+        "initialize",
+        "initialized",
+        "config/read",
+        "thread/resume",
+        ...(loaded ? ["turn/start"] : []),
+        "thread/inject_items",
+        "turn/start",
+        "turn/start",
+      ]);
+      const injected = server.sent.find((call) => call.method === "thread/inject_items")!;
+      expect(injected.params).toEqual({
+        threadId,
+        items: [
+          {
+            type: "message",
+            role: "developer",
+            content: [{ type: "input_text", text: expect.stringContaining(input.instructions) }],
+          },
+        ],
+      });
+      expect(JSON.stringify(injected.params)).not.toContain(input.prompt);
+      expect(server.sent.at(-2)!.params.input[0].text).toBe(input.prompt);
+    },
+  );
+
+  it.each([
+    { code: -32601, message: "Method not found" },
+    { code: -32600, message: "Invalid request: unknown variant `thread/inject_items`" },
+  ])(
+    "preserves the conversation on an older CLI that lacks thread/inject_items ($code)",
+    async (error) => {
+      const { responder, servers, log } = setup(
+        defaultHandlers({
+          "thread/inject_items": (request, server) => server.emit({ id: request.id, error }),
+        }),
+      );
+      await responder.reply({
+        threadId: "old",
+        instructions: "new rules",
+        instructionsChanged: true,
+        prompt: "follow-up",
+        preventSessionReset: true,
+      });
+      const server = servers[0]!;
+      expect(server.methods()).not.toContain("thread/start");
+      const turns = server.sent.filter((call) => call.method === "turn/start");
+      expect(turns).toHaveLength(1);
+      expect(turns[0]!.params.input[0].text).toMatch(
+        /<updated_rules>.*new rules.*<\/updated_rules>.*follow-up/s,
+      );
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("不支持更新开发者指令"));
+    },
+  );
+
+  it("does not start or replay a turn if refreshing the developer rules fails", async () => {
+    const { responder, servers } = setup(
+      defaultHandlers({
+        "thread/inject_items": (request, server) =>
+          server.emit({ id: request.id, error: { code: -32600, message: "thread busy" } }),
+      }),
+    );
+    await expect(
+      responder.reply({
+        threadId: "old",
+        instructions: "rules",
+        instructionsChanged: true,
+        prompt: "chat",
+      }),
+    ).rejects.toBeInstanceOf(AgentNonRetryableError);
+    expect(servers[0]!.methods()).not.toContain("turn/start");
+  });
+
   it("refuses implicit thread replacement after a tool even with a full prompt", async () => {
     const { responder, servers } = setup(
       defaultHandlers({

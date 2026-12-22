@@ -109,7 +109,7 @@ Agent 用 `hive_worktree_create` 创建或复用任务线；默认路径是 `<�
 完成开发后要真的交出去：只在回复里写「等 review」，没有人会来接。交给谁：
 
 - **别的 Agent 用 `hive_invoke` 派给你的**：这一轮结束会自动回执给委派方，由它 review，不用另交。
-- **人直接派给你的**：用 `hive_invoke` 交给[房间主 Agent](/guides/rooms/#让主-agent-接话)。Bridge 每轮给 Agent 的规则里写着主 Agent 是谁，房间设置里换了主 Agent，下一轮跟着变。
+- **人直接派给你的**代码改动，用 `hive_invoke` 交给[房间主 Agent](/guides/rooms/#让主-agent-接话)。Bridge 在每轮的 `<room_dispatch>` 里写明交给谁复核。换主后，已排队的消息仍由原接收者处理，复核人按最新房间设置确定。
 - **你自己就是主 Agent，或房间没设主 Agent**：交给另一个在线、不忙的 Agent；实在没人，在回复里 @ 人说明需要谁 review。
 - **派活时指定了 review 方**（比如自动派修的故障单）：交给指定的。
 

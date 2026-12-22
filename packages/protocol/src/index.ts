@@ -919,6 +919,8 @@ export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 export const invocationSchema = z.object({
   gitHandoff: gitHandoffSchema.optional(),
   gitHead: gitShaSchema.optional(),
+  /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
+  lead: z.boolean().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   messageId: z.string().uuid(),
@@ -1477,6 +1479,8 @@ export const clientEventSchema = z.discriminatedUnion("type", [
 
 export const roomSnapshotEventSchema = z.object({
   type: z.literal("room.snapshot"),
+  /** Agent 重连时的当前主 Agent。null 表示未设置，旧服务端省略。 */
+  leadAgent: z.string().max(32).nullable().optional(),
   /** 仅当重连的房主 Agent 给出的请求编号与最后采用的额度相符时回传。 */
   acceptedQuotaRequestId: z.string().uuid().optional(),
   self: participantSchema,
@@ -1564,7 +1568,7 @@ export const agentMentionedEventSchema = z.object({
   steer: z.boolean().optional(),
   /** 人要求停下当前任务改做这条：排到队首，下一轮只做它 */
   first: z.boolean().optional(),
-  /** 这条没有 @ 任何人，派给你是因为你是房间的主 Agent */
+  /** 这条消息在派发时交给了你以主 Agent 身份接话 */
   lead: z.boolean().optional(),
   /** 人点「换个模型重试」选的模型：只对这一次生效 */
   model: z.string().trim().min(1).max(200).optional(),

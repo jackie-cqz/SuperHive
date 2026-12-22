@@ -264,6 +264,7 @@ type InvocationRow = {
   git_handoff?: string | null;
   git_head?: string | null;
   lane_key?: string | null;
+  dispatched_as_lead?: number | null;
   question_message_id?: string | null;
   question_seq?: number | null;
   on_behalf_of_id?: string | null;
@@ -678,6 +679,7 @@ function mapInvocation(row: InvocationRow): Invocation {
     ...(row.git_handoff ? { gitHandoff: gitHandoffSchema.parse(JSON.parse(row.git_handoff)) } : {}),
     ...(row.git_head ? { gitHead: row.git_head } : {}),
     ...(row.lane_key ? { laneKey: row.lane_key } : {}),
+    ...(row.dispatched_as_lead != null ? { lead: row.dispatched_as_lead === 1 } : {}),
     status: row.status,
     ...(row.block_reason ? { blockReason: row.block_reason } : {}),
     ...(row.detail ? { detail: row.detail } : {}),
@@ -1251,6 +1253,10 @@ export class HiveDatabase {
     if (!invocationColumns.some((column) => column.name === "lane_key")) {
       // 这次调用属于 Agent 的哪一道会话（见 Invocation.laneKey）；老数据为空，按主道处理
       this.db.exec("ALTER TABLE invocations ADD COLUMN lane_key TEXT");
+    }
+    if (!invocationColumns.some((column) => column.name === "dispatched_as_lead")) {
+      // NULL 表示旧调用没有记下派发原因。新调用写 0 或 1，重连、重试时不再根据当时的成员猜测。
+      this.db.exec("ALTER TABLE invocations ADD COLUMN dispatched_as_lead INTEGER");
     }
     if (!invocationColumns.some((column) => column.name === "question_message_id")) {
       // 等人回答时 Agent 发的那条提问（见 Invocation.questionMessageId）；老数据为空，网页按旧办法找
@@ -2658,6 +2664,7 @@ export class HiveDatabase {
   createInvocation(input: {
     message: ChatMessage;
     agent: Participant;
+    lead?: boolean;
     status: "queued" | "blocked";
     blockReason?: InvocationBlockReason;
     detail?: DetailInput;
@@ -2675,8 +2682,8 @@ export class HiveDatabase {
           id, room_id, message_id, agent_id, agent_name, requester_id, requester_name,
           requester_type, status, block_reason, detail, detail_text, parent_invocation_id,
           continuation, lane_key, on_behalf_of_id, on_behalf_of_name, attempts, created_at,
-          updated_at, git_handoff
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+          updated_at, git_handoff, dispatched_as_lead
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2698,6 +2705,7 @@ export class HiveDatabase {
         now,
         now,
         input.message.gitHandoff ? JSON.stringify(input.message.gitHandoff) : null,
+        input.lead ? 1 : 0,
       );
     return { invocation: this.getInvocation(id)!, created: true };
   }

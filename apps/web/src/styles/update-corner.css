@@ -79,13 +79,13 @@
   margin: 0;
 }
 
-/* 和任务提醒同一套样子：左边一道色条，浮在上面 */
+/* 和任务提醒共用中性外框，状态由图标或轻微的底色区分。 */
 .update-card {
+  --card-tone: var(--accent);
   display: grid;
   gap: 8px;
   padding: 8px 8px 12px 14px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
   border-radius: var(--radius-lg);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-popover);
@@ -94,15 +94,19 @@
 }
 
 .update-card.ok {
-  border-left-color: var(--success);
+  --card-tone: var(--success);
 }
 
 .update-card.danger {
-  border-left-color: var(--danger);
+  --card-tone: var(--danger);
 }
 
 .update-card.warn {
-  border-left-color: var(--warning);
+  --card-tone: var(--warning);
+}
+
+.update-card:is(.warn, .danger, .ok):not(.has-badge, .update-notice) {
+  background: color-mix(in srgb, var(--card-tone) 7%, var(--bg-elevated));
 }
 
 .update-card-head {
@@ -152,16 +156,14 @@
 }
 
 /*
- * 桌面端更新的卡片（UpdateCard 给了 badge）：不要左边的色条，左上角一个圆形状态标记，
+ * 桌面端更新的卡片（UpdateCard 给了 badge）：左上角一个圆形状态标记，
  * 底色从左上角透出一点状态色。--card-tone 跟着状态走：下载中强调色、好了绿色、失败红色、超时黄色。
  */
 .update-card.has-badge {
-  --card-tone: var(--accent);
   position: relative;
   gap: 10px;
   padding: 12px 8px 12px 12px;
   overflow: hidden;
-  border-left: 1px solid var(--border);
   background:
     radial-gradient(
       120% 90% at 0% 0%,
@@ -169,18 +171,6 @@
       transparent 62%
     ),
     var(--bg-elevated);
-}
-
-.update-card.has-badge.ok {
-  --card-tone: var(--success);
-}
-
-.update-card.has-badge.danger {
-  --card-tone: var(--danger);
-}
-
-.update-card.has-badge.warn {
-  --card-tone: var(--warning);
 }
 
 /* 进行中：卡片顶上一道细光来回走，和进度条的流光呼应 */
@@ -334,19 +324,6 @@
   align-items: center;
   gap: 10px;
   padding: 6px 6px 6px 12px;
-  border-left-color: var(--text-tertiary);
-}
-
-.update-card.update-notice.pending {
-  border-left-color: var(--accent);
-}
-
-.update-card.update-notice.ok {
-  border-left-color: var(--success);
-}
-
-.update-card.update-notice.danger {
-  border-left-color: var(--danger);
 }
 
 .update-notice-icon {
@@ -440,7 +417,6 @@
 .update-card.whats-new-card {
   gap: 4px;
   padding: 6px 6px 8px 12px;
-  border-left-color: var(--success);
 }
 
 .update-corner:has(.update-corner-slot > *) .whats-new-card {
