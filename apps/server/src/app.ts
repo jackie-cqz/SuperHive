@@ -182,6 +182,8 @@ import {
   type LocalAgentEndReason,
   type LocalAgentSupervisorOptions,
 } from "./local-agents.js";
+import { MobileDevices, mobileOrigin } from "./mobile-devices.js";
+import { registerMobileRoutes } from "./mobile-routes.js";
 import { registerLocalAgentRoutes } from "./local-routes.js";
 import { BridgeRequestError, BridgeRequests } from "./bridge-requests.js";
 import {
@@ -2428,7 +2430,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return [...origins];
   }
 
+  const mobileDevices = new MobileDevices(database.connection(), clock);
+  const mobileOwner = (p: Participant) => p.type === "human" && !guestSessionOf(p);
   registerLocalAgentRoutes(app, localAgents, {
+    mobile: {
+      devices: mobileDevices,
+      origin: () => mobileOrigin(options.publicUrl ? resolveUrl(options.publicUrl) : webBase()),
+      choices: () =>
+        database.listRooms(false).flatMap(({ id: roomId, name }) =>
+          database
+            .listParticipants(roomId)
+            .filter(mobileOwner)
+            .map(({ id: memberId, username }) => ({ roomId, name, memberId, username })),
+        ),
+    },
     members: {
       removedAgents: () =>
         database
@@ -10057,49 +10072,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           .code(404)
           .send({ ...errorText(serverText("error.room.notFound")), code: "ROOM_NOT_FOUND" });
       }
-      if (!request.isMultipart()) {
-        return reply.code(415).send({
-          ...errorText(serverText("error.attachment.multipartRequired")),
-          code: "MULTIPART_REQUIRED",
-        });
-      }
-      const uploader = uploaderOf(principal);
-      try {
-        attachments.checkRate(uploader);
-        // 先按声明的长度预检配额，明知超限就不必把文件收下来
-        const declared = Number(request.headers["content-length"] ?? 0);
-        attachments.checkQuota(roomId, uploader, Number.isFinite(declared) ? declared : 0);
-        const file = await request.file();
-        if (!file) {
-          return reply.code(400).send({
-            ...errorText(serverText("error.attachment.fileRequired")),
-            code: "FILE_REQUIRED",
-          });
-        }
-        const stored = await attachments.save({
-          roomId,
-          uploader,
-          name: file.filename,
-          stream: file.file,
-          truncated: () => file.file.truncated,
-        });
-        return reply.code(201).send({
-          ...publicAttachment(stored),
-          roomId: stored.roomId,
-          expiresAt: stored.expiresAt,
-        });
-      } catch (error) {
-        const code = (error as { code?: string }).code;
-        if (code === "FST_REQ_FILE_TOO_LARGE") {
-          return attachmentError(
-            reply,
-            new HiveError("ATTACHMENT_TOO_LARGE", serverText("error.attachment.tooLarge")),
-          );
-        }
-        // 客户端中途取消：连接已断开，不再回复
-        if (request.raw.socket?.destroyed) return reply.hijack();
-        return attachmentError(reply, error);
-      }
+      return uploadAttachment(request, reply, roomId, uploaderOf(principal));
     },
   );
 
@@ -10136,6 +10109,60 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return reply.code(result.status).send({ error: result.error, code: result.code });
     }
     const { item } = result;
+    return downloadAttachment(reply, item);
+  });
+
+  async function uploadAttachment(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    roomId: string,
+    uploader: string,
+  ) {
+    if (!request.isMultipart()) {
+      return reply.code(415).send({
+        ...errorText(serverText("error.attachment.multipartRequired")),
+        code: "MULTIPART_REQUIRED",
+      });
+    }
+    try {
+      attachments.checkRate(uploader);
+      // 先按声明的长度预检配额，明知超限就不必把文件收下来
+      const declared = Number(request.headers["content-length"] ?? 0);
+      attachments.checkQuota(roomId, uploader, Number.isFinite(declared) ? declared : 0);
+      const file = await request.file();
+      if (!file) {
+        return reply.code(400).send({
+          ...errorText(serverText("error.attachment.fileRequired")),
+          code: "FILE_REQUIRED",
+        });
+      }
+      const stored = await attachments.save({
+        roomId,
+        uploader,
+        name: file.filename,
+        stream: file.file,
+        truncated: () => file.file.truncated,
+      });
+      return reply.code(201).send({
+        ...publicAttachment(stored),
+        roomId: stored.roomId,
+        expiresAt: stored.expiresAt,
+      });
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === "FST_REQ_FILE_TOO_LARGE") {
+        return attachmentError(
+          reply,
+          new HiveError("ATTACHMENT_TOO_LARGE", serverText("error.attachment.tooLarge")),
+        );
+      }
+      // 客户端中途取消：连接已断开，不再回复
+      if (request.raw.socket?.destroyed) return reply.hijack();
+      return attachmentError(reply, error);
+    }
+  }
+
+  function downloadAttachment(reply: FastifyReply, item: StoredAttachment) {
     if (!userFs.existsSync(item.filePath)) {
       return reply
         .code(410)
@@ -10154,6 +10181,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       .header("Cache-Control", "private, no-store")
       .header("X-Hive-Attachment-Sha256", item.sha256);
     return reply.send(userFs.createReadStream(item.filePath));
+  }
+
+  registerMobileRoutes(app, {
+    devices: mobileDevices,
+    db: database,
+    attachments,
+    isOwner: mobileOwner,
+    waiting: waitingForQuestion,
+    post: createAndDispatchMessage,
+    answer: submitAnswer,
+    cancel: cancelInvocation,
+    upload: uploadAttachment,
+    download: downloadAttachment,
+    read: (roomId, seq) => {
+      const rooms = database.advanceReadPositions(
+        "owner",
+        { [roomId]: seq },
+        new Date(clock()).toISOString(),
+      );
+      if (Object.keys(rooms).length) sendReadState("owner", { type: "read-state.changed", rooms });
+    },
   });
 
   /**

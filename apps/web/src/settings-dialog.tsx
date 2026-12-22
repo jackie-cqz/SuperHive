@@ -614,7 +614,13 @@ export function SettingsDialog({
               <section id="settings-panel-devices" role="tabpanel" aria-label={t("设备")}>
                 <div className="settings-panel-heading">
                   <h3>{t("在其他设备登录")}</h3>
-                  <p>{ownerDevicesIntro(local)}</p>
+                  <p>
+                    {local.mode === "local"
+                      ? t(
+                          "用「手机配对」为 SuperHive App 选择房间和权限。使用网页登录二维码或房主密码会直接以房主身份进入，拥有完整管理权限。",
+                        )
+                      : ownerDevicesIntro(local)}
+                  </p>
                 </div>
                 <OwnerDevicesPanel local={local} showPublicUrl />
               </section>
