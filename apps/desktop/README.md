@@ -37,7 +37,9 @@
 在仓库根目录先 `pnpm install`，然后：
 
 ```bash
-pnpm --filter @superhive/desktop dev     # 组装 .stage/app 并启动
+pnpm run dev                             # 启动开发服务，桌面窗口加载 Vite，支持前端热更新
+pnpm run dev-web                         # 只启动网页和后端，手动打开 http://localhost:5188
+pnpm --filter @superhive/desktop dev     # 单独组装并运行桌面端，加载 Hive 托管的构建产物
 pnpm --filter @superhive/desktop test    # 单元测试（IPC 校验、终端会话、端口发现、窗口位置、标题栏）
 pnpm --filter @superhive/desktop test:smoke   # 冒烟：真的启动应用、开终端执行命令、接入一个本机 Agent；所有面板和弹窗不压窗口按钮、Esc 和关闭按钮都能关、登录页不出滚动条
 ```

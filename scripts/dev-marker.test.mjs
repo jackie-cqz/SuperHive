@@ -19,6 +19,14 @@ function tempHome(t) {
   return home;
 }
 
+test("dev-web keeps the web launcher and dev starts the desktop separately", () => {
+  const { scripts } = JSON.parse(
+    fs.readFileSync(path.join(import.meta.dirname, "../package.json"), "utf8"),
+  );
+  assert.equal(scripts["dev-web"], "node scripts/dev.mjs");
+  assert.equal(scripts.dev, "node scripts/dev-desktop.mjs");
+});
+
 test("marker dir follows the legacy ~/.ai-hive only when it is the one that exists", (t) => {
   const home = tempHome(t);
   assert.equal(devMarkerDir(home), path.join(home, ".superhive", "dev-supervisors"));

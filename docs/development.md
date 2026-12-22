@@ -48,15 +48,12 @@ Server 只保存公共消息、成员状态和房间数据；Provider 的私有�
 
 ```bash
 pnpm install
-pnpm dev
+pnpm run dev
 ```
 
-开发模式通常启动：
-
-- Hive Server：`http://localhost:8787`
-- Vite Web UI：`http://localhost:5188`
-
-如果 5188 被占用，Vite 会自动选择其他端口；以终端实际输出为准。
+- `pnpm run dev` 启动或复用本仓库的开发服务，等 Vite 和 Hive 就绪后打开 Electron。桌面和网页共用 Vite 热更新，改动主进程或 preload 后要退出桌面端再启动。
+- `pnpm run dev-web` 只启动 Vite 和 Hive。两条命令都不会自动打开浏览器，手动访问 [http://localhost:5188](http://localhost:5188) 即可调试。
+- Hive Server 默认端口为 8787。Vite 严格使用 5188，端口冲突时可设置 `HIVE_DEV_WEB_PORT`。
 
 开发时经对外地址（Tailscale Funnel / Serve、Cloudflare Tunnel 等）给别人用：对外地址转到的是 8787，8787 托管的是 `apps/web/dist` 里打包好的网页，不是 Vite。先跑一次 `pnpm --filter @superhive/web build`，改了网页要重新打包，不然别人打开的是旧网页。对外访问地址在设置 → 设备里填，存好马上生效、不用重启 `pnpm dev`；邀请链接选「对外地址」时直接用它，选局域网、Tailscale 时照旧指向 Vite 的 5188。
 

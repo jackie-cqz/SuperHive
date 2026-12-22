@@ -557,7 +557,10 @@ export async function buildWorkspace(
             noEmit: pkg !== "apps/server",
             ...(pkg === "apps/server" ? { outDir: serverOutput, sourceMap: false } : {}),
             baseUrl: repoRoot,
-            paths: { "@superhive/protocol": [path.join(protocolOutput, "index.d.ts")] },
+            paths: {
+              "@superhive/protocol": [path.join(protocolOutput, "index.d.ts")],
+              "@superhive/protocol/mobile": [path.join(protocolOutput, "mobile.d.ts")],
+            },
             typeRoots: [
               path.join(repoRoot, pkg, "node_modules/@types"),
               path.join(repoRoot, "node_modules/@types"),
@@ -906,8 +909,11 @@ export async function main() {
     return orphan;
   };
   // 端口标记：桌面端、hive start 看到它就等开发版起来，不趁换代空窗自己起一个 Server 抢端口（rd #8876）
+  const viteId = randomUUID();
   const marker = new DevPortMarker({
     port,
+    webPort,
+    viteId,
     repoRoot,
     pid: Number(process.env.HIVE_DEV_LAUNCHER_PID) || process.pid,
   });
@@ -1035,9 +1041,9 @@ export async function main() {
       } catch {
         throw new DevError("根 package.json 无法读取或解析；已保留现有开发进程。");
       }
-      if (manifest.scripts?.dev !== "node scripts/dev.mjs") {
+      if (manifest.scripts?.["dev-web"] !== "node scripts/dev.mjs") {
         throw new DevError(
-          "自动更新要求保留 dev 入口 node scripts/dev.mjs；如需更换入口，请在终端手动切换。",
+          "自动更新要求保留 dev-web 入口 node scripts/dev.mjs；如需更换入口，请在终端手动切换。",
         );
       }
       for (const file of [...runtimeScripts(repoRoot), "scripts/dev.mjs"]) {
@@ -1122,7 +1128,13 @@ export async function main() {
       ],
       {
         cwd: repoRoot,
-        env: process.env,
+        env: {
+          ...process.env,
+          HIVE_DEV_VITE_ID: viteId,
+          ...(port !== DESKTOP_PORT && !process.env.VITE_HIVE_SERVER
+            ? { VITE_HIVE_SERVER: `http://127.0.0.1:${port}` }
+            : {}),
+        },
       },
     );
     console.log(

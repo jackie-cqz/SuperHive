@@ -131,6 +131,7 @@ import {
   type TrayHive,
 } from "./background.js";
 import { isLoopbackOrigin, isTrustedSender, originAnswer, originOf } from "./ipc-guard.js";
+import { devMarkerFor, devRenderer } from "./dev-marker.js";
 import { loginShellEnv, mergePath, mergeProxyEnv } from "./shell-env.js";
 import {
   loadSplashTheme,
@@ -378,6 +379,9 @@ function runApp(): void {
   let readyFallback: NodeJS.Timeout | undefined;
   /** 当前允许拿到终端能力的页面来源（本机 Hive 的回环地址） */
   let allowedOrigin: string | undefined;
+  // 开发窗口的页面来自 Vite，文件、终端工作目录等请求仍然只发往 Hive。
+  let hiveOrigin: string | undefined;
+  const devLauncher = !app.isPackaged && process.env.SUPERHIVE_DESKTOP_DEV_PID;
   const trustedIds = new Set<number>();
   let owned: OwnedServer | undefined;
   /** 窗口里的 Hive 是自己起的还是连上已有的：状态栏写明 */
@@ -481,7 +485,7 @@ function runApp(): void {
 
   // ---------- 输入框「添加附件」：系统选文件窗口默认打开房间工作区 ----------
   // 网页只给房间 ID；起始目录由主进程自己向本机 Hive 查，选中的文件按上传上限读回去
-  const roomWorkspace = createWorkspaceLookup({ origin: () => allowedOrigin, fetch });
+  const roomWorkspace = createWorkspaceLookup({ origin: () => hiveOrigin, fetch });
   ipcMain.handle(
     IPC.pickFiles,
     createPickFilesHandler<IpcMainInvokeEvent>({
@@ -557,9 +561,9 @@ function runApp(): void {
     if (owned?.state.shutdownToken)
       return { origin: owned.origin, token: owned.state.shutdownToken };
     const state = readState(statePathFor(dataDir));
-    if (!state?.shutdownToken || !allowedOrigin) return undefined;
-    return loopbackOrigin(state.healthUrl) === allowedOrigin
-      ? { origin: allowedOrigin, token: state.shutdownToken }
+    if (!state?.shutdownToken || !hiveOrigin) return undefined;
+    return loopbackOrigin(state.healthUrl) === hiveOrigin
+      ? { origin: hiveOrigin, token: state.shutdownToken }
       : undefined;
   };
   let network: UpdateNetwork | undefined;
@@ -2990,7 +2994,7 @@ function runApp(): void {
           pushLan();
           refreshTray();
           if (successor.state) watchExternal(successor.state);
-          if (successor.origin === allowedOrigin) return; // 同一个地址：网页自己会重连
+          if (successor.origin === hiveOrigin) return; // 同一个地址：网页自己会重连
           if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
           showSplash(mainWindow, "connecting");
           openHive(mainWindow, successor.origin);
@@ -3012,11 +3016,45 @@ function runApp(): void {
   /** 在主窗口里载入本机 Hive 的网页（加载层还盖着，网页画好了再退场） */
   function openHive(window: BrowserWindow, origin: string): void {
     if (!isLoopbackOrigin(origin)) throw new Error(`Refusing non-loopback origin ${origin}`);
-    allowedOrigin = origin;
+    let page = origin;
+    if (devLauncher) {
+      const expected = {
+        launcher: devLauncher,
+        repo: path.resolve(appRoot, "../../../.."),
+        server: origin,
+        alive: processExists,
+      };
+      const readRenderer = () => devRenderer(devMarkerFor(PREFERRED_PORT), expected);
+      let renderer = readRenderer();
+      if (!renderer || serverInfo?.kind !== "connected" || serverInfo.via !== "dev")
+        throw new Error("没有找到当前仓库的 Vite 开发服务，请重新运行 pnpm run dev。");
+      page = renderer.origin;
+      // 只允许本次 Vite 的页面和资源。换代后重新核对标记，防止端口被别的服务接管。
+      window.webContents.session.webRequest.onHeadersReceived((details, done) => {
+        if (originOf(details.url) !== page) return done({});
+        const id =
+          details.responseHeaders?.["x-superhive-vite"]?.[0] ??
+          details.responseHeaders?.["X-SuperHive-Vite"]?.[0];
+        const main = details.resourceType === "mainFrame";
+        if (main || id !== renderer?.viteId) renderer = readRenderer();
+        done({
+          cancel:
+            !renderer ||
+            renderer.origin !== page ||
+            id !== renderer.viteId ||
+            (main &&
+              details.webContentsId === window.webContents.id &&
+              new URL(details.url).pathname !== "/"),
+        });
+      });
+      console.log(`[superhive-desktop] Vite HMR ${page}, Hive ${origin}`);
+    }
+    hiveOrigin = origin;
+    allowedOrigin = page;
     splash?.controller.setPhase("loading");
     buildMenu();
     // 网页在加载层下面载入；preload 载入时向主进程要地址，换了地址也不用重建窗口
-    void window.loadURL(origin).catch(() => undefined);
+    void window.loadURL(page).catch(() => undefined);
   }
 
   let booting = false;

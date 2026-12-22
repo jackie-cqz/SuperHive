@@ -12138,7 +12138,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
     // 还没加入房间的连接（加入请求、以及加入完成前跟着来的消息）进加入队列分片处理，顺序不变；
     // 已经加入的连接照常立即处理
-    socket.on("message", (raw) => {
+    socket.on("message", (raw: RawData) => {
       if (connection.participant && !connection.queued) {
         handleMessage(raw);
         return;
