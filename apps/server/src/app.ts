@@ -10187,6 +10187,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     devices: mobileDevices,
     db: database,
     attachments,
+    avatarOf,
     isOwner: mobileOwner,
     waiting: waitingForQuestion,
     post: createAndDispatchMessage,

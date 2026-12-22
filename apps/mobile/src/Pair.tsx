@@ -101,18 +101,18 @@ export function Pair({
       keyboardShouldPersistTaps="handled"
     >
       <View style={row}>
-        <Brand size={46} />
+        <Brand size={34} />
         <Label bold size={22}>
           SuperHive
         </Label>
       </View>
-      <Label bold size={30}>
+      <Label bold size={24}>
         {mode === "confirm" ? "确认连接" : "连接你的电脑"}
       </Label>
       {error || notice ? <Label color={p.danger}>{error || notice}</Label> : null}
       {mode === "confirm" ? (
         <>
-          <Label bold size={19} color={p.active}>
+          <Label bold size={19} color={p.ink}>
             {parsed?.origin}
           </Label>
           <Label color={p.muted}>请核对电脑上显示的地址。仅连接你信任的 SuperHive。</Label>
@@ -122,7 +122,7 @@ export function Pair({
       ) : (
         <>
           <Label size={16} color={p.muted}>
-            在电脑的「设置 → 设备 → 手机配对」中选择房间，生成配对码。
+            在电脑的「偏好设置 → 设备 → 手机配对」中选择房间，生成配对码。
           </Label>
           {mode === "scan" ? (
             <Scan close={reset} accept={accept} />

@@ -1,10 +1,9 @@
-import logo from "../../desktop/build/icon.png";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
   View,
   Text,
-  Image,
   Pressable,
+  Platform,
   TextInput,
   useColorScheme,
   ActivityIndicator,
@@ -13,44 +12,18 @@ import {
   type TextStyle,
   type TextInputProps,
 } from "react-native";
-import Svg, { Path } from "react-native-svg";
+import Svg, { Circle, Path, SvgXml } from "react-native-svg";
+import type { AgentAvatar } from "@superhive/protocol";
+import { avatarColor, light, dark } from "./palette";
+import logos from "./provider-logos.json";
 
-const day = {
-  bg: "#FFFFFF",
-  surface: "#F2F5F9",
-  ink: "#111D32",
-  muted: "#566782",
-  line: "#DDE5EF",
-  active: "#1559D6",
-  blue: "#155BE0",
-  tint: "#EAF2FF",
-  green: "#057355",
-  amber: "#935004",
-  warning: "#FFF2DE",
-  danger: "#BA3045",
-  bad: "#FFEDF1",
-};
-const night = {
-  bg: "#101928",
-  surface: "#1D2A3E",
-  ink: "#F1F6FF",
-  muted: "#ACBDD6",
-  line: "#304056",
-  active: "#8CB6FF",
-  blue: "#2465E8",
-  tint: "#1C335A",
-  green: "#5EE2B6",
-  amber: "#FFC36F",
-  warning: "#422F1C",
-  danger: "#FF9CAF",
-  bad: "#482632",
-};
 export function usePalette() {
-  return useColorScheme() === "dark" ? night : day;
+  return useColorScheme() === "dark" ? dark : light;
 }
+
 export const row: ViewStyle = { flexDirection: "row", alignItems: "center", gap: 10 };
 export const grow: ViewStyle = { flex: 1, minWidth: 0 };
-export const page: ViewStyle = { paddingHorizontal: 20, paddingVertical: 18, gap: 14 };
+export const page: ViewStyle = { paddingHorizontal: 16, paddingVertical: 16, gap: 14 };
 const lines = {
   inbox: "M3 13 6 5h12l3 8v6H3z M3 13h5l2 3h4l2-3h5",
   chat: "M4 4h16v13H9l-5 4z M8 9h8 M8 13h5",
@@ -60,7 +33,9 @@ const lines = {
   next: "m9 5 7 7-7 7",
   check: "m4 12 5 5L20 6",
   close: "m6 6 12 12M6 18 18 6",
-  send: "m3 3 18 9-18 9 4-9z M7 12h13",
+  send: "M12 20V4 M5 11l7-7 7 7",
+  attach:
+    "m20 11-8.5 8.5a6 6 0 0 1-8.5-8.5L12 2a4 4 0 0 1 5.66 5.66L8.6 16.7a2 2 0 0 1-2.83-2.83L14 5.6",
   refresh: "M20 11a8 8 0 1 0-2 6 M20 4v7h-7",
   scan: "M8 3H3v5 M16 3h5v5 M3 16v5h5 M16 21h5v-5 M3 12h18",
   image: "M3 4h18v16H3z M3 17l6-6 4 4 3-3 5 5 M15 8h.1",
@@ -80,7 +55,7 @@ export function Icon({ name, size = 22, color }: { name: Glyph; size?: number; c
       <Path
         d={lines[name]}
         stroke={color ?? p.ink}
-        strokeWidth={1.9}
+        strokeWidth={1.7}
         fill="none"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -114,7 +89,7 @@ export function Label({
         {
           fontSize: size,
           lineHeight: Math.ceil(size * 1.45),
-          fontWeight: bold ? "700" : "400",
+          fontWeight: bold ? "600" : "400",
           color: color ?? p.ink,
           flexShrink: 1,
         },
@@ -124,6 +99,15 @@ export function Label({
       {children}
     </Text>
   );
+}
+// 与可能省略的房间名分开布局。完整编号可以换行，确认操作时也不能隐藏末尾。
+export function RoomId({ id }: { id?: string }) {
+  const p = usePalette();
+  return id ? (
+    <Label color={p.muted} size={13} style={{ flexShrink: 0, maxWidth: "100%" }}>
+      {id}
+    </Label>
+  ) : null;
 }
 type TapProps = {
   label: string;
@@ -139,6 +123,7 @@ export function Tap({ label, children, onPress, style, disabled, selected }: Tap
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ disabled, selected }}
+      aria-pressed={Platform.OS === "web" ? selected : undefined}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
@@ -171,7 +156,7 @@ export function Button({
   compact?: boolean;
 }) {
   const p = usePalette(),
-    color = danger ? p.danger : quiet ? p.active : "#fff";
+    color = danger ? p.danger : quiet ? p.text : p.inverse;
   return (
     <Tap
       label={label}
@@ -180,11 +165,13 @@ export function Button({
       style={[
         row,
         {
-          backgroundColor: danger ? p.bad : quiet ? p.tint : p.blue,
-          borderRadius: 13,
-          paddingVertical: compact ? 10 : 14,
+          backgroundColor: danger ? p.bad : quiet ? p.bg : p.primary,
+          borderRadius: 999,
+          borderWidth: 1,
+          borderColor: quiet ? p.strong : "transparent",
+          paddingVertical: compact ? 8 : 10,
           paddingHorizontal: 16,
-          minHeight: compact ? 44 : 52,
+          minHeight: compact ? 44 : 48,
         },
       ]}
     >
@@ -193,7 +180,7 @@ export function Button({
       ) : icon ? (
         <Icon name={icon} color={color} size={19} />
       ) : null}
-      <Label bold size={compact ? 14 : 16} color={color}>
+      <Label bold size={compact ? 14 : 15} color={color}>
         {label}
       </Label>
     </Tap>
@@ -223,7 +210,7 @@ export function Tool({
     </Tap>
   );
 }
-export function Field(props: TextInputProps) {
+export function Field({ inline, ...props }: TextInputProps & { inline?: boolean }) {
   const p = usePalette(),
     [focused, setFocused] = useState(false);
   return (
@@ -241,84 +228,121 @@ export function Field(props: TextInputProps) {
           color: p.ink,
           paddingHorizontal: 13,
           paddingVertical: 11,
-          backgroundColor: p.surface,
-          borderRadius: 12,
-          borderColor: focused ? p.active : p.line,
-          borderWidth: 1,
+          backgroundColor: inline ? "transparent" : p.bg,
+          borderRadius: 8,
+          borderColor: focused ? p.muted : p.line,
+          borderWidth: inline ? 0 : 1,
         },
         props.style,
       ]}
     />
   );
 }
-export function Brand({ size = 33 }: { size?: number }) {
-  return <Image source={logo} style={{ width: size, height: size, borderRadius: size * 0.23 }} />;
+// 桌面侧栏的 HiveLogo，跟随主题，不使用带底色的安装图标。
+export function Brand({ size = 24 }: { size?: number }) {
+  const p = usePalette();
+  return (
+    <Svg
+      width={size}
+      height={size}
+      viewBox="0 0 48 48"
+      fill="none"
+      stroke={p.text}
+      strokeWidth={2.4}
+      strokeLinejoin="round"
+    >
+      <Path d="m24 3 18 10.5v21L24 45 6 34.5v-21L24 3Z" />
+      <Path d="m24 12 10 6v12l-10 6-10-6V18l10-6Z" opacity={0.45} />
+      <Circle cx={24} cy={24} r={2.75} fill={p.text} stroke="none" />
+    </Svg>
+  );
 }
-export function Avatar({ name }: { name: string }) {
-  const p = usePalette(),
-    cmd = /^codex/i.test(name);
+
+export function Avatar({
+  name,
+  human,
+  avatar,
+}: {
+  name: string;
+  human?: boolean;
+  avatar?: AgentAvatar;
+}) {
+  const p = usePalette();
+  // 同一图标会在消息流中重复出现，渐变和剪裁路径只能引用自己这份定义。
+  const prefix = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   return (
     <View
       style={{
-        width: 38,
-        height: 38,
-        borderRadius: 12,
+        width: 32,
+        height: 32,
+        borderRadius: 16,
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: cmd ? p.ink : /claude/i.test(name) ? p.warning : p.tint,
+        backgroundColor: human ? avatarColor(name, p === dark) : p.bg,
+        borderWidth: human ? 0 : 1,
+        borderColor: p.divider,
       }}
     >
-      {cmd ? (
-        <Icon name="terminal" color={p.bg} size={24} />
-      ) : (
-        <Label bold color={/claude/i.test(name) ? p.amber : p.active} size={17}>
+      {human ? (
+        <Label color="#fff" size={13} bold>
           {Array.from(name)[0]?.toUpperCase()}
+        </Label>
+      ) : avatar && Object.hasOwn(logos, avatar) ? (
+        <SvgXml
+          xml={logos[avatar].replace(/(id="|url\(#)/g, "$1" + prefix)}
+          color={p.ink}
+          width={avatar === "mimo" ? 24 : 19}
+          height={19}
+        />
+      ) : (
+        <Label color={p.ink} size={11} bold>
+          AI
         </Label>
       )}
     </View>
   );
 }
+
 export function Badge({
   text,
-  tone = "blue",
+  tone = "muted",
 }: {
   text: string;
-  tone?: "blue" | "warn" | "bad" | "done";
+  tone?: "running" | "warn" | "bad" | "done" | "muted";
 }) {
   const p = usePalette();
+  const color =
+    tone === "warn" ? p.amber : tone === "bad" ? p.danger : tone === "running" ? p.link : p.muted;
   return (
-    <View
-      style={{
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 7,
-        backgroundColor:
-          tone === "warn"
-            ? p.warning
-            : tone === "bad"
-              ? p.bad
-              : tone === "done"
-                ? p.surface
-                : p.tint,
-      }}
-    >
-      <Label
-        bold
-        size={12}
-        color={
-          tone === "warn"
-            ? p.amber
-            : tone === "bad"
-              ? p.danger
-              : tone === "done"
-                ? p.green
-                : p.active
-        }
-      >
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5, alignSelf: "center" }}>
+      {(tone === "done" || tone === "running") && (
+        <View
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: tone === "done" ? p.green : p.link,
+          }}
+        />
+      )}
+      <Label bold={tone === "warn"} size={12} color={color}>
         {text}
       </Label>
     </View>
   );
+}
+
+export function questionStyle(p: ReturnType<typeof usePalette>): ViewStyle {
+  return {
+    backgroundColor: p.question,
+    borderWidth: 1,
+    borderLeftWidth: 3,
+    borderColor: p.questionLine,
+    borderLeftColor: p.marker,
+    borderRadius: 12,
+    padding: 12,
+    gap: 8,
+  };
 }
 export function Empty({ icon, title, hint }: { icon: Glyph; title: string; hint?: string }) {
   const p = usePalette();
@@ -344,7 +368,7 @@ export function Footer({ children }: { children: ReactNode }) {
         paddingHorizontal: 18,
         paddingVertical: 12,
         borderTopWidth: 1,
-        borderColor: p.line,
+        borderColor: p.divider,
         gap: 8,
       }}
     >

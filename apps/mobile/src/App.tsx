@@ -10,7 +10,7 @@ import {
   BackHandler,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { ApiError, createClient, roomTitle, syncPath, type Session } from "./client";
+import { ApiError, createClient, roomIdentifier, syncPath, type Session } from "./client";
 import { restore, save } from "./session";
 import { useSync } from "./use-sync";
 import { Pair } from "./Pair";
@@ -19,7 +19,20 @@ import { randomUUID } from "expo-crypto";
 import { createDrafts } from "./drafts";
 import { Room } from "./Room";
 import { Preview } from "./Preview";
-import { Brand, Button, Empty, Icon, Label, Tap, Tool, grow, page, row, usePalette } from "./ui";
+import {
+  Brand,
+  Button,
+  Empty,
+  Icon,
+  Label,
+  RoomId,
+  Tap,
+  Tool,
+  grow,
+  page,
+  row,
+  usePalette,
+} from "./ui";
 
 const tabs = [
   { type: "inbox", label: "待处理", icon: "inbox" },
@@ -84,13 +97,11 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
     disabled: busy || !connected || !sync.ready,
     perform: sync.perform,
   };
-  const header =
-    screen.type === "preview"
-      ? "产物预览"
-      : room && data
-        ? "# " + roomTitle(room, data.rooms)
-        : "房间";
-  const host = session.origin.slice(8);
+  const source =
+    screen.type === "preview" ? data?.rooms.find((r) => r.id === screen.file.roomId) : room;
+  const identifier = source && data && roomIdentifier(source, data.rooms);
+  const header = screen.type === "preview" ? "产物预览" : room ? "# " + room.name : "房间";
+  const status = connected ? (data?.canAct ? "已连接" : "只读") : sync.failure ? "离线" : "连接中";
   async function signOut() {
     const ok = await sync.perform(async () => {
       try {
@@ -104,27 +115,45 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
   return (
     <>
       <View
-        style={[
-          row,
-          {
-            paddingHorizontal: detail ? 9 : 19,
-            paddingVertical: 10,
-            borderBottomWidth: detail ? 1 : 0,
-            borderColor: p.line,
-          },
-        ]}
+        style={{
+          borderBottomWidth: 1,
+          borderColor: p.divider,
+          backgroundColor: detail ? p.bg : p.sidebar,
+        }}
       >
-        {detail ? <Tool name="back" label="返回" onPress={back} disabled={busy} /> : <Brand />}
-        <View style={[grow, { alignItems: detail ? "center" : "flex-start" }]}>
-          <Label bold size={18} lines={1}>
+        <View
+          style={[row, { gap: 8, minHeight: 54, paddingLeft: detail ? 4 : 16, paddingRight: 6 }]}
+        >
+          {detail ? <Tool name="back" label="返回" onPress={back} disabled={busy} /> : <Brand />}
+          <Label bold size={detail ? 16 : 17} color={p.text} lines={1} style={grow}>
             {detail ? header : "SuperHive"}
           </Label>
-          <Label size={12} color={connected ? p.green : p.muted} lines={1}>
-            {connected ? (data?.canAct ? "已连接" : "只读") : sync.failure ? "离线" : "连接中"} ·{" "}
-            {host}
-          </Label>
+          <View style={[row, { gap: 5 }]}>
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 4,
+                backgroundColor: connected ? p.green : sync.failure ? p.danger : p.muted,
+              }}
+            />
+            <Label size={12} color={p.muted}>
+              {status}
+            </Label>
+          </View>
+          <Tool
+            name="refresh"
+            label="刷新"
+            onPress={sync.refresh}
+            disabled={busy}
+            color={p.muted}
+          />
         </View>
-        <Tool name="refresh" label="刷新" onPress={sync.refresh} disabled={busy} />
+        {identifier && (
+          <View style={{ paddingHorizontal: 16, paddingBottom: 10 }}>
+            <RoomId id={identifier} />
+          </View>
+        )}
       </View>
       {sync.failure || sync.error ? (
         <Tap
@@ -142,26 +171,38 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
       ) : null}
       {screen.type === "account" ? (
         <ScrollView contentContainerStyle={page}>
-          <Label bold size={28}>
+          <Label bold size={20}>
             我的
           </Label>
-          <Label bold size={18}>
+          <Label bold size={16}>
             已配对的电脑
           </Label>
           <Label selectable>{session.origin}</Label>
           <Label color={p.muted}>
             {data ? (data.canAct ? "可以派活、回答和停止任务" : "只读") : "正在核对权限"}
           </Label>
-          {data?.rooms.map((r) => (
-            <View style={row} key={r.id}>
-              <Label style={grow}># {roomTitle(r, data.rooms)}</Label>
-              <Label color={p.muted}>{r.username}</Label>
-            </View>
-          ))}
+          <View style={{ borderColor: p.divider, borderTopWidth: 1 }}>
+            {data?.rooms.map((r) => (
+              <View
+                key={r.id}
+                style={{ paddingVertical: 12, borderBottomWidth: 1, borderColor: p.divider }}
+              >
+                <View style={row}>
+                  <Label style={grow} lines={2}>
+                    # {r.name}
+                  </Label>
+                  <Label color={p.muted} lines={1} style={{ maxWidth: "44%" }}>
+                    {r.username}
+                  </Label>
+                </View>
+                <RoomId id={roomIdentifier(r, data.rooms)} />
+              </View>
+            ))}
+          </View>
           <Label color={p.muted}>
             最迟于 {new Date(session.expiresAt).toLocaleDateString()} 重新配对
           </Label>
-          <Label color={p.muted}>可在电脑的「设置 → 设备 → 手机配对」中断开连接。</Label>
+          <Label color={p.muted}>可在电脑的「偏好设置 → 设备 → 手机配对」中断开连接。</Label>
           {confirm ? (
             <>
               <Label bold>退出后需要重新扫码。</Label>
@@ -184,7 +225,7 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
           {sync.failure ? (
             <Empty icon="refresh" title="等待重新连接" hint="网络恢复后会自动同步。" />
           ) : (
-            <ActivityIndicator color={p.active} />
+            <ActivityIndicator color={p.ink} />
           )}
         </View>
       ) : screen.type === "inbox" ? (
@@ -194,12 +235,18 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
       ) : screen.type === "files" ? (
         <Files go={go} data={data} />
       ) : screen.type === "preview" && data.rooms.some((r) => r.id === screen.file.roomId) ? (
-        <Preview key={screen.file.id} file={screen.file} actions={actions} />
+        <Preview
+          key={screen.file.id}
+          file={screen.file}
+          actions={actions}
+          agent={source?.agents.find((a) => a.username === screen.file.senderName)}
+        />
       ) : screen.type === "task" && task && room ? (
         <Task
           key={task.id + ":" + task.attempts}
           room={room}
           job={task}
+          preset={screen.preset}
           actions={actions}
           canAct={data.canAct}
         />
@@ -220,19 +267,41 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
         </View>
       )}
       {!detail && (
-        <View style={[row, { gap: 0, borderTopWidth: 1, borderColor: p.line, paddingVertical: 7 }]}>
+        <View
+          style={[
+            row,
+            {
+              gap: 0,
+              borderTopWidth: 1,
+              borderColor: p.divider,
+              backgroundColor: p.sidebar,
+              paddingVertical: 5,
+            },
+          ]}
+        >
           {tabs.map((tab) => {
             const active = screen.type === tab.type;
-            const color = active ? p.active : p.muted;
+            const color = active ? p.text : p.muted;
             return (
               <Tap
                 key={tab.type}
                 label={tab.label}
                 selected={active}
                 onPress={() => go({ type: tab.type })}
-                style={[grow, { gap: 3, minHeight: 50, alignItems: "center" }]}
+                style={[grow, { gap: 1, minHeight: 50, alignItems: "center" }]}
               >
-                <Icon name={tab.icon} color={color} />
+                <View
+                  style={{
+                    width: 46,
+                    height: 28,
+                    borderRadius: 14,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: active ? p.selected : "transparent",
+                  }}
+                >
+                  <Icon name={tab.icon} size={20} color={active ? p.amber : color} />
+                </View>
                 <Label bold={active} size={12} color={color}>
                   {tab.label}
                 </Label>
@@ -281,7 +350,7 @@ export default function App() {
           behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
           {session === undefined ? (
-            <ActivityIndicator color={p.active} />
+            <ActivityIndicator color={p.ink} />
           ) : session ? (
             <Connected session={session} clear={clear} />
           ) : (

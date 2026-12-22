@@ -1,5 +1,14 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { createClient, login, pairing, submissionId, syncPath, toggleOption } from "./client";
+import {
+  createClient,
+  login,
+  pairing,
+  roomIdentifier,
+  roomTitle,
+  submissionId,
+  syncPath,
+  toggleOption,
+} from "./client";
 
 const origin = "https://hive.example:9443";
 const ticket = "hmp_" + "x".repeat(43);
@@ -10,6 +19,19 @@ afterEach(() => {
 });
 
 describe("mobile client", () => {
+  it.each([
+    ["website-release-2026-12-22-cn", "website-release-2026-12-22-en"],
+    ["W".repeat(63) + "1", "W".repeat(63) + "2"],
+    ["a".repeat(31) + "1" + "a".repeat(32), "a".repeat(31) + "2" + "a".repeat(32)],
+  ])("keeps the full duplicate room id %s separate from the visible title", (first, second) => {
+    const rooms = [first, second].map((id) => ({ id, name: "界面设计" }));
+    for (const room of rooms) {
+      expect(roomIdentifier(room, rooms)).toBe(room.id);
+      expect(roomTitle(room, rooms)).toBe(room.id + " · " + room.name);
+      expect(roomIdentifier(room, [room])).toBeUndefined();
+    }
+  });
+
   it("only accepts the dedicated HTTPS code", () => {
     expect(pairing(" " + code + " ")).toEqual({ origin, ticket });
     for (const invalid of [

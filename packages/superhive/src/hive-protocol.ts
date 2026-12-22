@@ -40,6 +40,7 @@ export type Participant = {
   /** 身份是在 Hive 里设的：谁、什么时候（旧版 Server 不报） */
   personaEdited?: { by: string; at: string };
   provider?: string;
+  avatar?: string;
   quota?: QuotaWindow[];
   lastQuota?: QuotaWindow[];
   quotaRefresh?: "ready" | "loading" | "failed";

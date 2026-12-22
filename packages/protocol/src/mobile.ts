@@ -79,7 +79,7 @@ export const mobileRoomSchema = z.object({
   latestSeq: z.number().int(),
   unread: z.boolean(),
   tasks: z.array(mobileTaskSchema),
-  agents: z.array(participantSchema.pick({ id: true, username: true, status: true })),
+  agents: z.array(participantSchema.pick({ id: true, username: true, status: true, avatar: true })),
 });
 export const mobileArtifactSchema = attachmentSchema.extend({
   roomId: roomIdSchema,

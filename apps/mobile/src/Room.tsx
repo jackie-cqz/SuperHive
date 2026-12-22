@@ -22,7 +22,7 @@ import { launchImageLibraryAsync } from "expo-image-picker";
 import type { MobileRoom, MobileSync } from "@superhive/protocol/mobile";
 import { LIMITS } from "@superhive/protocol";
 import type { Drafts } from "./drafts";
-import { FileRow, taskPage, type Actions } from "./screens";
+import { FileRow, QuestionChoices, taskPage, type Actions } from "./screens";
 import {
   Avatar,
   Badge,
@@ -30,11 +30,13 @@ import {
   Empty,
   Field,
   Footer,
+  Icon,
   Label,
   Tap,
   Tool,
   grow,
   page,
+  questionStyle,
   relative,
   row,
   usePalette,
@@ -72,15 +74,27 @@ function Composer({
   function send() {
     if (!disabled) void perform(() => drafts.send(room.id, client));
   }
+  const empty = !draft.trim() && !photo;
   const order = { online: 0, busy: 1, offline: 2 };
   const status = { online: "在线", busy: "忙碌", offline: "离线" };
   return (
-    <Footer>
+    <View
+      style={{
+        marginHorizontal: 12,
+        marginBottom: 10,
+        padding: 4,
+        paddingHorizontal: 8,
+        borderWidth: 1,
+        borderColor: p.line,
+        backgroundColor: p.elevated,
+        borderRadius: 16,
+      }}
+    >
       {picker && (
         <Modal transparent onRequestClose={() => setPicker(false)}>
           <KeyboardAvoidingView
             behavior={Platform.OS === "ios" ? "padding" : undefined}
-            style={{ flex: 1, backgroundColor: "rgba(6,18,35,0.38)", paddingTop: insets.top }}
+            style={{ flex: 1, backgroundColor: p.scrim, paddingTop: insets.top }}
           >
             <Tap label="收起名单" style={{ flex: 1 }} onPress={() => setPicker(false)}>
               <View />
@@ -132,6 +146,7 @@ function Composer({
                       setPicker(false);
                     }}
                   >
+                    <Avatar name={item.username} avatar={item.avatar} />
                     <Label style={grow} lines={1}>
                       {item.username}
                     </Label>
@@ -141,7 +156,7 @@ function Composer({
                         item.status === "busy"
                           ? "warn"
                           : item.status === "offline"
-                            ? "blue"
+                            ? "muted"
                             : "done"
                       }
                     />
@@ -167,7 +182,25 @@ function Composer({
         </View>
       )}
       {hint ? <Label color={p.danger}>{hint}</Label> : null}
-      <View style={[row, { gap: 1, marginHorizontal: -8 }]}>
+      <Field
+        inline
+        style={{ height: draft ? inputHeight : undefined, maxHeight: 100, paddingHorizontal: 6 }}
+        numberOfLines={Platform.OS === "web" ? 1 : undefined}
+        onContentSizeChange={({ nativeEvent }) => {
+          // 返回房间时草稿可能已经换行。
+          const height = nativeEvent.contentSize.height;
+          setInputHeight(Math.min(100, Math.ceil(height)));
+        }}
+        multiline
+        editable={!busy}
+        value={draft}
+        maxLength={LIMITS.maxMessageLength}
+        onChangeText={(text) => drafts.setText(room.id, text)}
+        placeholder={"发消息到 #" + room.name}
+        accessibilityLabel="发送消息"
+      />
+      <View style={[row, { gap: 0, marginHorizontal: -4 }]}>
+        <Tool name="attach" label="选择图片" disabled={busy} onPress={pick} />
         <Tap
           label="选择 Agent"
           disabled={busy}
@@ -177,36 +210,30 @@ function Composer({
           }}
           style={{ width: 44, alignItems: "center" }}
         >
-          <Label size={22} color={picker ? p.active : p.ink}>
-            @
-          </Label>
+          <Label size={21}>@</Label>
         </Tap>
-        <Tool name="image" label="选择图片" disabled={busy} onPress={pick} />
-        <Field
-          style={[grow, { height: draft ? inputHeight : undefined, maxHeight: 100 }]}
-          numberOfLines={Platform.OS === "web" ? 1 : undefined}
-          onContentSizeChange={({ nativeEvent }) => {
-            // 返回房间时草稿可能已经换行。Web 的 scrollHeight 不含上下边框。
-            const height = nativeEvent.contentSize.height + (Platform.OS === "web" ? 2 : 0);
-            setInputHeight(Math.min(100, Math.ceil(height)));
-          }}
-          multiline
-          editable={!busy}
-          value={draft}
-          maxLength={LIMITS.maxMessageLength}
-          onChangeText={(text) => drafts.setText(room.id, text)}
-          placeholder="发送消息"
-          accessibilityLabel="发送消息"
-        />
-        <Tool
-          name="send"
+        <View style={grow} />
+        <Tap
           label="发送"
-          color={p.active}
-          disabled={disabled || (!draft.trim() && !photo)}
+          disabled={disabled || empty}
+          style={{ width: 44, alignItems: "center" }}
           onPress={send}
-        />
+        >
+          <View
+            style={{
+              width: 34,
+              height: 34,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: empty ? p.surface : p.primary,
+              borderRadius: 17,
+            }}
+          >
+            <Icon name="send" color={empty ? p.text : p.inverse} size={20} />
+          </View>
+        </Tap>
       </View>
-    </Footer>
+    </View>
   );
 }
 
@@ -319,7 +346,8 @@ export function Room({
             ))}
           {timeline.messages.map((m) => {
             const job = m.withdrawn ? undefined : room.tasks.find((t) => t.question?.id === m.id);
-            const mine = m.senderId === room.memberId;
+            const options = job?.question?.question?.options;
+            const agent = room.agents.find((a) => a.id === m.senderId);
             const highlighted = history && !timeline.missing && m.seq === latest;
             return (
               <View
@@ -334,31 +362,50 @@ export function Room({
                       }
                     : undefined
                 }
-                style={{ gap: 8 }}
+                style={[row, { alignItems: "flex-start" }]}
               >
-                <View style={row}>
-                  {!mine && <Avatar name={m.senderName} />}
-                  <Label bold style={grow} lines={1}>
-                    {mine ? "我" : m.senderName}
-                  </Label>
-                  {highlighted ? (
-                    <Badge text={"#" + m.seq} />
-                  ) : (
-                    <Label color={p.muted} size={12}>
-                      {relative(m.createdAt)}
-                    </Label>
-                  )}
-                </View>
+                <Avatar
+                  name={m.senderName}
+                  human={m.senderType !== "agent"}
+                  avatar={agent?.avatar}
+                />
                 <View
-                  style={{
-                    padding: 13,
-                    gap: 9,
-                    backgroundColor: mine ? p.tint : p.surface,
-                    borderRadius: 15,
-                    borderWidth: highlighted ? 1 : 0,
-                    borderColor: p.active,
-                  }}
+                  style={[
+                    grow,
+                    { gap: 5 },
+                    job
+                      ? questionStyle(p)
+                      : highlighted
+                        ? { backgroundColor: p.selected, borderRadius: 8, padding: 8 }
+                        : undefined,
+                  ]}
                 >
+                  <View style={[row, { gap: 7 }]}>
+                    <Label bold lines={1}>
+                      {m.senderName}
+                    </Label>
+                    {m.senderId === room.memberId && (
+                      <View
+                        style={{
+                          backgroundColor: p.surface,
+                          borderRadius: 4,
+                          paddingHorizontal: 5,
+                        }}
+                      >
+                        <Label size={12} color={p.muted}>
+                          你
+                        </Label>
+                      </View>
+                    )}
+                    {job && <Badge text="等你回答" tone="warn" />}
+                    {highlighted ? (
+                      <Badge text={"#" + m.seq} tone="warn" />
+                    ) : (
+                      <Label color={p.muted} size={12} style={{ flexShrink: 0 }}>
+                        {relative(m.createdAt)}
+                      </Label>
+                    )}
+                  </View>
                   {m.deletedAt ? (
                     <Label color={p.muted}>消息已撤回</Label>
                   ) : (
@@ -372,16 +419,28 @@ export function Room({
                         </View>
                       )}
                       {!!m.content && (
-                        <Label size={16} selectable>
+                        <Label bold={!!job} selectable>
                           {job?.question?.content ?? m.content}
                         </Label>
                       )}
-                      {job && (
-                        <Button
-                          compact
-                          label={canAct ? "回答问题" : "查看问题"}
-                          onPress={() => go(taskPage(job))}
+                      {job && canAct && options && options.length <= 3 && (
+                        <QuestionChoices
+                          options={options}
+                          disabled={actions.busy}
+                          choose={(option) => go(taskPage(job, option))}
                         />
+                      )}
+                      {job && (
+                        <Tap
+                          label={canAct ? "回答问题" : "查看问题"}
+                          style={[row, { gap: 4, justifyContent: "flex-start" }]}
+                          onPress={() => go(taskPage(job))}
+                        >
+                          <Label color={p.amber} size={14}>
+                            {canAct ? "回答问题" : "查看问题"}
+                          </Label>
+                          <Icon name="next" color={p.amber} size={16} />
+                        </Tap>
                       )}
                       {m.attachments?.map((file) => (
                         <FileRow

@@ -152,9 +152,12 @@ export function createClient(session: Session) {
 export type Client = ReturnType<typeof createClient>;
 
 type RoomName = { id: string; name: string };
+// 用全部授权房间判断重名，避免在搜索或任务筛选后丢掉唯一标识。
+export function roomIdentifier(room: RoomName, rooms: readonly RoomName[]) {
+  return rooms.some((r) => r.id !== room.id && r.name === room.name) ? room.id : undefined;
+}
 export function roomTitle(room: RoomName, rooms: readonly RoomName[]) {
-  const same = rooms.some((r) => r.id !== room.id && r.name === room.name);
-  return same ? room.id + " · " + room.name : room.name;
+  return roomIdentifier(room, rooms) ? room.id + " · " + room.name : room.name;
 }
 
 export function toggleOption(selected: string[], key: string, multiple: boolean) {

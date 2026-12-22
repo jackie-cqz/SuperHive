@@ -44,3 +44,13 @@ SuperHive Mobile · iOS / Android
 在电脑回答原题后，手机应更新状态。测试断线、撤销和重新连接时，确认不会自动重发消息。
 应用在前台每 5 秒同步，断线后逐步延长重试间隔，最长 60 秒。
 当前版本不提供后台推送、网络中继或系统审批。
+
+与桌面端保持一致
+
+浅色和深色主题使用桌面端的配色。palette.test.ts 对照 apps/web/src/styles/tokens.css
+检查背景、主按钮、待答问题和状态色。同名房间的完整编号独立换行，筛选后也保留。
+
+手机只从服务器读取授权房间的内置头像标识。图形来自 apps/web/src/provider-logos.tsx，
+来源和许可见该文件。更新桌面头像后，从仓库根目录重新生成手机的离线图标。
+
+  pnpm -C apps/server exec tsx --tsconfig ../web/tsconfig.json ../mobile/scripts/sync-logos.mts

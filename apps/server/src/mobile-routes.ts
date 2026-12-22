@@ -3,6 +3,8 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { z } from "zod";
 import {
   roomIdSchema,
+  runtimeAvatar,
+  type AgentAvatar,
   type ChatMessage,
   type ClientEvent,
   type Participant,
@@ -25,6 +27,7 @@ type Services = {
   devices: MobileDevices;
   db: HiveDatabase;
   attachments: AttachmentStore;
+  avatarOf: (member: Participant) => AgentAvatar | undefined;
   isOwner: (member: Participant) => boolean;
   waiting: (question: ChatMessage) => Invocation | undefined;
   post: (member: Participant, input: CreateMessageInput) => { message: ChatMessage };
@@ -255,7 +258,13 @@ export function registerMobileRoutes(app: FastifyInstance, services: Services) {
       const agents = db
         .listParticipants(room.id)
         .filter((p) => p.type === "agent")
-        .map(({ id, username, status }) => ({ id, username, status }));
+        .map((agent) => ({
+          id: agent.id,
+          username: agent.username,
+          status: agent.status,
+          // 与桌面端共用头像选择，只同步内置图标名。
+          avatar: services.avatarOf(agent) ?? runtimeAvatar(agent.provider),
+        }));
       rooms.push({
         id: room.id,
         name: room.name,

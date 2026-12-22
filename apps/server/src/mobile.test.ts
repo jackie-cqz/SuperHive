@@ -41,13 +41,25 @@ async function setup() {
   const owner = {
     "x-hive-owner": (await app.inject({ url: "/api/local/session" })).json().ownerToken,
   };
-  const join = async (username: string, participantType = "human", roomId = "general") => {
+  const join = async (
+    username: string,
+    participantType = "human",
+    roomId = "general",
+    provider?: string,
+  ) => {
     const peer = await Peer.connect(base.replace("http:", "ws:") + "/ws");
     cleanup.push(async () => {
       peer.socket.close();
       await peer.waitClosed();
     });
-    peer.send({ type: "participant.join", username, participantType, roomId, token: "test-token" });
+    peer.send({
+      type: "participant.join",
+      username,
+      participantType,
+      roomId,
+      provider,
+      token: "test-token",
+    });
     await peer.next((e) => e.type === "room.snapshot");
     return peer;
   };
@@ -91,6 +103,21 @@ async function setup() {
   return { app, base, join, alice, owner, list, pair };
 }
 describe("mobile pairing", () => {
+  it("sends the resolved desktop icon without adding provider or model details", async () => {
+    const { join, pair, app } = await setup();
+    await join("Editor", "agent", "general", "claude");
+    const { headers } = await pair();
+    const response = await app.inject({ url: "/api/mobile/sync", headers });
+    const [agent] = response.json().rooms[0].agents;
+    expect(agent).toEqual({
+      id: expect.any(String),
+      username: "Editor",
+      status: "online",
+      avatar: "claude",
+    });
+    expect(mobileSyncSchema.parse(response.json()).rooms[0]?.agents[0]?.avatar).toBe("claude");
+  });
+
   it("requires an HTTPS origin and keeps scope and expiry across requests", () => {
     for (const input of [
       "http://example.org",

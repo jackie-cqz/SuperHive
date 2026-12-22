@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ActivityIndicator, Image, ScrollView, View, Platform } from "react-native";
 import { VideoView, useVideoPlayer } from "expo-video";
-import type { MobileArtifact } from "@superhive/protocol/mobile";
+import type { MobileArtifact, MobileRoom } from "@superhive/protocol/mobile";
 import { download, type Download } from "./media";
 import { Avatar, Button, Empty, Footer, Label, page, relative, row, grow, usePalette } from "./ui";
 import { fileSize, type Actions } from "./screens";
@@ -12,11 +12,19 @@ function Video({ uri }: { uri: string }) {
     <VideoView
       player={player}
       nativeControls
-      style={{ aspectRatio: 16 / 9, backgroundColor: "#080C14" }}
+      style={{ aspectRatio: 16 / 9, backgroundColor: "#000000" }}
     />
   );
 }
-export function Preview({ file, actions }: { file: MobileArtifact; actions: Actions }) {
+export function Preview({
+  file,
+  actions,
+  agent,
+}: {
+  file: MobileArtifact;
+  actions: Actions;
+  agent?: MobileRoom["agents"][number];
+}) {
   const [result, setResult] = useState<Download>();
   const [text, setText] = useState("");
   const [error, setError] = useState("");
@@ -59,7 +67,7 @@ export function Preview({ file, actions }: { file: MobileArtifact; actions: Acti
     <>
       <ScrollView contentContainerStyle={page}>
         <View style={row}>
-          <Avatar name={file.senderName} />
+          <Avatar name={file.senderName} human={!agent} avatar={agent?.avatar} />
           <Label bold style={grow}>
             {file.senderName}
           </Label>
@@ -111,7 +119,7 @@ export function Preview({ file, actions }: { file: MobileArtifact; actions: Acti
         ) : error ? (
           <Button quiet label="重试" onPress={() => setRetry((v) => v + 1)} />
         ) : (
-          <ActivityIndicator color={p.active} />
+          <ActivityIndicator color={p.ink} />
         )}
         {error && <Label color={p.danger}>{error}</Label>}
       </ScrollView>
