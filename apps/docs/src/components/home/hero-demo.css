@@ -812,6 +812,13 @@
   font-size: 0.82em;
 }
 
+/* 给选项上方的引导留出一行，悬停、键盘聚焦和触屏显示时都不挤动题干。 */
+.hd-options > small {
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
+}
+
 .hd-options button {
   display: flex;
   gap: 0.6em;
@@ -1582,6 +1589,15 @@
   display: grid;
   gap: 0.35em;
   border-radius: 0.7em;
+}
+
+/* 选项可能有多行。光环从右上角缩放，提示随窄窗口的字号缩小。 */
+.hd-choices > .hd-dot {
+  transform-origin: top right;
+}
+
+.hd-choices .hd-tip {
+  font-size: min(1em, 0.82rem);
 }
 
 @keyframes hd-ring-in {

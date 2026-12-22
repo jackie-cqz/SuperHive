@@ -7,6 +7,7 @@ const landing = readFileSync(
   new URL("../src/components/home/landing.css", import.meta.url),
   "utf8",
 );
+const demo = readFileSync(new URL("../src/components/home/hero-demo.css", import.meta.url), "utf8");
 
 function declarations(selector, source = styles) {
   const offset = source.indexOf(`${selector} {`);
@@ -91,10 +92,6 @@ test("homepage and demo share the docs palette and respect reduced motion", () =
     assert.ok(shared.includes(`${token}: var(${source});`), token);
     assert.ok(!light.includes(`${token}:`), `light theme must inherit ${token}`);
   }
-  const demo = readFileSync(
-    new URL("../src/components/home/hero-demo.css", import.meta.url),
-    "utf8",
-  );
   assert.match(demo, /--accent: var\(--hl-c1\)/);
   assert.doesNotMatch(
     demo,
@@ -107,6 +104,13 @@ test("homepage and demo share the docs palette and respect reduced motion", () =
   // 首页样式只挂在首页的根节点下，不改动正文页
   assert.doesNotMatch(landing, /^(?:body|html|:root)\s*\{/m);
   assert.doesNotMatch(styles, /--sl-color-text-accent\s*:/);
+});
+
+test("the demo reserves space above the choices for the answer hint, including its entrance", () => {
+  const label = declarations(".hd-options > small", demo);
+  assert.match(label, /min-height: 2rem/);
+  assert.match(declarations(".hd-choices > .hd-dot", demo), /transform-origin: top right/);
+  assert.match(declarations(".hd-choices .hd-tip", demo), /font-size: min\(1em, 0\.82rem\)/);
 });
 
 test("branding and illustrations no longer contain the retired teal palette", () => {
