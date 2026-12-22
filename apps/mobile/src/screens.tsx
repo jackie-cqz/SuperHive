@@ -8,7 +8,7 @@ import type {
   MobileSync,
   MobileTask,
 } from "@superhive/protocol/mobile";
-import { submissionId, toggleOption, type Client } from "./client";
+import { roomTitle, submissionId, toggleOption, type Client } from "./client";
 import {
   Avatar,
   Badge,
@@ -60,12 +60,12 @@ function taskPage(job: MobileTask): Screen {
   return { type: "task", room: job.roomId, task: job.id, questionId: job.question?.id };
 }
 function TaskRow({
-  room,
+  source,
   job,
   go,
   highlight,
 }: {
-  room: MobileRoom;
+  source: string;
   job: MobileTask;
   go: Navigate;
   highlight: boolean;
@@ -74,7 +74,7 @@ function TaskRow({
   const heading = job.question?.content || job.summary || names[job.status];
   return (
     <Tap
-      label={job.agentName + " " + names[job.status] + " " + heading}
+      label={source + " " + job.agentName + " " + names[job.status] + " " + heading}
       onPress={() => go(taskPage(job))}
       style={[
         row,
@@ -108,7 +108,7 @@ function TaskRow({
         <View style={row}>
           <Badge text={names[job.status]} tone={tone(job.status)} />
           <Label style={grow} lines={1} size={13} color={p.muted}>
-            # {room.name}
+            # {source}
           </Label>
           <Icon name="next" size={17} color={p.muted} />
         </View>
@@ -164,7 +164,12 @@ export function Inbox({ data, go }: { data: MobileSync; go: Navigate }) {
               最近完成
             </Label>
           )}
-          <TaskRow {...item} go={go} highlight={index === 0 && !!item.job.question} />
+          <TaskRow
+            job={item.job}
+            source={roomTitle(item.room, data.rooms)}
+            go={go}
+            highlight={index === 0 && !!item.job.question}
+          />
         </>
       )}
       ListFooterComponent={
@@ -200,11 +205,12 @@ export function Rooms({ data, go }: { data: MobileSync; go: Navigate }) {
         contentContainerStyle={{ paddingHorizontal: 20 }}
         ListEmptyComponent={<Empty icon="chat" title={q ? "没有匹配的房间" : "没有已授权的房间"} />}
         renderItem={({ item: r }) => {
+          const title = roomTitle(r, data.rooms);
           const busy = r.agents.filter((a) => a.status === "busy").length;
           const idle = r.agents.filter((a) => a.status === "online").length;
           return (
             <Tap
-              label={r.name}
+              label={title}
               onPress={() => go({ type: "room", room: r.id })}
               style={[row, { paddingVertical: 16, borderColor: p.line, borderBottomWidth: 1 }]}
             >
@@ -212,8 +218,8 @@ export function Rooms({ data, go }: { data: MobileSync; go: Navigate }) {
                 #
               </Label>
               <View style={[grow, { gap: 5 }]}>
-                <Label bold size={17} lines={2}>
-                  {r.name}
+                <Label bold size={17} lines={title === r.name ? 2 : undefined}>
+                  {title}
                 </Label>
                 <Label color={p.muted} size={13} lines={2}>
                   {!r.agents.length
@@ -249,7 +255,8 @@ export function Task({
   const p = usePalette();
   const [selected, setSelected] = useState<string[]>([]);
   const [other, setOther] = useState("");
-  const [confirm, setConfirm] = useState(false);
+  const [stopAttempt, setStopAttempt] = useState<number>();
+  const confirm = stopAttempt === job.attempts;
   const attempts = useMemo(() => submissionId(randomUUID), []);
   const { client, perform, busy, disabled, go } = actions;
   const question = job.question;
@@ -359,7 +366,7 @@ export function Task({
         ) : (
           <>
             <Label bold size={20}>
-              {names[job.status]}
+              第 {job.attempts} 轮
             </Label>
             {!!job.summary && <Label selectable>{job.summary}</Label>}
             {job.status === "blocked" && (
@@ -381,7 +388,7 @@ export function Task({
         {canStop &&
           (confirm ? (
             <View style={{ gap: 8 }}>
-              <Label>停止这一轮也会停止合并处理的其他消息。</Label>
+              <Label>将停止第 {stopAttempt} 轮，包括合并处理的其他消息。</Label>
               <Button
                 danger
                 label="确认停止这一轮"
@@ -392,17 +399,27 @@ export function Task({
                       client.act(room.id, {
                         type: "stop",
                         invocationId: job.id,
-                        attempts: job.attempts,
+                        attempts: stopAttempt,
                       }),
                     )
                   )
                     viewRoom();
                 }}
               />
-              <Button quiet label="取消" disabled={busy} onPress={() => setConfirm(false)} />
+              <Button
+                quiet
+                label="取消"
+                disabled={busy}
+                onPress={() => setStopAttempt(undefined)}
+              />
             </View>
           ) : (
-            <Tap label="停止任务" disabled={disabled} style={row} onPress={() => setConfirm(true)}>
+            <Tap
+              label="停止任务"
+              disabled={disabled}
+              style={row}
+              onPress={() => setStopAttempt(job.attempts)}
+            >
               <Label style={grow} color={p.danger}>
                 停止任务
               </Label>
@@ -451,7 +468,7 @@ export function FileRow({
   const p = usePalette();
   return (
     <Tap
-      label={file.name}
+      label={source ? source + " " + file.name : file.name}
       style={[row, { paddingVertical: 13, borderBottomWidth: 1, borderColor: p.line }]}
       onPress={() => go({ type: "preview", file })}
     >
@@ -501,13 +518,10 @@ export function Files({ data, go }: { data: MobileSync; go: Navigate }) {
             每个房间最近 50 个附件
           </Label>
         }
-        renderItem={({ item }) => (
-          <FileRow
-            file={item}
-            go={go}
-            source={data.rooms.find((r) => r.id === item.roomId)?.name}
-          />
-        )}
+        renderItem={({ item }) => {
+          const room = data.rooms.find((r) => r.id === item.roomId);
+          return <FileRow file={item} go={go} source={room && roomTitle(room, data.rooms)} />;
+        }}
       />
     </View>
   );

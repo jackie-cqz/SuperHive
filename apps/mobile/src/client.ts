@@ -47,6 +47,7 @@ export function describeError(error: unknown) {
       return "图片已过期，请重新选择。";
     if (error.code === "QUESTION_CLOSED" || error.code === "QUESTION_WITHDRAWN")
       return "问题已回答或已收回，请刷新。";
+    if (error.code === "TASK_CHANGED") return "任务状态已变化，未执行停止。请核对当前轮次。";
     if (error.status === 401) return "配对码已失效，请在电脑上重新生成。";
     if (error.status === 403) return "没有操作权限，请检查电脑上的手机配对设置。";
     if (error.status === 413) return "图片太大或房间空间不足。";
@@ -149,6 +150,12 @@ export function createClient(session: Session) {
   };
 }
 export type Client = ReturnType<typeof createClient>;
+
+type RoomName = { id: string; name: string };
+export function roomTitle(room: RoomName, rooms: readonly RoomName[]) {
+  const same = rooms.some((r) => r.id !== room.id && r.name === room.name);
+  return same ? room.id + " · " + room.name : room.name;
+}
 
 export function toggleOption(selected: string[], key: string, multiple: boolean) {
   if (selected.includes(key)) return selected.filter((item) => item !== key);

@@ -1,7 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentRef,
+} from "react";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   FlatList,
+  ScrollView,
   View,
   Image,
   Modal,
@@ -10,11 +18,10 @@ import {
   type NativeSyntheticEvent,
   type NativeScrollEvent,
 } from "react-native";
-import { randomUUID } from "expo-crypto";
-import { launchImageLibraryAsync, type ImagePickerAsset } from "expo-image-picker";
-import type { MobileRoom, MobileMessage, MobileSync } from "@superhive/protocol/mobile";
+import { launchImageLibraryAsync } from "expo-image-picker";
+import type { MobileRoom, MobileSync } from "@superhive/protocol/mobile";
 import { LIMITS } from "@superhive/protocol";
-import { submissionId } from "./client";
+import type { Drafts } from "./drafts";
 import { FileRow, taskPage, type Actions } from "./screens";
 import {
   Avatar,
@@ -33,25 +40,6 @@ import {
   usePalette,
 } from "./ui";
 
-function imageForm(photo: ImagePickerAsset) {
-  const form = new FormData();
-  if (photo.file) form.append("file", photo.file);
-  else
-    form.append("file", {
-      uri: photo.uri,
-      type: photo.mimeType ?? "image/jpeg",
-      name: photo.fileName ?? "image.jpg",
-    } as unknown as Blob);
-  return form;
-}
-
-// 草稿仅限当前登录会话内存，换房间或查看附件不会混发，退出时随页面销毁。
-export type Draft = {
-  content: string;
-  photo?: ImagePickerAsset;
-  upload?: string;
-  attempt: ReturnType<typeof submissionId>;
-};
 function Composer({
   room,
   actions,
@@ -59,54 +47,30 @@ function Composer({
 }: {
   room: MobileRoom;
   actions: Actions;
-  drafts: Map<string, Draft>;
+  drafts: Drafts;
 }) {
   const { busy, disabled, client, perform } = actions;
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const saved = drafts.get(room.id);
-  const [draft, setDraft] = useState(saved?.content ?? "");
+  const { content: draft, photo } = useSyncExternalStore(drafts.subscribe, () =>
+    drafts.get(room.id),
+  );
   const [picker, setPicker] = useState(false);
   const [filter, setFilter] = useState("");
-  const [photo, setPhoto] = useState<ImagePickerAsset | undefined>(saved?.photo);
   const [hint, setHint] = useState("");
-  const upload = useRef<string | undefined>(saved?.upload);
-  const [attempt] = useState(() => saved?.attempt ?? submissionId(randomUUID));
-  useEffect(() => {
-    if (draft || photo)
-      drafts.set(room.id, { content: draft, photo, upload: upload.current, attempt });
-    else drafts.delete(room.id);
-  }, [drafts, room.id, draft, photo, attempt, busy]);
+  const [inputHeight, setInputHeight] = useState<number>();
   async function pick() {
     setHint("");
     try {
       const result = await launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.88 });
       if (result.canceled || !result.assets[0]) return;
-      upload.current = undefined;
-      setPhoto(result.assets[0]);
+      drafts.setPhoto(room.id, result.assets[0]);
     } catch {
       setHint("无法选择图片，请检查相册权限。");
     }
   }
-  async function send() {
-    if (disabled || (!draft.trim() && !photo)) return;
-    const ok = await perform(async () => {
-      if (photo && !upload.current)
-        upload.current = (await client.upload(room.id, imageForm(photo))).id;
-      const input = {
-        type: "message.send" as const,
-        content: draft.trim(),
-        attachmentIds: upload.current ? [upload.current] : [],
-      };
-      await client.act(room.id, { ...input, clientMessageId: attempt.get(input) });
-    });
-    if (ok) {
-      attempt.clear();
-      setDraft("");
-      setPhoto(undefined);
-      upload.current = undefined;
-      setPicker(false);
-    }
+  function send() {
+    if (!disabled) void perform(() => drafts.send(room.id, client));
   }
   const order = { online: 0, busy: 1, offline: 2 };
   const status = { online: "在线", busy: "忙碌", offline: "离线" };
@@ -164,7 +128,7 @@ function Composer({
                     style={row}
                     disabled={item.status === "offline"}
                     onPress={() => {
-                      setDraft((value) => "@" + item.username + " " + value);
+                      drafts.setText(room.id, "@" + item.username + " " + draft);
                       setPicker(false);
                     }}
                   >
@@ -198,10 +162,7 @@ function Composer({
             name="close"
             label="移除图片"
             disabled={busy}
-            onPress={() => {
-              setPhoto(undefined);
-              upload.current = undefined;
-            }}
+            onPress={() => drafts.setPhoto(room.id)}
           />
         </View>
       )}
@@ -222,13 +183,18 @@ function Composer({
         </Tap>
         <Tool name="image" label="选择图片" disabled={busy} onPress={pick} />
         <Field
-          style={[grow, { maxHeight: 100 }]}
-          numberOfLines={1}
+          style={[grow, { height: draft ? inputHeight : undefined, maxHeight: 100 }]}
+          numberOfLines={Platform.OS === "web" ? 1 : undefined}
+          onContentSizeChange={({ nativeEvent }) => {
+            // 返回房间时草稿可能已经换行。Web 的 scrollHeight 不含上下边框。
+            const height = nativeEvent.contentSize.height + (Platform.OS === "web" ? 2 : 0);
+            setInputHeight(Math.min(100, Math.ceil(height)));
+          }}
           multiline
           editable={!busy}
           value={draft}
           maxLength={LIMITS.maxMessageLength}
-          onChangeText={setDraft}
+          onChangeText={(text) => drafts.setText(room.id, text)}
           placeholder="发送消息"
           accessibilityLabel="发送消息"
         />
@@ -252,7 +218,7 @@ export function Room({
   actions,
   drafts,
 }: {
-  drafts: Map<string, Draft>;
+  drafts: Drafts;
   room: MobileRoom;
   timeline: NonNullable<MobileSync["timeline"]>;
   history: boolean;
@@ -262,11 +228,25 @@ export function Room({
   const p = usePalette();
   const { go, client } = actions;
   const connected = !actions.disabled;
-  const list = useRef<FlatList<MobileMessage>>(null);
-  const bottom = useRef(true);
+  // 每页最多 40 条。直接布局这页，避免虚拟列表按估算高度跳到错误的消息。
+  const list = useRef<ComponentRef<typeof ScrollView>>(null);
+  const viewport = useRef<ComponentRef<typeof View>>(null);
+  const last = useRef<ComponentRef<typeof View>>(null);
+  const targetY = useRef<number | undefined>(undefined);
+  const follow = useRef(true);
   const [away, setAway] = useState(false);
+  const [layout, setLayout] = useState(0);
   const attempted = useRef(0);
   const latest = timeline.messages.at(-1)?.seq ?? 0;
+  function position() {
+    if (!follow.current) return;
+    if (history && targetY.current !== undefined)
+      list.current?.scrollTo({ y: targetY.current, animated: false });
+    else list.current?.scrollToEnd({ animated: false });
+    setLayout((value) => value + 1);
+  }
+  // 同高消息滚动替换时，内容总高度可能不变。
+  useLayoutEffect(position, [latest]);
   useEffect(() => {
     if (
       history ||
@@ -278,31 +258,46 @@ export function Room({
       latest === attempted.current
     )
       return;
-    attempted.current = latest;
-    void client.act(room.id, { type: "read", seq: latest }).catch(() => {
-      attempted.current = 0;
+    // 滚动指令发出不代表已经到达。只有末条底边实际进入聊天视口才推进已读。
+    let stale = false;
+    const frame = requestAnimationFrame(() => {
+      viewport.current?.measureInWindow((_x, top, _w, height) => {
+        if (stale || height <= 0) return;
+        last.current?.measureInWindow((_x, y, _w, h) => {
+          if (stale || !follow.current || h <= 0 || y + h <= top || y + h > top + height + 1)
+            return;
+          attempted.current = latest;
+          void client.act(room.id, { type: "read", seq: latest }).catch(() => {
+            if (attempted.current === latest) attempted.current = 0;
+          });
+        });
+      });
     });
-  }, [history, room, canAct, client, connected, latest, away]);
+    return () => {
+      stale = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [history, room.id, room.unread, canAct, client, connected, latest, away, layout]);
   function scroll({
     nativeEvent: { contentOffset, layoutMeasurement, contentSize },
   }: NativeSyntheticEvent<NativeScrollEvent>) {
-    bottom.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 55;
-    setAway(!bottom.current);
+    const atEnd = contentSize.height - contentOffset.y - layoutMeasurement.height < 3;
+    follow.current = atEnd;
+    setAway(!atEnd);
+    if (atEnd && attempted.current !== latest) setLayout((value) => value + 1);
   }
   return (
     <>
-      <FlatList
-        ref={list}
-        style={grow}
-        contentContainerStyle={page}
-        data={timeline.messages}
-        onScroll={scroll}
-        scrollEventThrottle={100}
-        onContentSizeChange={() => {
-          if (bottom.current) list.current?.scrollToEnd({ animated: false });
-        }}
-        ListHeaderComponent={
-          timeline.hasEarlier ? (
+      <View style={grow} ref={viewport} collapsable={false} onLayout={position}>
+        <ScrollView
+          ref={list}
+          style={grow}
+          contentContainerStyle={page}
+          onScroll={scroll}
+          scrollEventThrottle={32}
+          onContentSizeChange={position}
+        >
+          {timeline.hasEarlier ? (
             <Button
               compact
               quiet
@@ -311,84 +306,104 @@ export function Room({
                 go({ type: "room", room: room.id, before: timeline.messages[0]?.seq }, true)
               }
             />
-          ) : undefined
-        }
-        ListEmptyComponent={
-          timeline.missing ? (
-            <Empty icon="chat" title="原消息已撤回或清理" />
-          ) : (
-            <Empty
-              icon="chat"
-              title="还没有消息"
-              hint={canAct ? "选择一个 Agent，发出第一个任务。" : undefined}
-            />
-          )
-        }
-        renderItem={({ item: m }) => {
-          const job = room.tasks.find((t) => t.question?.id === m.id);
-          const mine = m.senderId === room.memberId;
-          const highlighted = history && !timeline.missing && m.seq === latest;
-          return (
-            <View style={{ gap: 8 }}>
-              <View style={row}>
-                {!mine && <Avatar name={m.senderName} />}
-                <Label bold style={grow} lines={1}>
-                  {mine ? "我" : m.senderName}
-                </Label>
-                {highlighted ? (
-                  <Badge text={"#" + m.seq} />
-                ) : (
-                  <Label color={p.muted} size={12}>
-                    {relative(m.createdAt)}
-                  </Label>
-                )}
-              </View>
+          ) : null}
+          {!timeline.messages.length &&
+            (timeline.missing ? (
+              <Empty icon="chat" title="原消息已撤回或清理" />
+            ) : (
+              <Empty
+                icon="chat"
+                title="还没有消息"
+                hint={canAct ? "选择一个 Agent，发出第一个任务。" : undefined}
+              />
+            ))}
+          {timeline.messages.map((m) => {
+            const job = m.withdrawn ? undefined : room.tasks.find((t) => t.question?.id === m.id);
+            const mine = m.senderId === room.memberId;
+            const highlighted = history && !timeline.missing && m.seq === latest;
+            return (
               <View
-                style={{
-                  padding: 13,
-                  gap: 9,
-                  backgroundColor: mine ? p.tint : p.surface,
-                  borderRadius: 15,
-                  borderWidth: highlighted ? 1 : 0,
-                  borderColor: p.active,
-                }}
+                key={m.id}
+                ref={m.seq === latest ? last : undefined}
+                collapsable={false}
+                onLayout={
+                  m.seq === latest
+                    ? (event) => {
+                        targetY.current = event.nativeEvent.layout.y;
+                        position();
+                      }
+                    : undefined
+                }
+                style={{ gap: 8 }}
               >
-                {m.deletedAt ? (
-                  <Label color={p.muted}>消息已撤回</Label>
-                ) : (
-                  <>
-                    {!!m.content && (
-                      <Label size={16} selectable>
-                        {job?.question?.content ?? m.content}
-                      </Label>
-                    )}
-                    {job && (
-                      <Button
-                        compact
-                        label={canAct ? "回答问题" : "查看问题"}
-                        onPress={() => go(taskPage(job))}
-                      />
-                    )}
-                    {m.attachments?.map((file) => (
-                      <FileRow
-                        key={file.id}
-                        go={go}
-                        file={{
-                          ...file,
-                          roomId: room.id,
-                          messageId: m.id,
-                          createdAt: m.createdAt,
-                          senderName: m.senderName,
-                        }}
-                      />
-                    ))}
-                  </>
-                )}
+                <View style={row}>
+                  {!mine && <Avatar name={m.senderName} />}
+                  <Label bold style={grow} lines={1}>
+                    {mine ? "我" : m.senderName}
+                  </Label>
+                  {highlighted ? (
+                    <Badge text={"#" + m.seq} />
+                  ) : (
+                    <Label color={p.muted} size={12}>
+                      {relative(m.createdAt)}
+                    </Label>
+                  )}
+                </View>
+                <View
+                  style={{
+                    padding: 13,
+                    gap: 9,
+                    backgroundColor: mine ? p.tint : p.surface,
+                    borderRadius: 15,
+                    borderWidth: highlighted ? 1 : 0,
+                    borderColor: p.active,
+                  }}
+                >
+                  {m.deletedAt ? (
+                    <Label color={p.muted}>消息已撤回</Label>
+                  ) : (
+                    <>
+                      {m.withdrawn && (
+                        <View style={{ gap: 5 }}>
+                          <Badge text="已收回" tone="warn" />
+                          <Label color={p.muted} selectable>
+                            {m.withdrawn.reason}
+                          </Label>
+                        </View>
+                      )}
+                      {!!m.content && (
+                        <Label size={16} selectable>
+                          {job?.question?.content ?? m.content}
+                        </Label>
+                      )}
+                      {job && (
+                        <Button
+                          compact
+                          label={canAct ? "回答问题" : "查看问题"}
+                          onPress={() => go(taskPage(job))}
+                        />
+                      )}
+                      {m.attachments?.map((file) => (
+                        <FileRow
+                          key={file.id}
+                          go={go}
+                          file={{
+                            ...file,
+                            roomId: room.id,
+                            messageId: m.id,
+                            createdAt: m.createdAt,
+                            senderName: m.senderName,
+                          }}
+                        />
+                      ))}
+                    </>
+                  )}
+                </View>
               </View>
-            </View>
-          );
-        }}
-      />
+            );
+          })}
+        </ScrollView>
+      </View>
       {history ? (
         <Footer>
           <Button
@@ -404,7 +419,10 @@ export function Room({
               compact
               quiet
               label="跳到最新消息"
-              onPress={() => list.current?.scrollToEnd({ animated: false })}
+              onPress={() => {
+                follow.current = true;
+                position();
+              }}
             />
           )}
           {canAct ? (

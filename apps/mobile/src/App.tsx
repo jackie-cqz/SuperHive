@@ -10,12 +10,14 @@ import {
   BackHandler,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import { ApiError, createClient, syncPath, type Session } from "./client";
+import { ApiError, createClient, roomTitle, syncPath, type Session } from "./client";
 import { restore, save } from "./session";
 import { useSync } from "./use-sync";
 import { Pair } from "./Pair";
 import { Files, Rooms, Task, Inbox, type Actions, type Screen, type Navigate } from "./screens";
-import { Room, type Draft } from "./Room";
+import { randomUUID } from "expo-crypto";
+import { createDrafts } from "./drafts";
+import { Room } from "./Room";
 import { Preview } from "./Preview";
 import { Brand, Button, Empty, Icon, Label, Tap, Tool, grow, page, row, usePalette } from "./ui";
 
@@ -27,7 +29,7 @@ const tabs = [
 ] as const;
 function Connected({ session, clear }: { session: Session; clear: (notice: string) => void }) {
   const client = useMemo(() => createClient(session), [session]);
-  const [drafts] = useState(() => new Map<string, Draft>());
+  const [drafts] = useState(() => createDrafts(randomUUID));
   const expired = useCallback(() => clear("登录已失效，请重新配对。"), [clear]);
   const [stack, setStack] = useState<Screen[]>([{ type: "inbox" }]);
   const [confirm, setConfirm] = useState(false);
@@ -82,7 +84,12 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
     disabled: busy || !connected || !sync.ready,
     perform: sync.perform,
   };
-  const header = screen.type === "preview" ? "产物预览" : room ? "# " + room.name : "房间";
+  const header =
+    screen.type === "preview"
+      ? "产物预览"
+      : room && data
+        ? "# " + roomTitle(room, data.rooms)
+        : "房间";
   const host = session.origin.slice(8);
   async function signOut() {
     const ok = await sync.perform(async () => {
@@ -147,7 +154,7 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
           </Label>
           {data?.rooms.map((r) => (
             <View style={row} key={r.id}>
-              <Label style={grow}># {r.name}</Label>
+              <Label style={grow}># {roomTitle(r, data.rooms)}</Label>
               <Label color={p.muted}>{r.username}</Label>
             </View>
           ))}
@@ -189,7 +196,13 @@ function Connected({ session, clear }: { session: Session; clear: (notice: strin
       ) : screen.type === "preview" && data.rooms.some((r) => r.id === screen.file.roomId) ? (
         <Preview key={screen.file.id} file={screen.file} actions={actions} />
       ) : screen.type === "task" && task && room ? (
-        <Task key={task.id} room={room} job={task} actions={actions} canAct={data.canAct} />
+        <Task
+          key={task.id + ":" + task.attempts}
+          room={room}
+          job={task}
+          actions={actions}
+          canAct={data.canAct}
+        />
       ) : screen.type === "room" && room && data.timeline?.roomId === room.id ? (
         <Room
           drafts={drafts}

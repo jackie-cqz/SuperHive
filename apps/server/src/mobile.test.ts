@@ -247,42 +247,75 @@ describe("mobile pairing", () => {
     expect((await device.action({ ...stop, attempts: job.attempts + 1 })).statusCode).toBe(409);
     expect((await device.action(stop)).statusCode).toBe(200);
   });
+  async function ask(choices: boolean) {
+    const { base, join, alice, pair } = await setup();
+    const bot = await join("helper", "agent");
+    const { sync, action } = await pair(true);
+    const send = {
+      type: "message.send",
+      clientMessageId: randomUUID(),
+      content: "@helper 帮我确认",
+    };
+    const first = await action(send);
+    expect(first.statusCode).toBe(200);
+    expect((await action(send)).json()).toEqual(first.json());
+    const event = await bot.next((e) => e.type === "agent.mentioned");
+    if (event.type !== "agent.mentioned") throw Error("missing mention");
+    bot.send({ type: "invocation.report", messageId: event.message.id, status: "running" });
+    await alice.next((e) => e.type === "invocation.updated" && e.invocation.status === "running");
+    const client = new Client({ name: "mobile-test", version: "1" });
+    const transport = new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
+      requestInit: {
+        headers: {
+          Authorization: "Bearer test-token",
+          "X-Hive-Room": "general",
+          "X-Hive-Agent-Name": "helper",
+        },
+      },
+    });
+    await client.connect(transport as unknown as Transport);
+    cleanup.push(() => client.close());
+    await client.callTool({
+      name: "hive_ask_human",
+      arguments: { question: "可以继续吗？", ...(choices ? { options: ["可以", "稍等"] } : {}) },
+    });
+    const question = (await sync()).rooms[0]?.tasks[0]?.question;
+    expect(question).toMatchObject({ content: "可以继续吗？", context: send.content });
+
+    return { sync, action, bot, client, question };
+  }
+  it.each([true, false])(
+    "marks withdrawn questions and drops stale instructions, choices=%s",
+    async (choices) => {
+      const { client, question, action, sync } = await ask(choices);
+      const questionMessageId = question!.id;
+      const reason = "已经在电脑上处理";
+      const result = await client.callTool({
+        name: "hive_question_withdraw",
+        arguments: { questionMessageId, reason },
+      });
+      expect(result.isError).not.toBe(true);
+      const data = await sync("?room=general");
+      const message = data.timeline?.messages.find((m) => m.id === questionMessageId);
+      expect(message?.withdrawn?.reason).toBe(reason);
+      expect(message?.content).toBe(choices ? "可以继续吗？\nA. 可以\nB. 稍等" : "可以继续吗？");
+      expect(data.rooms[0]?.tasks.some((item) => item.question?.id === questionMessageId)).toBe(
+        false,
+      );
+      const late = await action({
+        type: "question.answer",
+        questionMessageId,
+        clientMessageId: randomUUID(),
+        selected: [],
+        other: "继续",
+      });
+      expect(late.statusCode).toBe(409);
+    },
+  );
   it.each([true, false])(
     "dispatches and resumes the original question only once, choices=%s",
     async (choices) => {
-      const { base, join, alice, pair } = await setup();
-      const bot = await join("helper", "agent");
-      const { sync, action } = await pair(true);
-      const send = {
-        type: "message.send",
-        clientMessageId: randomUUID(),
-        content: "@helper 帮我确认",
-      };
-      const first = await action(send);
-      expect(first.statusCode).toBe(200);
-      expect((await action(send)).json()).toEqual(first.json());
-      const event = await bot.next((e) => e.type === "agent.mentioned");
-      if (event.type !== "agent.mentioned") throw Error("missing mention");
-      bot.send({ type: "invocation.report", messageId: event.message.id, status: "running" });
-      await alice.next((e) => e.type === "invocation.updated" && e.invocation.status === "running");
-      const client = new Client({ name: "mobile-test", version: "1" });
-      const transport = new StreamableHTTPClientTransport(new URL(base + "/mcp"), {
-        requestInit: {
-          headers: {
-            Authorization: "Bearer test-token",
-            "X-Hive-Room": "general",
-            "X-Hive-Agent-Name": "helper",
-          },
-        },
-      });
-      await client.connect(transport as unknown as Transport);
-      cleanup.push(() => client.close());
-      await client.callTool({
-        name: "hive_ask_human",
-        arguments: { question: "可以继续吗？", ...(choices ? { options: ["可以", "稍等"] } : {}) },
-      });
-      const question = (await sync()).rooms[0]?.tasks[0]?.question;
-      expect(question).toMatchObject({ content: "可以继续吗？", context: send.content });
+      const { sync, action, bot, question } = await ask(choices);
       const answer = {
         type: "question.answer",
         clientMessageId: randomUUID(),

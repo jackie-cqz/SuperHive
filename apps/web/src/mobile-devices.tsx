@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MobileAccess, MobilePairCode } from "@superhive/protocol/mobile";
 import { Button } from "./button";
 import { Checkbox } from "./checkbox";
 import { copyTextToClipboard } from "./clipboard";
 import { confirmAction } from "./confirm-dialog";
 import { Disclosure } from "./disclosure";
+import { returnFocus } from "./focus-return";
 import { t } from "./i18n";
 import type { LocalAgentsState } from "./local-agents";
 import { Select } from "./select";
@@ -29,31 +30,58 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
   const [data, setData] = useState<MobileAccess>();
   const [grants, setGrants] = useState<MobileAccess["choices"]>([]);
   const [canAct, setCanAct] = useState(false);
-  const [pair, setPair] = useState<MobilePairCode>();
+  const [pair, setPair] = useState<MobilePairCode & { canAct: boolean }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
   const [copied, setCopied] = useState(false);
   const generation = useRef(0);
   const current = useRef<string | undefined>(undefined);
-  const reload = useCallback(async () => {
-    const request = ++generation.current;
-    try {
-      const result = await mobileDevices();
-      if (request !== generation.current) return;
-      setError(false);
-      setData(result);
-      if (current.current && !result.pending.includes(current.current)) {
-        current.current = undefined;
-        setPair(undefined);
+  const panel = useRef<HTMLDivElement>(null);
+  const permission = useRef<HTMLInputElement>(null);
+  const generate = useRef<HTMLButtonElement>(null);
+  const cancelCode = useRef<HTMLButtonElement>(null);
+  const focusAfter = useRef<"rooms" | "form" | "code" | null>(null);
+  useLayoutEffect(() => {
+    const to = focusAfter.current;
+    if (!to || busy) return;
+    focusAfter.current = null;
+    // 原控件消失才补回焦点，异步刷新不能把用户从别处拉回来。
+    if (document.activeElement !== document.body) return;
+    const rooms = panel.current?.querySelector<HTMLElement>('[role="combobox"]');
+    const form = generate.current && !generate.current.disabled ? generate.current : rooms;
+    returnFocus(
+      (to === "rooms" ? rooms : to === "code" ? cancelCode.current : form) ??
+        permission.current ??
+        cancelCode.current ??
+        panel.current?.closest("details")?.querySelector("summary"),
+    );
+  }, [busy, data, pair, grants]);
+  const reload = useCallback(
+    async (disconnected?: string) => {
+      const request = ++generation.current;
+      try {
+        const result = await mobileDevices();
+        if (request !== generation.current) return;
+        setError(false);
+        setData(result);
+        if (disconnected && !result.devices.some((device) => device.id === disconnected))
+          focusAfter.current = "form";
+        if (current.current && !result.pending.includes(current.current)) {
+          current.current = undefined;
+          focusAfter.current = "form";
+          setPair(undefined);
+        }
+      } catch {
+        if (request === generation.current) setError(true);
       }
-    } catch {
-      if (request === generation.current) setError(true);
-    }
-  }, [mobileDevices]);
+    },
+    [mobileDevices],
+  );
   const cancel = useCallback(() => {
     const id = current.current;
     current.current = undefined;
     if (id) void revokeMobile(id, true).catch(() => setError(true));
+    focusAfter.current = "form";
     setPair(undefined);
   }, [revokeMobile]);
   const mounted = useRef(true);
@@ -89,8 +117,12 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
       }
       generation.current++;
       current.current = code.id;
-      setPair(code);
+      focusAfter.current = "code";
+      // 本次配对码的权限已经固定。下一台设备须重新明确授权，取消或过期也一样。
+      setPair({ ...code, canAct });
+      setCanAct(false);
     } catch {
+      focusAfter.current = "form";
       setError(true);
     } finally {
       setBusy(false);
@@ -99,7 +131,7 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
   const available =
     data?.choices.filter((choice) => !grants.some((g) => g.roomId === choice.roomId)) ?? [];
   return (
-    <div className="mobile-access-body">
+    <div ref={panel} className="mobile-access-body">
       {data && (
         <>
           {pair ? (
@@ -109,7 +141,8 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                 <p>{t("用 SuperHive App 扫码，5 分钟内仅限一次。")}</p>
                 <p>{new URL(pair.code).origin}</p>
                 <p>
-                  {canAct ? t("可派活和回答") : t("只读")} · {grants.map((c) => c.name).join(", ")}
+                  {pair.canAct ? t("可派活和回答") : t("只读")} ·{" "}
+                  {grants.map((c) => c.name + " (#" + c.roomId + ")").join(", ")}
                 </p>
                 <div className="owner-pair-actions">
                   <Button
@@ -123,7 +156,7 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                   >
                     {copied ? t("已复制") : t("复制配对码")}
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={cancel}>
+                  <Button ref={cancelCode} size="sm" variant="ghost" onClick={cancel}>
                     {t("取消配对")}
                   </Button>
                 </div>
@@ -144,13 +177,18 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                     <li key={choice.memberId}>
                       <span>
                         <strong>{choice.name}</strong>
-                        <small>{choice.username}</small>
+                        <small>
+                          {choice.username} · #{choice.roomId}
+                        </small>
                       </span>
                       <Button
                         size="sm"
                         disabled={busy}
                         variant="ghost"
-                        onClick={() => setGrants(grants.filter((g) => g !== choice))}
+                        onClick={() => {
+                          focusAfter.current = "rooms";
+                          setGrants(grants.filter((g) => g !== choice));
+                        }}
                       >
                         {t("移除")}
                       </Button>
@@ -170,12 +208,16 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                   }))}
                   onChange={(value) => {
                     const choice = available.find((c) => c.memberId === value);
-                    if (choice) setGrants([...grants, choice]);
+                    if (choice) {
+                      focusAfter.current = "rooms";
+                      setGrants([...grants, choice]);
+                    }
                   }}
                 />
               )}
               <label>
                 <Checkbox
+                  ref={permission}
                   checked={canAct}
                   disabled={busy}
                   onChange={(e) => setCanAct(e.target.checked)}
@@ -191,6 +233,7 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                 <Tooltip content={grants.length ? undefined : t("先添加房间和署名")}>
                   <Button
                     size="sm"
+                    ref={generate}
                     variant="primary"
                     disabled={!grants.length}
                     loading={busy}
@@ -227,7 +270,10 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
                           danger: true,
                         })
                       ) {
-                        await revokeMobile(device.id).then(reload, () => setError(true));
+                        await revokeMobile(device.id).then(
+                          () => reload(device.id),
+                          () => setError(true),
+                        );
                       }
                     }}
                   >
@@ -242,7 +288,7 @@ function Pairing({ local: { mobileDevices, pairMobile, revokeMobile } }: Props) 
       {error ? (
         <p className="settings-note error" role="alert">
           {t("手机配对操作失败。")}{" "}
-          <Button variant="link" size="sm" onClick={reload}>
+          <Button variant="link" size="sm" onClick={() => void reload()}>
             {t("刷新")}
           </Button>
         </p>

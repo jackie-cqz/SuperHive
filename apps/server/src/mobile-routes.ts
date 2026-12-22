@@ -60,6 +60,26 @@ function roomMessage(db: HiveDatabase, roomId: string, id: string | undefined) {
   return message && message.roomId === roomId && !message.deletedAt ? message : undefined;
 }
 
+function questionPrompt(message: ChatMessage) {
+  const prompt = message.text?.key === "question.ask" ? message.text.params?.question : undefined;
+  return typeof prompt === "string" ? prompt : undefined;
+}
+
+function timelineMessage(message: ChatMessage) {
+  const result = mobileMessageSchema.parse(message);
+  if (message.kind !== "question" || message.deletedAt || message.approval) return result;
+  // 操作由当前任务状态决定。历史消息里保留题目和选项，去掉只适用于等待回答时的提示。
+  const prompt = questionPrompt(message);
+  if (prompt !== undefined) {
+    const choices = message.question?.options.map((option) => option.key + ". " + option.label);
+    result.content = [prompt, ...(choices ?? [])].join("\n");
+  } else if (message.withdrawn) {
+    // 旧消息只有带操作提示的渲染正文，收回后只显示状态和原因。
+    result.content = "";
+  }
+  return result;
+}
+
 function collectTasks(services: Services, roomId: string): MobileTask[] {
   const { db } = services;
   const jobs = db.listInvocations(roomId, 40);
@@ -88,9 +108,7 @@ function collectTasks(services: Services, roomId: string): MobileTask[] {
     if (status === "waiting_human") {
       const message = roomMessage(db, roomId, job.questionMessageId);
       if (!message || services.waiting(message)?.id !== job.id) continue;
-      const prompt =
-        message.text?.key === "question.ask" ? message.text.params?.question : undefined;
-      const content = typeof prompt === "string" ? prompt : message.content;
+      const content = questionPrompt(message) ?? message.content;
       const context = roomMessage(db, roomId, messageId)?.content ?? "";
       tasks.push({
         ...base,
@@ -128,7 +146,7 @@ function timeline(db: HiveDatabase, roomId: string, query: z.infer<typeof syncQu
   return {
     roomId,
     hasEarlier: messages.length > 40,
-    messages: messages.slice(-40).map((m) => mobileMessageSchema.parse(m)),
+    messages: messages.slice(-40).map(timelineMessage),
   };
 }
 

@@ -52,6 +52,7 @@ export const mobileMessageSchema = chatMessageSchema.pick({
   attachments: true,
   kind: true,
   deletedAt: true,
+  withdrawn: true,
   replyToMessageId: true,
 });
 const mobileQuestionSchema = mobileMessageSchema.extend({
