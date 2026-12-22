@@ -4248,5 +4248,6 @@
   "断开这台手机？": "Disconnect this phone?",
   "再次连接需要重新扫码。": "Scan again to reconnect.",
   "手机配对操作失败。": "Phone pairing failed.",
+  "配对码可能已过期，暂时无法确认设备状态。": "The code may have expired. Device status is unavailable.",
   "有效期至 {0}": "Expires {0}"
 }

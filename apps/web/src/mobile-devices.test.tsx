@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { MobileAccess } from "@superhive/protocol/mobile";
 import { MobileDevicesPanel } from "./mobile-devices";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 function panel(enabled = true, count = 17) {
   const choices = Array.from({ length: count }, (_, i) => ({
     roomId: "room" + i,
@@ -11,14 +15,14 @@ function panel(enabled = true, count = 17) {
     username: "Alex",
     memberId: "member" + i,
   }));
-  const access = {
+  const access: MobileAccess = {
     origin: enabled ? "https://example.org" : null,
     choices,
-    pending: [] as string[],
+    pending: [],
     devices: [],
   };
   const local = {
-    mobileDevices: vi.fn(async () => access),
+    mobileDevices: vi.fn<(signal?: AbortSignal) => Promise<MobileAccess>>(async () => access),
     pairMobile: vi.fn(async () => ({
       id: "temporary",
       expiresAt: new Date(Date.now() + 300000).toISOString(),
@@ -44,7 +48,146 @@ function holdCancellation(local: ReturnType<typeof panel>["local"]) {
   return () => fail();
 }
 
+async function startPairing() {
+  const state = panel(true, 2);
+  fireEvent.click(await screen.findByLabelText("添加房间和署名"));
+  fireEvent.click(await screen.findByRole("option", { name: /room0/ }));
+  vi.useFakeTimers();
+  await act(async () => {
+    fireEvent.click(screen.getByText("生成手机配对码"));
+  });
+  const device = {
+    id: "temporary",
+    name: "Studio phone",
+    rooms: ["room0"],
+    canAct: false,
+    expiresAt: "2030-01-01T00:00:00Z",
+  };
+  const cancel = () =>
+    act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "取消配对" }));
+    });
+  return { ...state, cancel, redeemed: { ...state.access, devices: [device] } };
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
 describe("手机配对", () => {
+  it.each([3100, 4500])(
+    "accepts a redeemed code after a failed cancel and a %i ms poll",
+    async (ms) => {
+      const { local, cancel, redeemed } = await startPairing();
+      local.revokeMobile.mockRejectedValueOnce(Error("offline"));
+      await cancel();
+      expect(screen.getByRole("alert")).toBeTruthy();
+      local.mobileDevices.mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        return redeemed;
+      });
+      await advance(3000 + ms);
+      expect(screen.queryByAltText("手机配对码")).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText(/Studio phone/)).toBeTruthy();
+      expect(local.mobileDevices).toHaveBeenCalledTimes(2);
+      expect(local.revokeMobile).toHaveBeenCalledOnce();
+    },
+  );
+  it("accepts expiry even when every poll takes longer than the interval", async () => {
+    const { local, access } = await startPairing();
+    const expires = Date.now() + 300000;
+    local.mobileDevices.mockImplementation(async () => {
+      const pending = Date.now() < expires ? ["temporary"] : [];
+      await new Promise((resolve) => setTimeout(resolve, 4500));
+      return { ...access, pending };
+    });
+    await advance(290000);
+    expect(screen.getByAltText("手机配对码")).toBeTruthy();
+    await advance(25000);
+    expect(screen.queryByAltText("手机配对码")).toBeNull();
+    expect(screen.getByText("生成手机配对码")).toBeTruthy();
+    expect(local.revokeMobile).not.toHaveBeenCalled();
+  });
+  it.each([false, true])("shows a phone paired before cancellation, retry=%s", async (retry) => {
+    const { local, cancel, redeemed } = await startPairing();
+    if (retry) {
+      local.revokeMobile.mockRejectedValueOnce(Error("offline"));
+      await cancel();
+    }
+    local.mobileDevices.mockResolvedValue(redeemed);
+    await cancel();
+    expect(screen.getByText(/Studio phone/)).toBeTruthy();
+    expect(screen.queryByAltText("手机配对码")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(local.revokeMobile).toHaveBeenLastCalledWith("temporary", true);
+    expect(local.mobileDevices).toHaveBeenCalledTimes(2);
+  });
+  it("aborts a hung poll and accepts a later refresh", async () => {
+    const { local, redeemed } = await startPairing();
+    local.mobileDevices
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(redeemed);
+    await advance(3000);
+    const signal = local.mobileDevices.mock.calls[1]?.[0];
+    await advance(14999);
+    expect(local.mobileDevices).toHaveBeenCalledTimes(2);
+    expect(signal?.aborted).toBe(false);
+    await advance(1);
+    expect(signal?.aborted).toBe(true);
+    await advance(3000);
+    expect(screen.getByText(/Studio phone/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+  it("stops offering an overdue code while offline without deciding whether it was redeemed", async () => {
+    const { local, redeemed } = await startPairing();
+    local.mobileDevices.mockRejectedValue(Error("offline"));
+    await advance(299999);
+    expect(screen.getByAltText("手机配对码")).toBeTruthy();
+    await advance(1);
+    expect(screen.queryByAltText("手机配对码")).toBeNull();
+    expect(screen.queryByText("复制配对码")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("配对码可能已过期");
+    expect(screen.getByText("取消配对")).toBeTruthy();
+    local.mobileDevices.mockResolvedValue(redeemed);
+    await act(async () => {
+      fireEvent.click(screen.getByText("刷新"));
+    });
+    expect(screen.getByText(/Studio phone/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(local.revokeMobile).not.toHaveBeenCalled();
+  });
+  it("discards a stale poll on cancellation, and aborts the next one on close", async () => {
+    const { local, cancel, view, redeemed, access } = await startPairing();
+    let resolve!: (result: MobileAccess) => void;
+    local.mobileDevices
+      .mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            resolve = done;
+          }),
+      )
+      .mockResolvedValue(redeemed);
+    await advance(3000);
+    await cancel();
+    expect(local.mobileDevices.mock.calls[1]?.[0]?.aborted).toBe(true);
+    await act(async () => {
+      resolve({ ...access, pending: ["temporary"] });
+    });
+    expect(screen.getByText(/Studio phone/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByText("生成手机配对码"));
+    });
+    local.mobileDevices.mockImplementationOnce(() => new Promise(() => {}));
+    await advance(3000);
+    const signal = local.mobileDevices.mock.calls.at(-1)?.[0];
+    view.unmount();
+    expect(signal?.aborted).toBe(true);
+    await advance(30000);
+    expect(local.mobileDevices).toHaveBeenCalledTimes(4);
+  });
   it("requires a configured HTTPS origin", async () => {
     const { local } = panel(false);
     await screen.findByText(/请先保存手机可访问的/);

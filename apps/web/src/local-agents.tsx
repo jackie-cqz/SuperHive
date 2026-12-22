@@ -373,7 +373,7 @@ export type LocalAgentsState = {
   /** 房主在其他设备上的登录 */
   ownerDevices(): Promise<OwnerDevice[]>;
   revokeOwnerDevice(id: string): Promise<void>;
-  mobileDevices(): Promise<MobileAccess>;
+  mobileDevices(signal?: AbortSignal): Promise<MobileAccess>;
   pairMobile(input: MobilePair): Promise<MobilePairCode>;
   revokeMobile(id: string, pendingOnly?: boolean): Promise<void>;
   /** origin：链接用哪个网页地址；不传用当前页面的（开在 localhost 上时 Server 换成它公布的地址） */
@@ -1354,7 +1354,8 @@ export function useLocalAgents(
   );
 
   const mobileDevices = useCallback(
-    async () => (await request("/api/local/mobile-devices")).json() as Promise<MobileAccess>,
+    async (signal?: AbortSignal) =>
+      (await request("/api/local/mobile-devices", { signal })).json() as Promise<MobileAccess>,
     [request],
   );
   const pairMobile = useCallback(
