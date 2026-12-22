@@ -1391,6 +1391,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   // 断线后的最后一份读数仅在内存里保留，按成员 ID 区分，同名跨房间或换服务不能继承。
+  // 旧进程的连接可能在换配置后才发出最后一帧或断开，不能再更新新来源的余额与会话。
+  const retiredProfiles = new WeakSet<Connection>();
   const lastQuotas = new Map<
     string,
     Pick<Participant, "roomId" | "provider" | "quota"> & { requestId?: string }
@@ -1453,7 +1455,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         send(target.socket, { type: "agent.quota.refresh", requestId }),
       )
       .catch(() => undefined);
-    if (!connections.has(target) || target.participant?.id !== member.id) return;
+    if (
+      !connections.has(target) ||
+      retiredProfiles.has(target) ||
+      target.participant?.id !== member.id
+    )
+      return;
     // 普通上报先到时优先用它，不能被旧的手动查询覆盖。
     if (target.quota === previous && result?.quota) {
       target.quota = result.quota;
@@ -1637,7 +1644,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     onlineByName.delete(key);
     worktreeRuntimeAgents.delete(participant.id);
     if (shuttingDown) return;
-    if (connection.quota) {
+    if (connection.quota && !retiredProfiles.has(connection)) {
       lastQuotas.delete(participant.id);
       lastQuotas.set(participant.id, {
         roomId: participant.roomId,
@@ -1902,6 +1909,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     app.addHook("onClose", async () => clearTimeout(warmup));
   }
 
+  const runtimeProfiles =
+    options.runtimeCredentials && !sandbox
+      ? new RuntimeProfileStore({
+          db: database.connection(),
+          box: secretBox,
+          credentials: options.runtimeCredentials,
+          ...(options.runtimeProfileOptions ?? {}),
+        })
+      : undefined;
+
   const localAgents =
     options.localAgents && !sandbox
       ? new LocalAgentSupervisor({
@@ -1920,6 +1937,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               }
             : {}),
           ...options.localAgents,
+          ...(runtimeProfiles ? { runtimeProfiles } : {}),
+          onProfileChanged: (name) => {
+            for (const connection of connections) {
+              const agent = connection.participant;
+              if (
+                agent?.type !== "agent" ||
+                agent.username !== name ||
+                connection.principal?.kind !== "admin"
+              )
+                continue;
+              retiredProfiles.add(connection);
+              delete connection.quota;
+              delete connection.quotaRefresh;
+              delete connection.quotaRequestId;
+            }
+            for (const member of database.participantsNamed(name)) {
+              lastQuotas.delete(member.id);
+              agentSessions.delete(member.id);
+            }
+          },
           database,
           joinToken,
           isAgentOnline: (name) => onlineAnywhere(name, true),
@@ -2778,12 +2815,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     ...(options.runtimeCredentials && !sandbox
       ? {
           runtimeCredentials: options.runtimeCredentials,
-          runtimeProfiles: new RuntimeProfileStore({
-            db: database.connection(),
-            box: secretBox,
-            credentials: options.runtimeCredentials,
-            ...(options.runtimeProfileOptions ?? {}),
-          }),
+          ...(runtimeProfiles ? { runtimeProfiles } : {}),
           mcpHealth: {
             read: () => database.getSetting("mcpHealth"),
             write: (value: string) => database.setSetting("mcpHealth", value),
@@ -12707,6 +12739,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return;
       }
       if (event.type === "agent.quota") {
+        if (retiredProfiles.has(connection)) return;
         if (participant.type !== "agent" || connection.principal?.kind !== "admin") return;
         connection.quota = event.quota;
         delete connection.quotaRequestId;
@@ -12737,6 +12770,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return;
       }
       if (event.type === "agent.session") {
+        if (retiredProfiles.has(connection)) return;
         // 只认房主自己的 Agent（joinToken 接入）：访客带入的 Agent 不能冒充本机 Agent 上报，
         // 否则房主点「在终端打开」时会 cd 进它给的目录（那里的配置、钩子可以跑任意代码）
         if (participant.type === "agent" && !guest) {

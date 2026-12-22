@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LocalAgent } from "@superhive/protocol";
 import { LocalLaunch, type LocalAgentsState } from "./local-agents";
+import type { LaunchMemory } from "./local-launch";
 
 function makeLocal() {
-  const create = vi.fn(async () => ({ id: "a1" }) as LocalAgent);
+  const create = vi.fn(async () => ({ id: "a1", name: "rd-claude" }) as LocalAgent);
   const local = {
     enabled: true,
     mode: "local",
@@ -100,12 +101,99 @@ describe("LocalLaunch 默认名建议", () => {
 });
 
 describe("LocalLaunch 一次接入多个", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
 
-  it("按数量依次启动，名字从第一个往后自增并跳过房间里已有的", async () => {
+  it("切换、对比和返回编辑时只展示当前成员的字段，保留不同的设置", () => {
+    const { local, create } = makeLocal();
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+        identity={{ roomId: "build", ownerName: "rd", value: "审查", onChange: vi.fn() }}
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    const field = (name: string) => screen.getByRole("textbox", { name }) as HTMLInputElement;
+    expect(screen.queryByRole("button", { name: "对比" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    const input = field("Agent 名称");
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "beta" } });
+    fireEvent.change(field("身份"), { target: { value: "写文档" } });
+    const alpha = screen.getByRole("button", { name: /^alpha/ });
+    const beta = screen.getByRole("button", { name: /^beta/ });
+    fireEvent.click(alpha);
+    expect(field("Agent 名称").value).toBe("alpha");
+    expect(field("身份").value).toBe("审查");
+    expect(alpha.getAttribute("aria-expanded")).toBe("true");
+    expect(beta.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "对比" }));
+    expect(screen.queryByRole("textbox", { name: "Agent 名称" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(field("Agent 名称").value).toBe("alpha");
+    fireEvent.click(alpha);
+    expect(screen.queryByRole("textbox", { name: "Agent 名称" })).toBeNull();
+    fireEvent.click(beta);
+    expect(field("身份").value).toBe("写文档");
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(["alpha2", "alpha3"])(
+    "对比时退回上一步，再次编辑仍选中 %s，改名只提交到该成员",
+    async (target) => {
+      const { local, create } = makeLocal();
+      let next = 0;
+      create.mockImplementation(
+        async () => ({ id: `a${++next}`, name: `agent${next}` }) as LocalAgent,
+      );
+      const memory: { current: LaunchMemory | null } = { current: null };
+      const page = (
+        <LocalLaunch
+          memory={memory}
+          local={local}
+          provider="claude"
+          access="read-only"
+          defaultName="alpha"
+          providerLabel="Claude Code"
+        >
+          {null}
+        </LocalLaunch>
+      );
+      const view = render(page);
+      const add = screen.getByRole("button", { name: "添加同类 Agent" });
+      fireEvent.click(add);
+      fireEvent.click(add);
+      if (target === "alpha2") fireEvent.click(screen.getByRole("button", { name: /^alpha2/ }));
+      fireEvent.click(screen.getByRole("button", { name: "对比" }));
+      view.unmount();
+
+      render(page);
+      expect(screen.queryByRole("textbox", { name: "Agent 名称" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+      const field = screen.getByRole("textbox", { name: "Agent 名称" });
+      expect(field).toHaveProperty("value", target);
+      fireEvent.change(field, { target: { value: "renamed" } });
+      fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×3/ }));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
+      expect(create.mock.calls).toMatchObject(
+        ["alpha", "alpha2", "alpha3"].map((name) => [{ name: name === target ? "renamed" : name }]),
+      );
+    },
+  );
+
+  it("逐项添加后依次启动，名字从第一个往后自增并跳过房间里已有的", async () => {
     let next = 0;
     const { local, create } = makeLocal();
-    create.mockImplementation(async () => ({ id: `a${++next}` }) as LocalAgent);
+    create.mockImplementation(
+      async () => ({ id: `a${++next}`, name: `agent${next}` }) as LocalAgent,
+    );
     render(
       <LocalLaunch
         local={local}
@@ -119,18 +207,20 @@ describe("LocalLaunch 一次接入多个", () => {
         <span />
       </LocalLaunch>,
     );
-    // 步进器：点两次「+」到 3，方向键也能调，到上限后「+」不可点
-    fireEvent.click(screen.getByRole("button", { name: "增加" }));
-    fireEvent.click(screen.getByRole("button", { name: "增加" }));
-    const spin = screen.getByRole("spinbutton", { name: "一次接入几个" });
-    expect(spin.getAttribute("aria-valuenow")).toBe("3");
-    expect(screen.getByText("这批 Agent 共用，仅本房间")).toBeTruthy();
-    fireEvent.keyDown(spin, { key: "End" });
-    expect(spin.getAttribute("aria-valuenow")).toBe("5");
-    expect((screen.getByRole("button", { name: "增加" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.keyDown(spin, { key: "ArrowDown" });
-    fireEvent.keyDown(spin, { key: "ArrowDown" });
-    expect(screen.getByText("将依次启动：rd-claude、rd-claude3、rd-claude4")).toBeTruthy();
+    const add = screen.getByRole("button", { name: "添加同类 Agent" });
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    fireEvent.click(add);
+    expect(document.activeElement).toHaveProperty("value", "rd-claude3");
+    fireEvent.click(add);
+    expect(document.activeElement).toHaveProperty("value", "rd-claude4");
+    fireEvent.click(add);
+    fireEvent.click(add);
+    expect(add).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "移除 rd-claude6" }));
+    fireEvent.click(screen.getByRole("button", { name: "移除 rd-claude5" }));
+    expect(
+      screen.getAllByLabelText("Agent 名称").map((el) => (el as HTMLInputElement).value),
+    ).toEqual(["rd-claude", "rd-claude3", "rd-claude4"]);
     fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×3/ }));
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3));
     expect(
@@ -142,6 +232,442 @@ describe("LocalLaunch 一次接入多个", () => {
       ]);
     }
   });
+
+  it("previews models only on demand in the directory used to launch", async () => {
+    const { local } = makeLocal();
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/work/project" },
+    })) as unknown as LocalAgentsState["directories"];
+    local.launchModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [{ id: "project-model" }],
+      efforts: [],
+    }));
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="workspace"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+      >
+        <span />
+      </LocalLaunch>,
+    );
+    await screen.findByText("project");
+    expect(local.launchModels).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    await screen.findByRole("option", { name: "project-model" });
+    expect(local.launchModels).toHaveBeenCalledWith("claude", undefined, "/work/project");
+  });
+
+  it.each([
+    ["claude", "default", "directory"],
+    ["claude", "cli", "duplicate"],
+    ["claude", "default", "read-only"],
+    ["codex", "cli", "directory"],
+    ["codex", "cli", "read-only"],
+  ] as const)(
+    "clears a project model on %s / %s / %s before submitting",
+    async (provider, profileId, change) => {
+      const { local, create } = makeLocal();
+      local.directories = vi.fn(async () => ({
+        defaults: { launch: "/work/alpha" },
+      })) as unknown as LocalAgentsState["directories"];
+      local.runtimeProfiles = vi.fn(async () => ({
+        profiles: { provider: "claude", hiveDefault: "cli", profiles: [] },
+      })) as unknown as LocalAgentsState["runtimeProfiles"];
+      local.launchModels = vi.fn(async (_provider, _profile, cwd) => ({
+        source: "runtime" as const,
+        models: [{ id: (cwd?.split("/").at(-1) ?? "terminal") + "-only" }],
+        efforts: [],
+      }));
+      create.mockResolvedValueOnce({ id: "a0", name: "first" } as LocalAgent);
+      render(
+        <LocalLaunch
+          local={local}
+          provider={provider}
+          access="workspace"
+          defaultName="tester"
+          providerLabel={provider}
+        >
+          <span />
+        </LocalLaunch>,
+      );
+      await screen.findByText("/work/alpha");
+      const field = (name: string) => screen.getAllByRole("combobox", { name }).at(-1)!;
+      if (provider === "claude" && profileId === "cli") {
+        fireEvent.click(field("使用配置"));
+        fireEvent.click(await screen.findByRole("option", { name: /^终端配置/ }));
+      }
+      fireEvent.click(field("模型"));
+      fireEvent.click(await screen.findByRole("option", { name: "alpha-only" }));
+      fireEvent.click(field("权限"));
+      fireEvent.click(screen.getByRole("option", { name: /^完全访问/ }));
+      if (change === "duplicate")
+        fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+      expect(field("模型").textContent).toBe("alpha-only");
+      if (change === "read-only") {
+        fireEvent.click(field("权限"));
+        fireEvent.click(screen.getByRole("option", { name: /^只读/ }));
+      } else {
+        fireEvent.click(screen.getAllByRole("button", { name: "手动输入路径" }).at(-1)!);
+        const input = screen.getByRole("textbox", { name: "工作目录" });
+        fireEvent.change(input, { target: { value: "/work/alpha " } });
+        expect(field("模型").textContent).toBe("alpha-only");
+        fireEvent.change(input, { target: { value: "/work/beta" } });
+      }
+      expect(field("模型").textContent).toBe("运行时默认");
+      fireEvent.click(field("模型"));
+      await screen.findByRole("option", {
+        name: change === "read-only" ? "terminal-only" : "beta-only",
+      });
+      expect(screen.queryByRole("option", { name: "alpha-only" })).toBeNull();
+      // 直接收起列表启动，不能依靠用户再点一次默认来清理旧选择。
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "过滤模型" }), { key: "Escape" });
+      expect(screen.queryByRole("listbox")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /在本机启动/ }));
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(change === "duplicate" ? 2 : 1));
+      if (change === "duplicate") {
+        expect(create.mock.calls[0]).toMatchObject([
+          { cwd: "/work/alpha", model: "alpha-only", profileId: "cli" },
+        ]);
+      }
+      const [request] = create.mock.calls.at(-1)! as unknown as [Record<string, unknown>];
+      expect(request).not.toHaveProperty("model");
+      if (change === "read-only") expect(request).not.toHaveProperty("cwd");
+      else expect(request.cwd).toBe("/work/beta");
+    },
+  );
+
+  it("keeps an independent profile's model across projects and clears a changed default even on a collapsed row", async () => {
+    const { local, create } = makeLocal();
+    const memory: { current: LaunchMemory | null } = { current: null };
+    let hiveDefault = "cli";
+    local.runtimeProfiles = vi.fn(async () => ({
+      profiles: { provider: "claude", hiveDefault, profiles: [] },
+    })) as unknown as LocalAgentsState["runtimeProfiles"];
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/work/alpha" },
+    })) as unknown as LocalAgentsState["directories"];
+    local.launchModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [{ id: "alpha-only" }, { id: "sonnet" }],
+      efforts: [],
+    }));
+    const open = () =>
+      render(
+        <LocalLaunch
+          memory={memory}
+          local={local}
+          provider="claude"
+          access="workspace"
+          defaultName="first"
+          providerLabel="Claude Code"
+        >
+          {null}
+        </LocalLaunch>,
+      );
+    const view = open();
+    const field = (name: string) => screen.getAllByRole("combobox", { name }).at(-1)!;
+    await screen.findByText("/work/alpha");
+    fireEvent.click(field("模型"));
+    fireEvent.click(await screen.findByRole("option", { name: "alpha-only" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    fireEvent.click(field("使用配置"));
+    fireEvent.click(screen.getByRole("option", { name: "官方订阅" }));
+    fireEvent.click(field("模型"));
+    fireEvent.click(await screen.findByRole("option", { name: "sonnet" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "手动输入路径" }).at(-1)!);
+    fireEvent.change(screen.getByRole("textbox", { name: "工作目录" }), {
+      target: { value: "/work/beta" },
+    });
+    expect(field("模型").textContent?.toLowerCase()).toBe("sonnet");
+    view.unmount();
+    hiveDefault = "official";
+    open();
+    await screen.findAllByText("跟随默认（官方订阅）");
+    await vi.waitFor(() => expect(screen.queryByText("alpha-only")).toBeNull());
+    create.mockResolvedValueOnce({ id: "first", name: "first" } as LocalAgent);
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[0]).toEqual([
+      {
+        provider: "claude",
+        name: "first",
+        profileId: "default",
+        access: "workspace",
+        cwd: "/work/alpha",
+      },
+    ]);
+    expect(create.mock.calls[1]).toMatchObject([
+      { profileId: "official", model: "sonnet", cwd: "/work/beta" },
+    ]);
+  });
+
+  it.each(["workspace", "read-only"] as const)(
+    "配置迟到时保留配置行及正在编辑的身份（%s）",
+    async (access) => {
+      const { local } = makeLocal();
+      local.directories = vi.fn(async () => ({
+        defaults: { launch: "/work/alpha" },
+      })) as unknown as LocalAgentsState["directories"];
+      let loaded!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+      local.runtimeProfiles = vi.fn(async () => {
+        await pending;
+        return { profiles: { provider: "claude", hiveDefault: "official", profiles: [] } };
+      }) as unknown as LocalAgentsState["runtimeProfiles"];
+      render(
+        <LocalLaunch
+          local={local}
+          provider="claude"
+          access={access}
+          defaultName="alpha"
+          providerLabel="Claude Code"
+          identity={{ roomId: "build", ownerName: "rd", value: "", onChange: vi.fn() }}
+        >
+          {null}
+        </LocalLaunch>,
+      );
+      const field = screen.getByRole("combobox", { name: "使用配置" });
+      expect(field).toHaveProperty("disabled", true);
+      expect(field.textContent).toContain("加载中");
+      const model = screen.getByRole("combobox", { name: "模型" });
+      expect(model).toHaveProperty("disabled", true);
+      const identity = screen.getByRole("textbox", { name: "身份" });
+      identity.focus();
+      fireEvent.change(identity, { target: { value: "QA team 3" } });
+      loaded();
+      await vi.waitFor(() => expect(field).toHaveProperty("disabled", false));
+      expect(screen.getByRole("combobox", { name: "使用配置" })).toBe(field);
+      expect(screen.getByRole("combobox", { name: "模型" })).toBe(model);
+      expect(model).toHaveProperty("disabled", false);
+      expect(field.textContent).toContain("官方订阅");
+      expect(document.activeElement).toBe(identity);
+      expect(identity).toHaveProperty("value", "QA team 3");
+    },
+  );
+
+  it("切换项目后忽略先前的模型列表，即使再次回到同一项目", async () => {
+    const { local } = makeLocal();
+    local.directories = vi.fn(async () => ({
+      defaults: { launch: "/work/alpha" },
+    })) as unknown as LocalAgentsState["directories"];
+    let resolveFirst!: () => void;
+    const first = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    local.launchModels = vi
+      .fn<LocalAgentsState["launchModels"]>()
+      .mockImplementationOnce(async () => {
+        await first;
+        return { source: "runtime", models: [{ id: "stale" }], efforts: [] };
+      })
+      .mockResolvedValue({ source: "runtime", models: [{ id: "current" }], efforts: [] });
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="workspace"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+      >
+        {null}
+      </LocalLaunch>,
+    );
+    await screen.findByText("/work/alpha");
+    const models = () => screen.getByRole("combobox", { name: "模型" });
+    fireEvent.click(models());
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "过滤模型" }), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "手动输入路径" }));
+    const path = screen.getByRole("textbox", { name: "工作目录" });
+    fireEvent.change(path, { target: { value: "/work/beta" } });
+    fireEvent.change(path, { target: { value: "/work/alpha" } });
+    fireEvent.click(models());
+    await screen.findByRole("option", { name: "current" });
+    await act(async () => resolveFirst());
+    expect(screen.queryByRole("option", { name: "stale" })).toBeNull();
+    expect(screen.getByRole("option", { name: "current" })).toBeTruthy();
+  });
+
+  it("keeps settings on undo, rejects duplicates, and retries only unsent agents", async () => {
+    const { local, create } = makeLocal();
+    local.runtimeProfiles = vi.fn(async () => ({
+      profiles: { provider: "claude", hiveDefault: "cli", profiles: [] },
+    })) as unknown as LocalAgentsState["runtimeProfiles"];
+    create
+      .mockResolvedValueOnce({ id: "a1", name: "alpha" } as LocalAgent)
+      .mockRejectedValueOnce(new Error("second failed"))
+      .mockResolvedValueOnce({ id: "a2", name: "beta" } as LocalAgent);
+    const onLaunched = vi.fn();
+    render(
+      <LocalLaunch
+        local={local}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+        identity={{ roomId: "build", ownerName: "rd", value: "review", onChange: vi.fn() }}
+        onLaunched={onLaunched}
+      >
+        <span />
+      </LocalLaunch>,
+    );
+    await screen.findByRole("combobox", { name: "使用配置" });
+    fireEvent.click(screen.getByRole("button", { name: "添加同类 Agent" }));
+    const second = screen.getAllByLabelText("Agent 名称")[1]!;
+    fireEvent.change(second, { target: { value: "ALPHA" } });
+    expect(screen.getByRole("button", { name: /在本机启动/ })).toHaveProperty("disabled", true);
+    fireEvent.change(second, { target: { value: "beta" } });
+    fireEvent.click(screen.getAllByRole("combobox", { name: "使用配置" }).at(-1)!);
+    fireEvent.click(await screen.findByRole("option", { name: /官方订阅/ }));
+    fireEvent.change(document.querySelectorAll("textarea")[1]!, { target: { value: "test" } });
+    fireEvent.click(screen.getByRole("button", { name: "移除 beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(document.querySelectorAll("textarea")[1]?.value).toBe("test");
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×2/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe("second failed");
+    expect(onLaunched).not.toHaveBeenCalled();
+    expect(nameField().value).toBe("beta");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await vi.waitFor(() => expect(onLaunched).toHaveBeenCalledOnce());
+    expect(create.mock.calls).toMatchObject([
+      [{ name: "alpha", profileId: "default", roomIdentity: { identity: "review" } }],
+      [{ name: "beta", profileId: "official", roomIdentity: { identity: "test" } }],
+      [{ name: "beta", profileId: "official", roomIdentity: { identity: "test" } }],
+    ]);
+  });
+
+  async function failSecondLaunch() {
+    const { local, create } = makeLocal();
+    const memory: { current: LaunchMemory | null } = { current: null };
+    const first = { id: "1", name: "alpha", status: "starting" } as LocalAgent;
+    create.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error("second failed"));
+    const page = (agents: LocalAgent[] = []) => (
+      <LocalLaunch
+        memory={memory}
+        local={{ ...local, agents }}
+        provider="claude"
+        access="read-only"
+        defaultName="alpha"
+        providerLabel="Claude Code"
+      >
+        {null}
+      </LocalLaunch>
+    );
+    const view = render(page());
+    const add = screen.getByRole("button", { name: "添加同类 Agent" });
+    fireEvent.click(add);
+    fireEvent.click(add);
+    fireEvent.click(screen.getByRole("button", { name: /在本机启动 ×3/ }));
+    expect((await screen.findByRole("alert")).textContent).toBe("second failed");
+    expect(document.activeElement).toBe(screen.getAllByLabelText("Agent 名称")[0]);
+    view.unmount();
+    return { create, page, first };
+  }
+
+  it("对比后可从失败项重试，已创建的成员不可编辑，也不会再次提交", async () => {
+    const { create, page, first } = await failSecondLaunch();
+    create
+      .mockResolvedValueOnce({ id: "2", name: "alpha2" } as LocalAgent)
+      .mockResolvedValueOnce({ id: "3", name: "alpha3" } as LocalAgent);
+    render(page());
+    expect(screen.queryByRole("button", { name: /^alpha(\s|$)/ })).toBeNull();
+    expect(screen.getByText("接入失败")).toBeTruthy();
+    expect(screen.getByText("待启动")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "对比" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(screen.getByRole("alert").textContent).toBe("second failed");
+    fireEvent.click(screen.getByRole("button", { name: "重试剩余 2 个" }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(4));
+    expect(create.mock.calls.slice(2)).not.toContainEqual([
+      expect.objectContaining({ name: first.name }),
+    ]);
+    expect(create.mock.calls[2]).toEqual(create.mock.calls[1]);
+  });
+
+  it("keeps the failed row's message across steps until that row is edited or retried", async () => {
+    const { create, page } = await failSecondLaunch();
+    create.mockRejectedValueOnce(new Error("retry failed"));
+    const restored = render(page());
+    expect(screen.getByRole("alert").textContent).toBe("second failed");
+    const [failed, other] = screen.getAllByLabelText("Agent 名称");
+    expect(document.activeElement).not.toBe(failed);
+    fireEvent.change(other!, { target: { value: "third" } });
+    expect(screen.getByRole("alert").textContent).toBe("second failed");
+    fireEvent.click(screen.getByRole("button", { name: /重试剩余 2 个/ }));
+    expect(screen.queryByText("second failed")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toBe("retry failed");
+    expect(create.mock.calls[2]).toEqual(create.mock.calls[1]);
+    fireEvent.change(failed!, { target: { value: "second" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    restored.unmount();
+    render(page());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each(["scroll", "pending scroll", "wheel", "edit"])(
+    "keeps a restored error visible through status and profile changes until %s",
+    async (interaction) => {
+      const { first, page } = await failSecondLaunch();
+      const resize = new Map<Element, () => void>();
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(private callback: () => void) {}
+          observe(target: Element) {
+            resize.set(target, this.callback);
+          }
+          disconnect() {
+            for (const [target, callback] of resize)
+              if (callback === this.callback) resize.delete(target);
+          }
+        },
+      );
+      const restored = render(page());
+      const alert = screen.getByRole("alert");
+      const list = alert.closest<HTMLElement>(".local-launch")!;
+      const results = list.querySelector(".launch-roster")!;
+      const form = list.querySelector("form")!;
+      const focus = document.activeElement;
+      let top = 340;
+      vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 375, 419));
+      vi.spyOn(alert, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, top - list.scrollTop, 350, 36),
+      );
+      expect(resize.has(results)).toBe(true);
+      resize.get(results)?.();
+      expect(list.scrollTop).toBe(0);
+      top += 98;
+      restored.rerender(page([{ ...first, status: "running" }]));
+      expect(alert.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+      expect(alert.getBoundingClientRect().bottom).toBeLessThanOrEqual(419);
+      fireEvent.scroll(list); // our own adjustment must not cancel the next one
+      top += 22;
+      resize.get(form)?.();
+      expect(alert.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+      expect(alert.getBoundingClientRect().bottom).toBeLessThanOrEqual(419);
+      expect(document.activeElement).toBe(focus);
+
+      if (interaction === "scroll" || interaction === "pending scroll") {
+        list.scrollTop = 5;
+        if (interaction === "scroll") fireEvent.scroll(list);
+      } else if (interaction === "wheel") fireEvent.wheel(list);
+      else
+        fireEvent.input(screen.getAllByLabelText("Agent 名称")[1]!, { target: { value: "third" } });
+      const position = list.scrollTop;
+      top += 100;
+      resize.get(results)?.();
+      restored.rerender(page([first]));
+      expect(list.scrollTop).toBe(position);
+      expect(screen.getByRole("alert").textContent).toBe("second failed");
+      restored.unmount();
+      expect(resize.has(results)).toBe(false);
+    },
+  );
 
   it.each(["", "已有身份"])("留空或没改过不覆盖旧设置 %s", async (value) => {
     const { local, create } = makeLocal();

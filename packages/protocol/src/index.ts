@@ -2613,9 +2613,24 @@ export const localAgentNameSchema = z
   .max(32)
   .regex(/^[\p{L}\p{N}_.-]+$/u);
 
+/** 本机 Claude 的来源。cli 留给旧成员和明确跟随终端的人，default 只跟随 Hive。 */
+export const runtimeProfileIdSchema = z.union([
+  z.literal("cli"),
+  z.literal("official"),
+  z.string().uuid(),
+]);
+export const agentProfileIdSchema = z.union([z.literal("default"), runtimeProfileIdSchema]);
+export const launchModelsRequestSchema = z.object({
+  cwd: z.string().trim().min(1).max(4096).optional(),
+  provider: localAgentProviderSchema,
+  profileId: agentProfileIdSchema.optional(),
+  refresh: z.boolean().optional(),
+});
+
 export const createLocalAgentRequestSchema = z.object({
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
+  profileId: agentProfileIdSchema.optional(),
   access: localAgentAccessSchema,
   /** 只改发起接入的房间。重新接入时省略即保留，显式空串恢复默认。 */
   roomIdentity: updateAgentIdentityRequestSchema.extend({ roomId: roomIdSchema }).optional(),
@@ -2628,6 +2643,9 @@ export const createLocalAgentRequestSchema = z.object({
 });
 
 export const localAgentSchema = z.object({
+  profileId: agentProfileIdSchema.optional(),
+  resolvedProfileId: runtimeProfileIdSchema.optional(),
+  profilePendingRestart: z.boolean().optional(),
   id: z.string().uuid(),
   provider: localAgentProviderSchema,
   name: z.string(),
@@ -2704,6 +2722,7 @@ export const localAgentAutoUpdateSchema = z.object({ enabled: z.boolean() });
 
 export const updateLocalAgentSettingsRequestSchema = z
   .object({
+    profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
     autoSteer: z.boolean().optional(),
     /** 这个 Agent 用的模型；null 或空串表示用运行时自己的默认。下一轮生效，不用重启 */
@@ -2723,6 +2742,7 @@ export const updateLocalAgentSettingsRequestSchema = z
   })
   .refine(
     (value) =>
+      value.profileId !== undefined ||
       value.access !== undefined ||
       value.cwd !== undefined ||
       value.mcpDisabled !== undefined ||
@@ -3146,7 +3166,9 @@ export type UpdateRuntimeCredentialsRequest = z.infer<typeof updateRuntimeCreden
  * （Claude Code、Codex 用账号登录，不配地址和 key），一键切换。存的 key 在 Server 数据库里加密，
  * 列表只给打码后的值；切换时只改 CLI 自己的配置（先备份、原子替换），生效规则同运行时地址与密钥。
  */
+const claudeAuthSchema = z.enum(["auto", "api-key", "bearer"]);
 export const runtimeProfileSchema = z.object({
+  claudeAuth: claudeAuthSchema.optional(),
   id: z.string(),
   name: z.string(),
   baseUrl: z.string().nullable(),
@@ -3172,6 +3194,7 @@ export const ccSwitchProviderSchema = z.object({
   imported: z.boolean(),
 });
 export const runtimeProfilesSchema = z.object({
+  hiveDefault: runtimeProfileIdSchema.optional(),
   provider: runtimeCredentialProviderSchema,
   profiles: z.array(runtimeProfileSchema),
   /** 官方订阅（账号登录）：只有 Claude Code、Codex 有 */
@@ -3206,6 +3229,7 @@ const profileNameSchema = z.string().trim().min(1).max(60);
 export const createRuntimeProfileRequestSchema = z.union([
   z.object({
     name: profileNameSchema,
+    claudeAuth: claudeAuthSchema.optional(),
     baseUrl: runtimeBaseUrlSchema,
     apiKey: runtimeApiKeySchema,
   }),
@@ -3215,6 +3239,7 @@ export const createRuntimeProfileRequestSchema = z.union([
 export const updateRuntimeProfileRequestSchema = z
   .object({
     name: profileNameSchema.optional(),
+    claudeAuth: claudeAuthSchema.optional(),
     baseUrl: runtimeBaseUrlSchema.optional(),
     apiKey: runtimeApiKeySchema.optional(),
   })

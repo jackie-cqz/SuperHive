@@ -67,6 +67,7 @@ const result = (next: RuntimeProfiles, extra: Partial<RuntimeProfilesResult> = {
 
 function api(initial = profiles()) {
   return {
+    setHiveDefault: vi.fn(async (hiveDefault: string) => result(profiles({ hiveDefault }))),
     runtimeProfiles: vi.fn(async () => result(initial)),
     createRuntimeProfile: vi.fn(async () => result(initial)),
     updateRuntimeProfile: vi.fn(async () => result(initial)),
@@ -104,6 +105,54 @@ const confirm = (name: string) =>
   });
 
 describe("ProfilesSection", () => {
+  it("saves the Hive gateway header without touching the CLI", async () => {
+    const { client } = renderSection(api(profiles({ hiveDefault: "cli" })));
+    fireEvent.click(await screen.findByRole("button", { name: "添加" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Corporate" } });
+    fireEvent.change(screen.getByLabelText("接口地址（base URL）"), {
+      target: { value: "https://company.example" },
+    });
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sample-key" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Hive 鉴权方式" }));
+    fireEvent.click(await screen.findByRole("option", { name: /x-api-key/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    });
+    expect(client.createRuntimeProfile).toHaveBeenCalledWith(
+      "claude",
+      expect.objectContaining({ claudeAuth: "api-key" }),
+    );
+    expect(client.switchRuntimeProfile).not.toHaveBeenCalled();
+  });
+
+  it("shows a rejected switch at the default picker and preserves its value", async () => {
+    const client = api(profiles({ hiveDefault: "cli" }));
+    client.setHiveDefault.mockRejectedValueOnce(new Error("请检查 rd-claude 的项目设置"));
+    renderSection(client);
+    const picker = await screen.findByRole("combobox", { name: "Hive 默认配置" });
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /opus-gw/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "设为默认" }));
+    const error = await screen.findByRole("alert");
+    expect(error.closest(".runtime-hive-default")?.contains(picker)).toBe(true);
+    expect(error.textContent).toContain("rd-claude");
+    expect(picker.textContent).toContain("终端配置");
+  });
+
+  it("confirms the Hive default without changing the terminal", async () => {
+    const { client } = renderSection(api(profiles({ hiveDefault: "cli" })));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Hive 默认配置" }));
+    fireEvent.click(await screen.findByRole("option", { name: /opus-gw/ }));
+    await screen.findByRole("alertdialog", { name: "将「opus-gw」设为 Hive 默认配置？" });
+    expect(client.setHiveDefault).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "设为默认" }));
+    });
+    expect(client.setHiveDefault).toHaveBeenCalledWith("p2");
+    expect(client.switchRuntimeProfile).not.toHaveBeenCalled();
+    expect((await screen.findByText("Hive 默认")).closest("li")?.textContent).toContain("opus-gw");
+  });
+
   it("lists the official subscription and saved profiles with masked keys only", async () => {
     renderSection();
     await screen.findByText("Kimi");

@@ -89,6 +89,7 @@ import {
   guestMemberMenuItems,
   type GuestMemberAction,
 } from "./guest-member-dialog";
+import { independentSession } from "./agent-profile";
 import { AgentSettingsDialog, SettingsGlyph } from "./agent-settings-dialog";
 import { RemoteAgentSettingsDialog } from "./remote-agent-settings-dialog";
 import { RetryModelDialog } from "./model-picker";
@@ -461,7 +462,7 @@ export function App({
   const [agentAccess, setAgentAccess] = useState<AgentAccessMode>("full");
   // 第一步先让人选 Agent，选了才能下一步（不默认替人选一个）
   const [agentProviderChosen, setAgentProviderChosen] = useState(false);
-  // 真的启动了或复制了命令才显示「完成」，免得第 3 步点了「完成」却什么也没发生
+  // 真的启动了或复制了命令才显示「完成」，免得点了「完成」却什么也没发生
   const [agentConnected, setAgentConnected] = useState(false);
   const [agentStep, setAgentStep] = useState<AgentSetupStep>(1);
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>();
@@ -1320,6 +1321,7 @@ export function App({
 
   const goToAgentStep = useCallback((step: AgentSetupStep) => {
     setAgentStep(step);
+    setAgentConnected(false);
     setCopiedCommand(undefined);
     setCopyError(undefined);
     window.requestAnimationFrame(() => agentStepHeadingRef.current?.focus());
@@ -1338,11 +1340,6 @@ export function App({
 
     const handleDialogKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        closeAgentDialog();
-        return;
-      }
       if (event.key !== "Tab") return;
 
       const focusable = agentDialogRef.current?.querySelectorAll<HTMLElement>(
@@ -1362,7 +1359,7 @@ export function App({
 
     window.addEventListener("keydown", handleDialogKeyDown);
     return () => window.removeEventListener("keydown", handleDialogKeyDown);
-  }, [agentDialogOpen, closeAgentDialog]);
+  }, [agentDialogOpen]);
 
   const closeRoomDialog = useCallback(() => {
     setRoomDialog(undefined);
@@ -3161,6 +3158,9 @@ export function App({
                   "separator" as const,
                   {
                     label: local.mode === "device" ? t("复制会话命令") : t("在终端打开会话"),
+                    ...(independentSession(agent)
+                      ? { disabled: true, hint: t("终端使用本机配置，无法接续独立配置的会话。") }
+                      : {}),
                     onSelect: () => void openAgentTerminal(agent),
                   },
                   ...(live

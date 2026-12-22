@@ -37,6 +37,7 @@ export const EXACT = {
 };
 
 export const TEXT = {
+  公司网关: "Company gateway",
   // 人和 Agent 简介
   荣顶: "Rong",
   周屿: "Zhou",

@@ -69,6 +69,54 @@ describe("AgentSettingsDialog", () => {
     setLocalePreference("zh-CN");
   });
 
+  it("blocks a signed-out subscription through both options and drops the previous model after a profile switch", async () => {
+    const local = {
+      mcpServers: async () => listed,
+      updateSettings: vi.fn(async () => agent),
+      act: async () => undefined,
+      canManage: true,
+      logs: async () => [],
+      remove: async () => undefined,
+      rename: async (_id: string, name: string) => ({ ...agent, name }),
+      models: async () => modelList,
+      runtimeProfiles: async () => ({
+        profiles: {
+          provider: "claude",
+          hiveDefault: "official",
+          official: { login: "no" },
+          profiles: [],
+        },
+      }),
+    } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+    const renderAgent = (props: Partial<LocalAgent>) => (
+      <AgentSettingsDialog agent={{ ...agent, ...props }} local={local} onClose={vi.fn()} />
+    );
+    const view = render(
+      renderAgent({ profileId: "cli", resolvedProfileId: "cli", model: "company-only" }),
+    );
+    const select = await screen.findByRole("combobox", { name: "使用配置" });
+    await screen.findByDisplayValue("company-only");
+    fireEvent.click(select);
+    const options = await screen.findAllByRole("option", { name: /官方订阅/ });
+    expect(options).toHaveLength(2);
+    for (const option of options) {
+      expect(option.getAttribute("aria-disabled")).toBe("true");
+      expect(option.textContent).toContain("未登录");
+      fireEvent.click(option);
+    }
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(local.updateSettings).not.toHaveBeenCalled();
+    fireEvent.keyDown(select, { key: "Escape" });
+    view.rerender(
+      renderAgent({ profileId: "default", resolvedProfileId: "official", model: null }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "模型" }).textContent).toContain("运行时默认"),
+    );
+    expect(screen.queryByDisplayValue("company-only")).toBeNull();
+    expect((await screen.findByRole("alert")).textContent).toContain("登录官方订阅");
+  });
+
   it("picks an avatar from the popover next to the name, shows what auto would use, and rolls back a failed save", async () => {
     const user = userEvent.setup();
     const glm = {

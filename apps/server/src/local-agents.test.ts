@@ -12,6 +12,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { failureClass } from "@superhive/protocol";
 import { buildApp, type BuildAppOptions } from "./app.js";
+import { SecretBox } from "./im/secret-box.js";
+import { RuntimeCredentialStore } from "./runtime-credentials.js";
+import { RuntimeProfileStore } from "./runtime-profiles.js";
 import { HiveDatabase } from "./database.js";
 import { Peer } from "./test-peer.js";
 import {
@@ -141,10 +144,11 @@ describe("local agent routes", () => {
       publicUrl?: string | (() => string);
       networkProxy?: BuildAppOptions["networkProxy"];
       launcherToken?: string;
+      runtimeCredentials?: RuntimeCredentialStore;
     } = {},
   ) {
     const spawner = fakeSpawner();
-    const { publicUrl, networkProxy, launcherToken, ...agentOptions } = extra;
+    const { publicUrl, networkProxy, launcherToken, runtimeCredentials, ...agentOptions } = extra;
     const app = await buildApp({
       databasePath: ":memory:",
       token: "join-token",
@@ -152,6 +156,13 @@ describe("local agent routes", () => {
       ...(publicUrl ? { publicUrl } : {}),
       ...(networkProxy !== undefined ? { networkProxy } : {}),
       ...(launcherToken ? { launcherToken } : {}),
+      ...(runtimeCredentials
+        ? {
+            runtimeCredentials,
+            openTerminal: vi.fn(async () => undefined),
+            runtimeProfileOptions: { platform: "linux" as const, keychainHas: async () => false },
+          }
+        : {}),
       localAgents: {
         cli,
         serverUrl: "http://127.0.0.1:8787",
@@ -170,6 +181,235 @@ describe("local agent routes", () => {
     const owner = { "x-hive-owner": session.ownerToken ?? "" };
     return { app, spawner, session, owner };
   }
+
+  async function profileFixture() {
+    const home = mkdtempSync(path.join(tmpdir(), "hive-routing-"));
+    const runtimeCredentials = new RuntimeCredentialStore({
+      home,
+      env: {},
+      claudeManagedSettings: path.join(home, "managed-settings.json"),
+    });
+    const listModels = vi.fn(
+      async (_provider: string, options: { cwd?: string; profileId?: string }) => ({
+        source: "runtime" as const,
+        models: [{ id: path.basename(options.cwd ?? "default") }],
+        efforts: [],
+      }),
+    );
+    const { app, owner, spawner } = await setup({
+      runtimeCredentials,
+      home: () => home,
+      listModels,
+      findStrays: async () => [],
+      settingsDir: path.join(home, "agents"),
+    });
+    const close = closeApp;
+    closeApp = async () => {
+      await close?.();
+      rmSync(home, { recursive: true, force: true });
+    };
+    const call = (url: string, method: "PUT" | "GET" | "POST", payload?: Record<string, unknown>) =>
+      app.inject({
+        url: "/api/local/" + url,
+        headers: owner,
+        method,
+        ...(payload ? { payload } : {}),
+      });
+    const profiles = "runtime-config/claude/profiles";
+    const setDefault = (profileId: string) => call(profiles + "/default", "POST", { profileId });
+    const company = (
+      await call(profiles, "POST", {
+        name: "Company",
+        baseUrl: "https://gateway.example",
+        apiKey: "example-company",
+      })
+    ).json().profiles.profiles[0].id as string;
+    const create = async (name: string, profileId: string, cwd?: string) => {
+      const count = spawner.children.length;
+      const res = await call("agents", "POST", {
+        provider: "claude",
+        name,
+        profileId,
+        access: cwd ? "workspace" : "read-only",
+        ...(cwd ? { cwd } : {}),
+        model: "company-only",
+      });
+      expect(res.statusCode).toBe(201);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(count + 1));
+      return "agents/" + String(res.json().agent.id);
+    };
+    return { home, app, spawner, listModels, call, setDefault, company, profiles, create };
+  }
+
+  it.each(["settings.json", "settings.local.json"])(
+    "rejects the entire default change on a conflict in %s",
+    async (file) => {
+      const { home, spawner, call, create, company, setDefault, profiles } = await profileFixture();
+      const folder = path.join(home, "project");
+      mkdirSync(path.join(folder, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(folder, ".claude", file),
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://project.example" } }),
+      );
+      await create("clean", "default");
+      const blocked = await create("blocked", "default", folder);
+      await create("pinned", "cli", folder);
+      const res = await setDefault(company);
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error).toContain("blocked");
+      expect(res.json().error).not.toContain("pinned");
+      expect((await call(profiles, "GET")).json().profiles.hiveDefault).toBe("cli");
+      expect(spawner.children).toHaveLength(3);
+      expect(spawner.children.every((c) => !c.signals.length)).toBe(true);
+      await call(blocked + "/stop", "POST");
+      expect((await setDefault(company)).statusCode).toBe(409);
+      await call(blocked + "/settings", "PUT", { profileId: "cli" });
+      expect((await setDefault(company)).statusCode).toBe(200);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(4));
+      expect(spawner.children[2]!.signals).toEqual([]);
+    },
+  );
+
+  it("leaves a running gateway unchanged if the replacement cannot launch", async () => {
+    const { call, profiles, company, create, spawner } = await profileFixture();
+    await create("pinned", company);
+    const bad = await call(profiles + "/" + company, "PUT", {
+      name: "Invalid",
+      baseUrl: "https://gateway.example/?unsupported",
+    });
+    expect(bad.statusCode).toBe(400);
+    expect((await call(profiles, "GET")).json().profiles.profiles[0].name).toBe("Company");
+    expect(spawner.children[0]!.signals).toEqual([]);
+    const saved = await call(profiles + "/" + company, "PUT", { claudeAuth: "api-key" });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().profiles.profiles[0].claudeAuth).toBe("api-key");
+    await vi.waitFor(() =>
+      expect(spawner.children[1]?.env.ANTHROPIC_API_KEY).toBe("example-company"),
+    );
+    expect(spawner.children[1]!.env).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+  });
+
+  it("validates direct and inherited subscription access before saving or creating an agent", async () => {
+    const { home, call, create, company, setDefault, spawner } = await profileFixture();
+    const id = await create("company", company);
+    expect((await setDefault("official")).statusCode).toBe(409);
+    const state = path.join(home, ".claude.json");
+    writeFileSync(state, JSON.stringify({ oauthAccount: {} }));
+    expect((await setDefault("official")).statusCode).toBe(200);
+    writeFileSync(state, "{}");
+    for (const profileId of ["default", "official"]) {
+      expect((await call(id + "/settings", "PUT", { profileId })).statusCode).toBe(409);
+      expect(
+        (
+          await call("agents", "POST", {
+            name: "new",
+            provider: "claude",
+            access: "read-only",
+            profileId,
+          })
+        ).statusCode,
+      ).toBe(409);
+    }
+    expect(
+      (await call("agents", "POST", { name: "new", provider: "claude", access: "read-only" }))
+        .statusCode,
+    ).toBe(409);
+    expect(spawner.children).toHaveLength(1);
+    expect(spawner.children[0]!.signals).toEqual([]);
+  });
+
+  it("uses the same project model list for a terminal preview and a created agent", async () => {
+    const { home, call, create, listModels } = await profileFixture();
+    for (const name of ["project-a", "project-b"]) {
+      const cwd = path.join(home, name);
+      mkdirSync(cwd);
+      const preview = await call("launch-models", "POST", {
+        provider: "claude",
+        profileId: "default",
+        cwd,
+      });
+      const id = await create(name, "cli", cwd);
+      expect(preview.json().models[0].id).toBe(name);
+      expect((await call(id + "/models", "GET")).json().models).toEqual(preview.json().models);
+    }
+    expect(listModels).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["default", "fixed"])(
+    "keeps the old %s session and a late disconnect out of the next profile",
+    async (binding) => {
+      const { app, spawner, call, create, company, setDefault, home } = await profileFixture();
+      await setDefault(company);
+      const id = await create("worker", binding === "default" ? "default" : company);
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const url =
+        "ws://127.0.0.1:" + String((app.server.address() as { port: number }).port) + "/ws";
+      const join = async (username: string, participantType: "human" | "agent") => {
+        const peer = await Peer.connect(url);
+        peer.send({
+          type: "participant.join",
+          username,
+          participantType,
+          roomId: "general",
+          token: "join-token",
+          ...(participantType === "agent" ? { provider: "claude" } : {}),
+        });
+        await peer.next((e) => e.type === "room.snapshot");
+        return peer;
+      };
+      const viewer = await join("viewer", "human");
+      const old = await join("worker", "agent");
+      const report = (peer: Peer, remaining: number) => {
+        peer.send({ type: "agent.session", sessionId: "sess-" + String(remaining), cwd: home });
+        peer.send({
+          type: "agent.quota",
+          quota: [{ kind: "primary", minutes: 300, remaining, at: new Date().toISOString() }],
+        });
+      };
+      const resume = async () => (await call(id + "/session?roomId=general", "GET")).json();
+      report(old, 13);
+      await viewer.next(
+        (e) => e.type === "presence.changed" && e.participant.quota?.[0]?.remaining === 13,
+      );
+      expect((await call(id + "/stop", "POST")).json().agent.status).toBe("stopped");
+      const switched =
+        binding === "default"
+          ? await setDefault("cli")
+          : await call(id + "/settings", "PUT", { profileId: "cli" });
+      expect(switched.statusCode).toBe(200);
+      expect(await resume()).toMatchObject({ available: false });
+      expect((await call(id + "/terminal", "POST", { roomId: "general" })).json().code).toBe(
+        "SESSION_UNAVAILABLE",
+      );
+      await call(id + "/start", "POST");
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(2));
+      const file = spawner.children[1]!.args.find((a) => a.startsWith("--agent-settings="))!.slice(
+        "--agent-settings=".length,
+      );
+      expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty("model");
+      report(old, 17);
+      old.socket.close();
+      const offline = await viewer.next(
+        (e) =>
+          e.type === "presence.changed" &&
+          e.participant.username === "worker" &&
+          e.participant.status === "offline",
+      );
+      expect(offline).not.toHaveProperty("participant.lastQuota");
+      expect(await resume()).toMatchObject({ available: false });
+      const fresh = await join("worker", "agent");
+      report(fresh, 42);
+      await viewer.next(
+        (e) => e.type === "presence.changed" && e.participant.quota?.[0]?.remaining === 42,
+      );
+      expect(await resume()).toMatchObject({
+        available: true,
+        command: expect.stringContaining("sess-42"),
+      });
+      fresh.socket.close();
+      viewer.socket.close();
+    },
+  );
 
   it("builds the QR link from the current network address, not the one at startup", async () => {
     // 启动时连着手机热点，之后换到了 Wi-Fi
@@ -1803,6 +2043,220 @@ describe("LocalAgentSupervisor", () => {
     });
     return { supervisor, spawner, timers, advance: (ms: number) => (now += ms) };
   }
+
+  it.each(["busy", "idle", "stopped"])(
+    "resets vendor models for both fixed and following %s agents",
+    async (phase) => {
+      const database = new HiveDatabase(":memory:");
+      const home = mkdtempSync(path.join(tmpdir(), "hive-profile-models-"));
+      try {
+        const store = new RuntimeProfileStore({
+          db: database.connection(),
+          box: new SecretBox(Buffer.alloc(32, 7)),
+          credentials: new RuntimeCredentialStore({
+            home,
+            env: {},
+            claudeManagedSettings: path.join(home, "managed.json"),
+          }),
+        });
+        const gateway = store.create("claude", {
+          name: "Work",
+          baseUrl: "https://company.example",
+          apiKey: "example-work",
+        });
+        store.setHiveDefault(gateway);
+        const busy = new Set(phase === "busy" ? ["fixed", "follow"] : []);
+        const {
+          supervisor,
+          spawner: { children },
+        } = supervisorWith(database, {
+          runtimeProfiles: store,
+          settingsDir: home,
+          findStrays: async () => [],
+          busyAgentNames: () => busy,
+        });
+        const agents = ["fixed", "follow"].map((name) =>
+          supervisor.create({
+            name,
+            provider: "claude",
+            access: "read-only",
+            profileId: name === "fixed" ? gateway : "default",
+            model: "company-only",
+          }),
+        );
+        const fileModel = (id: string) =>
+          JSON.parse(readFileSync(path.join(home, id + ".json"), "utf8")).model;
+        await vi.waitFor(() => expect(children).toHaveLength(2));
+        for (const { id } of agents) {
+          expect(fileModel(id)).toBe("company-only");
+          if (phase === "stopped") await supervisor.stop(id);
+        }
+        supervisor.updateSettings(agents[0]!.id, { profileId: "official" });
+        store.setHiveDefault("official");
+        supervisor.profilesChanged();
+        for (const { id } of agents) {
+          expect(supervisor.get(id).model).toBeNull();
+          if (phase === "busy") {
+            supervisor.updateSettings(id, { cacheTtl: "1h" });
+            expect(fileModel(id)).toBe("company-only");
+          } else if (phase === "stopped") supervisor.startAgent(id);
+        }
+        if (phase === "busy") {
+          expect(children).toHaveLength(2);
+          busy.clear();
+          await supervisor.checkUpdates();
+        }
+        await vi.waitFor(() => expect(children).toHaveLength(4));
+        for (const { id } of agents) expect(fileModel(id)).toBeUndefined();
+        for (const child of children.slice(2)) {
+          expect(child.env.HIVE_CLAUDE_PROFILE).toBe("official");
+          expect(child.args.join(" ")).not.toContain("company-only");
+        }
+        await supervisor.shutdown();
+      } finally {
+        database.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("isolates Claude profiles, defers busy switches and preserves pinned and legacy agents", async () => {
+    const database = new HiveDatabase(":memory:");
+    const home = mkdtempSync(path.join(tmpdir(), "hive-claude-dev-"));
+    try {
+      const credentials = new RuntimeCredentialStore({
+        home,
+        env: {
+          ANTHROPIC_BASE_URL: "https://terminal.example",
+          ANTHROPIC_API_KEY: "terminal",
+          CLAUDE_CODE_USE_BEDROCK: "1",
+        },
+        claudeManagedSettings: path.join(home, "managed-settings.json"),
+      });
+      const runtimeProfiles = new RuntimeProfileStore({
+        db: database.connection(),
+        credentials,
+        box: new SecretBox(Buffer.alloc(32, 7)),
+      });
+      const company = runtimeProfiles.create("claude", {
+        name: "Company",
+        baseUrl: "https://company.example",
+        apiKey: "company-key",
+      });
+      const personal = runtimeProfiles.create("claude", {
+        name: "Personal",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: "personal-key",
+      });
+      runtimeProfiles.setHiveDefault(company);
+      const busy = new Set(["follow"]);
+      const onProfileChanged = vi.fn();
+      const {
+        supervisor,
+        spawner: { spawn, children },
+      } = supervisorWith(database, {
+        runtimeProfiles,
+        onProfileChanged,
+        busyAgentNames: () => busy,
+      });
+      const create = (name: string, profileId?: string) =>
+        supervisor.create({
+          provider: "claude",
+          name,
+          access: "workspace",
+          cwd: home,
+          ...(profileId ? { profileId } : {}),
+        });
+      const follow = create("follow");
+      const fixed = create("fixed", company);
+      supervisor.updateSettings(follow.id, { model: "company-follow" });
+      supervisor.updateSettings(fixed.id, { model: "company-fixed" });
+      supervisor.updateSettings(fixed.id, { profileId: "default" });
+      supervisor.updateSettings(fixed.id, { profileId: company });
+      expect(supervisor.get(fixed.id).model).toBe("company-fixed");
+      create("account", "official");
+      create("legacy", "cli");
+      expect(follow).toMatchObject({ profileId: "default", resolvedProfileId: company });
+      expect(children[0]?.env).toMatchObject({
+        ANTHROPIC_BASE_URL: "https://company.example",
+        ANTHROPIC_AUTH_TOKEN: "company-key",
+      });
+      expect(children[2]?.env).toMatchObject({ HIVE_CLAUDE_PROFILE: "official" });
+      expect(children[2]?.env).not.toHaveProperty("ANTHROPIC_BASE_URL");
+      expect(children[3]?.env).not.toHaveProperty("HIVE_CLAUDE_PROFILE");
+      expect(spawn.mock.calls[2]?.[2].unsetEnv).toEqual(
+        expect.arrayContaining([
+          "CLAUDE_CODE_USE_BEDROCK",
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_BASE_URL",
+        ]),
+      );
+      expect(
+        JSON.stringify([children.map((c) => c.args), database.listLocalAgents()]),
+      ).not.toContain("company-key");
+      onProfileChanged.mockClear();
+      runtimeProfiles.setHiveDefault(personal);
+      supervisor.profilesChanged();
+      expect(supervisor.get(follow.id).profilePendingRestart).toBe(true);
+      expect(supervisor.get(follow.id).model).toBeNull();
+      expect(supervisor.get(fixed.id).model).toBe("company-fixed");
+      expect(children).toHaveLength(4);
+      runtimeProfiles.setHiveDefault(company);
+      supervisor.profilesChanged();
+      expect(supervisor.get(follow.id).restartWhenIdle).toBeUndefined();
+      expect(supervisor.get(follow.id).model).toBe("company-follow");
+      supervisor.updateSettings(follow.id, { access: "read-only" });
+      runtimeProfiles.setHiveDefault(personal);
+      supervisor.profilesChanged();
+      supervisor.updateSettings(follow.id, { access: "workspace" });
+      expect(supervisor.get(follow.id).restartWhenIdle).toBe(true);
+      busy.clear();
+      await supervisor.checkUpdates();
+      await vi.waitFor(() => expect(children).toHaveLength(5));
+      expect(children[4]?.env).toMatchObject({ ANTHROPIC_API_KEY: "personal-key" });
+      expect(children[4]?.args.join(" ")).not.toContain("company-follow");
+      expect(onProfileChanged.mock.calls).toEqual([["follow"]]);
+      expect(children.slice(1, 4).every((c) => !c.signals.length)).toBe(true);
+      expect(supervisor.get(follow.id).profilePendingRestart).toBeUndefined();
+      supervisor.updateSettings(fixed.id, { profileId: "official" });
+      await vi.waitFor(() => expect(children[5]?.env.HIVE_CLAUDE_PROFILE).toBe("official"));
+      expect(database.listLocalAgents().find((a) => a.name === "fixed")).toMatchObject({
+        profileId: "official",
+        launchedProfile: "official",
+        model: null,
+      });
+      expect(() => supervisor.updateSettings(fixed.id, { profileId: "missing" })).toThrow();
+      expect(supervisor.get(fixed.id).profileId).toBe("official");
+      mkdirSync(path.join(home, ".claude"));
+      writeFileSync(
+        path.join(home, ".claude", "settings.json"),
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://terminal.example" } }),
+      );
+      expect(runtimeProfiles.claudeLaunch("official", home)?.set).toMatchObject({
+        HIVE_CLAUDE_PROFILE: "official",
+      });
+      const project = path.join(home, "project");
+      mkdirSync(path.join(project, ".claude"), { recursive: true });
+      writeFileSync(
+        path.join(project, ".claude", "settings.json"),
+        JSON.stringify({ apiKeyHelper: "example" }),
+      );
+      expect(() =>
+        supervisor.create({
+          provider: "claude",
+          name: "conflict",
+          profileId: company,
+          access: "workspace",
+          cwd: project,
+        }),
+      ).toThrow();
+      expect(() => supervisor.updateSettings(follow.id, { cwd: project })).toThrow();
+      expect(database.listLocalAgents()).toHaveLength(4);
+    } finally {
+      database.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it("stores Claude's context settings so they survive a server restart", () => {
     const database = new HiveDatabase(":memory:");

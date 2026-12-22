@@ -1,22 +1,29 @@
 import { useEffect, useRef, useState } from "react";
 import type { LocalAgent, LocalAgentModelsResponse, Participant } from "@superhive/protocol";
 
+function modelSource(agent: Pick<LocalAgent, "provider" | "resolvedProfileId">) {
+  return agent.resolvedProfileId && agent.resolvedProfileId !== "cli"
+    ? agent.provider + ":" + agent.resolvedProfileId
+    : agent.provider;
+}
+
 /** 每种运行时能选的模型（服务端按运行时缓存）：用来把模型 id 换成名称、找出运行时自己的默认模型 */
 export type RuntimeModelLists = ReadonlyMap<string, LocalAgentModelsResponse>;
 
 /**
- * 本机 Agent 用到的每种运行时各拉一次模型列表（借该运行时任一 Agent 的接口，服务端按运行时缓存，
+ * 本机 Agent 用到的每种运行时和接入配置各拉一次模型列表（同配置共用，
  * 不会每个 Agent 都跑一遍 CLI）。拉不到的就没有，显示时退回模型 id。
  */
 export function useRuntimeModels(
-  agents: ReadonlyArray<Pick<LocalAgent, "id" | "provider">>,
+  agents: ReadonlyArray<Pick<LocalAgent, "id" | "provider" | "resolvedProfileId">>,
   load: ((id: string) => Promise<LocalAgentModelsResponse>) | undefined,
 ): RuntimeModelLists {
   const [lists, setLists] = useState<Map<string, LocalAgentModelsResponse>>(() => new Map());
-  // 每种运行时取第一个 Agent：provider 集合不变就不重拉
+  // 同一运行时的不同网关可能给相同 ID 定义不同的模型名称和默认值。
   const firstByProvider = new Map<string, string>();
   for (const agent of agents) {
-    if (!firstByProvider.has(agent.provider)) firstByProvider.set(agent.provider, agent.id);
+    const source = modelSource(agent);
+    if (!firstByProvider.has(source)) firstByProvider.set(source, agent.id);
   }
   const key = [...firstByProvider.keys()].sort().join(",");
   // 接口函数每次渲染可能是新的：只在运行时集合变了时重拉
@@ -67,12 +74,12 @@ export function modelDisplayName(id: string, list?: LocalAgentModelsResponse): s
  */
 export function memberModel(
   participant: Pick<Participant, "username" | "provider" | "lastModel">,
-  localAgents: ReadonlyArray<Pick<LocalAgent, "name" | "model" | "provider">>,
+  localAgents: ReadonlyArray<Pick<LocalAgent, "name" | "model" | "provider" | "resolvedProfileId">>,
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {
   const name = participant.username.toLocaleLowerCase();
   const local = localAgents.find((agent) => agent.name.toLocaleLowerCase() === name);
-  const provider = local?.provider ?? participant.provider;
+  const provider = local ? modelSource(local) : participant.provider;
   const list = provider ? lists.get(provider) : undefined;
   const id =
     participant.lastModel?.id ||

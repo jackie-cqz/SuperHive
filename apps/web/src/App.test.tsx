@@ -1079,7 +1079,7 @@ describe("App mention autocomplete", () => {
     ).toBe(true);
     await user.click(within(panel).getByRole("button", { name: "重新接入 removed" }));
     expect(screen.getByRole("dialog", { name: "重新接入 removed" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.queryByRole("button", { name: "下一步" })).toBeNull();
     const name = screen.getByRole("textbox", { name: "Agent 名称" }) as HTMLInputElement;
     expect(name.value).toBe("removed");
     expect(name.readOnly).toBe(true);
@@ -1858,7 +1858,9 @@ describe("App mention autocomplete", () => {
     const commandText = () =>
       screen.getByText((_, element) => Boolean(element?.matches(".command code"))).textContent;
     const nextStep = () => user.click(screen.getByRole("button", { name: "下一步" }));
-    const previousStep = () => user.click(screen.getByRole("button", { name: "上一步" }));
+    expect(
+      within(screen.getByRole("list", { name: "接入步骤" })).getAllByRole("listitem"),
+    ).toHaveLength(2);
 
     // 点 Agent 只是选中，不自动跳步；点「下一步」才到第 2 步，默认完全访问
     await user.click(screen.getByRole("radio", { name: /Claude Code/ }));
@@ -1868,7 +1870,6 @@ describe("App mention autocomplete", () => {
     expect(screen.getByRole("radio", { name: /^完全访问/ }).getAttribute("aria-checked")).toBe(
       "true",
     );
-    await nextStep();
     expect(document.activeElement).toBe(
       screen.getByRole("heading", { name: "复制命令，到终端运行" }),
     );
@@ -1886,26 +1887,21 @@ describe("App mention autocomplete", () => {
     expect(await navigator.clipboard.readText()).toContain("--access full --cwd .");
     expect(screen.getByRole("button", { name: "已复制到剪贴板" })).toBeTruthy();
 
-    // 选权限也只是选中，点「下一步」才到第 3 步
-    await previousStep();
+    // 最后一步直接切换权限，旧命令已经复制的状态随之清除。
     await user.click(screen.getByRole("radio", { name: /^只读/ }));
-    expect(screen.queryByRole("button", { name: "复制命令" })).toBeNull();
-    await nextStep();
+    expect(screen.queryByRole("button", { name: "完成" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "复制命令" }));
     expect(await navigator.clipboard.readText()).toContain("--access read-only");
 
-    // 换回工作区档同样只是选中
-    await previousStep();
+    // 换回工作区档时，命令立即更新。
     await user.click(screen.getByRole("radio", { name: /^工作区/ }));
     expect(screen.getByRole("radio", { name: /^工作区/ }).getAttribute("aria-checked")).toBe(
       "true",
     );
-    await nextStep();
     expect(commandText()).toContain("--access workspace --cwd .");
 
     await user.click(screen.getByRole("button", { name: "返回第 1 步：选择 Agent" }));
     await user.click(screen.getByRole("radio", { name: /GitHub Copilot/ }));
-    await nextStep();
     await nextStep();
     await user.click(screen.getByRole("button", { name: "复制命令" }));
     expect(await navigator.clipboard.readText()).toContain(
@@ -1925,7 +1921,6 @@ describe("App mention autocomplete", () => {
     // 方向键只是选中，不跳步
     expect(screen.getByRole("heading", { name: "选择要接入的 Agent" })).toBeTruthy();
     await nextStep();
-    await nextStep();
     await user.click(screen.getByRole("button", { name: "复制命令" }));
     expect(await navigator.clipboard.readText()).toContain("--provider opencode ");
     expect(await navigator.clipboard.readText()).toContain("--name Alice-opencode");
@@ -1936,14 +1931,19 @@ describe("App mention autocomplete", () => {
     await nextStep();
     await user.click(screen.getByRole("radio", { name: /^工作区/ }));
     expect(screen.getByText(/omp 不会把文件写入限制在当前目录内/)).toBeTruthy();
-    await nextStep();
     await user.click(screen.getByRole("button", { name: "复制命令" }));
     expect(await navigator.clipboard.readText()).toContain("--provider omp ");
     expect(await navigator.clipboard.readText()).toContain("--access workspace --cwd .");
 
     await user.click(screen.getByRole("button", { name: "返回第 1 步：选择 Agent" }));
-    await user.click(screen.getByRole("radio", { name: /OpenClaw/ }));
+    await user.click(screen.getByRole("radio", { name: /Hermes Agent/ }));
     await nextStep();
+    expect(screen.queryByRole("button", { name: "复制命令" })).toBeNull();
+    expect(screen.getByText(/这个运行时不支持只读限制/)).toBeTruthy();
+    await user.click(screen.getByRole("radio", { name: /^工作区/ }));
+    expect(commandText()).toContain("--access workspace --cwd .");
+    await user.click(screen.getByRole("button", { name: "上一步" }));
+    await user.click(screen.getByRole("radio", { name: /OpenClaw/ }));
     await nextStep();
     await user.click(screen.getByRole("button", { name: "复制命令" }));
     expect(await navigator.clipboard.readText()).toContain("--name Alice-openclaw");
@@ -3225,7 +3225,6 @@ describe("App mention autocomplete", () => {
 
     await user.click(screen.getByRole("button", { name: "接入 Agent" }));
     await user.click(screen.getByRole("radio", { name: /Codex/ }));
-    await user.click(screen.getByRole("button", { name: "下一步" }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     expect(
       screen.getByText((_, element) =>
@@ -5354,8 +5353,10 @@ describe("App mention autocomplete", () => {
       "true",
     );
     await user.click(screen.getByRole("button", { name: "下一步" }));
-    await user.click(screen.getByRole("radio", { name: /^只读/ }));
-    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(screen.queryByRole("button", { name: "下一步" })).toBeNull();
+    expect(screen.getByRole("list", { name: "接入步骤" }).textContent).toContain("2配置并启动");
+    await user.click(screen.getByRole("combobox", { name: "权限" }));
+    await user.click(screen.getByRole("option", { name: /^只读/ }));
     expect(screen.getByRole("heading", { name: "在本机启动" })).toBeTruthy();
     expect(screen.getByText("或复制命令，到其他终端运行")).toBeTruthy();
     expect((screen.getByRole("textbox", { name: "Agent 名称" }) as HTMLInputElement).value).toBe(
@@ -5399,9 +5400,10 @@ describe("App mention autocomplete", () => {
     expect(origin.closest("small")?.textContent).toMatch(/^Agent · 本机$/);
 
     // 本机房主也可以一键启动完全访问：需要工作目录，并给出无沙箱警告
-    await user.click(screen.getByRole("button", { name: "返回第 2 步：设置权限" }));
-    await user.click(screen.getByRole("radio", { name: /^完全访问/ }));
+    await user.click(screen.getByRole("button", { name: "返回第 1 步：选择 Agent" }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
+    await user.click(screen.getByRole("combobox", { name: "权限" }));
+    await user.click(screen.getByRole("option", { name: /^完全访问/ }));
     expect(screen.getByRole("heading", { name: "在本机启动" })).toBeTruthy();
     expect(screen.getByRole("note").textContent).toContain("完全访问没有任何沙箱");
     // 工作目录预填启动 Hive 的目录，不用手输：卡片上大字文件夹名，小字完整路径
@@ -5441,9 +5443,7 @@ describe("App mention autocomplete", () => {
     await user.click(screen.getByRole("button", { name: "接入 Agent" }));
     await user.click(screen.getByRole("radio", { name: /OpenCode/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
-    expect(screen.getByRole("radio", { name: /^完全访问/ }).getAttribute("aria-checked")).toBe(
-      "true",
-    );
+    expect(screen.getByRole("combobox", { name: "权限" }).textContent).toBe("完全访问");
   });
 
   it("Server 在 Windows 上时，Claude Code 的工作区档说明没有系统沙箱；按 Server 平台判断，不看浏览器", async () => {
@@ -5472,15 +5472,19 @@ describe("App mention autocomplete", () => {
     await user.click(await screen.findByRole("radio", { name: /Claude Code/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
     // 说明写在工作区档的选项里，只读、完全访问不写
-    expect(screen.getByRole("radio", { name: /^工作区/ }).textContent).toMatch(note);
-    expect(screen.getByRole("radio", { name: /^只读/ }).textContent).not.toMatch(note);
-    expect(screen.getByRole("radio", { name: /^完全访问/ }).textContent).not.toMatch(note);
+    await user.click(screen.getByRole("combobox", { name: "权限" }));
+    expect(screen.getByRole("option", { name: /^工作区/ }).textContent).toMatch(note);
+    expect(screen.getByRole("option", { name: /^只读/ }).textContent).not.toMatch(note);
+    expect(screen.getByRole("option", { name: /^完全访问/ }).textContent).not.toMatch(note);
+    await user.click(screen.getByRole("option", { name: /^工作区/ }));
+    expect(screen.getByRole("note").textContent).toMatch(note);
 
     // 别的运行时在 Windows 上的工作区档有自己的限制方式：不写
     await user.click(screen.getByRole("button", { name: "返回第 1 步：选择 Agent" }));
     await user.click(screen.getByRole("radio", { name: /OpenCode/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
-    expect(screen.getByRole("radio", { name: /^工作区/ }).textContent).not.toMatch(note);
+    await user.click(screen.getByRole("combobox", { name: "权限" }));
+    expect(screen.getByRole("option", { name: /^工作区/ }).textContent).not.toMatch(note);
   });
 
   it("Server 不在 Windows 上（或旧版 Server 不报平台）时，Claude Code 的工作区档不写无沙箱说明", async () => {
@@ -5505,7 +5509,8 @@ describe("App mention autocomplete", () => {
     await user.click(screen.getByRole("button", { name: "接入 Agent" }));
     await user.click(await screen.findByRole("radio", { name: /Claude Code/ }));
     await user.click(screen.getByRole("button", { name: "下一步" }));
-    expect(screen.getByRole("radio", { name: /^工作区/ }).textContent).not.toContain(
+    await user.click(screen.getByRole("combobox", { name: "权限" }));
+    expect(screen.getByRole("option", { name: /^工作区/ }).textContent).not.toContain(
       "没有系统沙箱",
     );
   });
@@ -9643,7 +9648,6 @@ describe("App mention autocomplete", () => {
       // 接入 Agent：本机启动照旧，复制的命令标明只能在这台电脑上跑
       await user.click(within(membersPanel).getByRole("button", { name: "接入 Agent" }));
       await user.click(await screen.findByRole("radio", { name: /OpenCode/ }));
-      await user.click(screen.getByRole("button", { name: "下一步" }));
       await user.click(screen.getByRole("button", { name: "下一步" }));
       expect(screen.getByRole("button", { name: "在本机启动" })).toBeTruthy();
       expect(screen.getByText(/下面的命令只能在这台电脑上运行/)).toBeTruthy();

@@ -807,7 +807,7 @@ export function CommandSteps({
  */
 export function apiKeyBillingNote(name: string): string {
   return t(
-    "这台电脑的环境里有 {0}，Hive 拉起的 Claude Code 会按 API key 计费，不走订阅。要走订阅，从启动 Hive 的环境里去掉它，再重启 Hive。",
+    "这台电脑的环境里有 {0}，沿用终端配置时会按 API key 计费，不走订阅。要用订阅，请在「使用配置」中选「官方订阅」。",
     { 0: name },
   );
 }

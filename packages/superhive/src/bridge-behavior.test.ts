@@ -1036,6 +1036,45 @@ describe("AgentBridge", () => {
     expect((await store.load())?.parkedSessions).toBeUndefined();
   });
 
+  it.each(["company", "official", undefined])(
+    "switches Claude sessions only on source change from %s",
+    async (from) => {
+      bridgeProvider = "claude";
+      vi.stubEnv("HIVE_CLAUDE_PROFILE", "official");
+      try {
+        const message = chat();
+        room.messages.push(message);
+        await startBridge({
+          ...baseState(),
+          ...(from ? { claudeProfile: from } : {}),
+          threadId: "old-thread",
+          lastProcessedSeq: message.seq,
+          processedMessageIds: [message.id],
+          parkedSessions: [
+            {
+              workspace: path.join(directory, "parked"),
+              threadId: "parked",
+              seenSeq: 1,
+              parkedAt: new Date().toISOString(),
+            },
+          ],
+        });
+        const state = await store.load();
+        expect(state).toMatchObject({
+          claudeProfile: "official",
+          lastProcessedSeq: message.seq,
+          processedMessageIds: [message.id],
+        });
+        expect(state?.threadId).toBe(from === "official" ? "old-thread" : undefined);
+        expect(state?.parkedSessions?.[0]?.threadId).toBe(
+          from === "official" ? "parked" : undefined,
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("房主换新会话（空闲时）：马上丢掉当前和收起来的会话，下一轮带完整上下文从新会话开始，只说明一次", async () => {
     const NEW_SESSION = "00000000-0000-4000-8000-000000000011";
     const done = chat({ content: "@agent-a 上一件" });

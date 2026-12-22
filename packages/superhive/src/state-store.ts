@@ -28,6 +28,8 @@ export type ToolHistory = {
 };
 
 export type AgentState = {
+  /** 本机 Claude 的接入来源版本，绝不含凭据。 */
+  claudeProfile?: string;
   serverUrl: string;
   roomId: string;
   username: string;

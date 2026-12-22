@@ -1,0 +1,1132 @@
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
+import {
+  supportsReadOnlyAccess,
+  type LocalAgent,
+  type LocalAgentMcpResponse,
+  type LocalAgentProvider,
+  type LocalAgentModelsResponse,
+  type RuntimeProfiles,
+} from "@superhive/protocol";
+import { t } from "./i18n";
+import {
+  providerInfo,
+  builtinBeeProblem,
+  cliTooOldText,
+  type LocalAgentsState,
+} from "./local-agents";
+import { AgentIdentityField } from "./agent-identity";
+import { agentAccessOptions, type AgentAccessMode } from "./agent-setup";
+import { workspaceLacksSandbox, noSandboxNote } from "./member-sandbox";
+import { McpChecklist } from "./agent-settings-dialog";
+import { agentBatchNames, agentNameProblem } from "./agent-name";
+import {
+  needsClaudeLogin,
+  ProfileError,
+  ProfilePicker,
+  profileLabel,
+  useProfiles,
+} from "./agent-profile";
+import { accessDescription, RuntimeAccessNote } from "./access-selector";
+import { DocsLink } from "./docs-link";
+import { Button, IconButton } from "./button";
+import { Pressable } from "./pressable";
+import { Icon } from "./app-icons";
+import { Input } from "./input";
+import { Disclosure } from "./disclosure";
+import { FolderField } from "./folder-field";
+import { keepFlagsWhole } from "./agent-clis";
+import { Select } from "./select";
+import { Tooltip } from "./tooltip";
+
+const MAX_BATCH = 5;
+
+type Draft = {
+  id: number;
+  name: string;
+  manualName: boolean;
+  cwd: string | undefined;
+  access: AgentAccessMode | "";
+  identity: string;
+  model: string;
+  modelScope?: string;
+  modelReset?: boolean;
+  profileId: string;
+  mcpDisabled: string[];
+  open: boolean;
+};
+
+export type LaunchMemory = {
+  drafts: Draft[];
+  // 对比时所有草稿都收起，单靠 open 无法恢复上次编辑的成员。
+  lastActive: number | undefined;
+  launched: LocalAgent[];
+  model: string;
+  error: { id: number; message: string } | undefined;
+};
+
+// 与 Server 的 launchModels 一致：仅终端配置下的 Claude 和 Codex 按项目列模型。
+function modelScope(
+  provider: LocalAgentProvider,
+  draft: Draft,
+  profiles: RuntimeProfiles | undefined,
+  cwd: string,
+) {
+  const source = draft.profileId === "default" ? (profiles?.hiveDefault ?? "cli") : draft.profileId;
+  const project =
+    source === "cli" &&
+    (provider === "claude" || provider === "codex") &&
+    draft.access !== "read-only";
+  return JSON.stringify([source, project ? cwd.trim() : ""]);
+}
+
+function launchModelLabel(model: string) {
+  if (!model) return t("运行时默认");
+  return /^(opus|sonnet|haiku)$/.test(model) ? model[0]!.toUpperCase() + model.slice(1) : model;
+}
+
+function LaunchModels({
+  scope,
+  local,
+  provider,
+  draft,
+  profileId,
+  cwd,
+  disabled,
+  onChange,
+}: {
+  scope: string;
+  local: LocalAgentsState;
+  provider: LocalAgentProvider;
+  draft: Draft;
+  profileId?: string;
+  cwd: string | undefined;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  // 切换来源只清掉旧请求，不卸载整个字段。否则配置迟到时列表会短暂收缩，改变滚动位置。
+  const [request, setRequest] = useState<{ scope: string; data?: LocalAgentModelsResponse }>();
+  if (request && request.scope !== scope) setRequest(undefined);
+  const data = request?.data;
+  const loading = !!request && !data;
+  // 打开才列举，以免仅浏览向导就拉起 CLI 或访问网关。
+  const load = async () => {
+    if (!local.launchModels || loading || (data && !data.error)) return;
+    const pending = { scope };
+    setRequest(pending);
+    const result = await local.launchModels(provider, profileId, cwd).catch(() => ({
+      models: [],
+      efforts: [],
+      source: "preset" as const,
+      error: t("无法读取列表，可手动输入模型。"),
+    }));
+    setRequest((current) => (current === pending ? { scope, data: result } : current));
+  };
+  return (
+    <div className="launch-field" role="group" aria-labelledby={id}>
+      <span id={id}>{t("模型")}</span>
+      <Select
+        aria-labelledby={id}
+        value={draft.model}
+        disabled={disabled}
+        onChange={onChange}
+        onOpen={load}
+        loading={loading}
+        filter
+        allowCustom
+        filterLabel={t("过滤模型")}
+        filterPlaceholder={t("搜索或输入模型 ID")}
+        menuMinWidth={256}
+        options={[
+          { value: "", label: t("运行时默认") },
+          ...(draft.model && !data?.models.some((item) => item.id === draft.model)
+            ? [{ value: draft.model, label: launchModelLabel(draft.model) }]
+            : []),
+          ...(data?.models ?? []).map((item) => ({
+            value: item.id,
+            label: item.label ?? item.id,
+            ...(item.label ? { description: item.id } : {}),
+          })),
+        ]}
+      />
+      {draft.modelReset && (
+        <small className="launch-model-reset" role="status">
+          {t("模型已恢复为运行时默认。")}
+        </small>
+      )}
+      {data?.error && (
+        <small className="local-agent-error">{t("无法读取列表，可手动输入模型。")}</small>
+      )}
+    </div>
+  );
+}
+
+function LaunchMcp({
+  local,
+  provider,
+  cwd,
+  disabled,
+  onChange,
+  busy,
+}: {
+  local: LocalAgentsState;
+  provider: LocalAgentProvider;
+  cwd: string | undefined;
+  disabled: string[];
+  onChange: (items: string[]) => void;
+  busy: boolean;
+}) {
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpData, setMcpData] = useState<LocalAgentMcpResponse>();
+  const [mcpFailed, setMcpFailed] = useState(false);
+  const [mcpMeasuring, setMcpMeasuring] = useState(false);
+  const { mcpCandidates, canManage } = local;
+  const mcpCwd = cwd;
+  useEffect(() => {
+    if (!mcpOpen) return;
+    let cancelled = false;
+    setMcpFailed(false);
+    setMcpData(undefined);
+    setMcpMeasuring(false);
+    const load = async () => {
+      try {
+        const listed = await mcpCandidates(provider, mcpCwd);
+        if (cancelled) return;
+        setMcpData(listed);
+        // 估算大小要在 Server 所在电脑上起进程：没有管理权的设备只列出来
+        if (!canManage) return;
+        setMcpMeasuring(true);
+        const measured = await mcpCandidates(provider, mcpCwd, true);
+        if (!cancelled) setMcpData(measured);
+      } catch {
+        if (!cancelled) setMcpFailed(true);
+      } finally {
+        if (!cancelled) setMcpMeasuring(false);
+      }
+    };
+    // 手输目录时等停下来再读
+    const timer = window.setTimeout(() => void load(), 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [canManage, mcpCandidates, mcpCwd, mcpOpen, provider]);
+
+  return (
+    <Disclosure
+      className="local-launch-mcp"
+      onToggle={(event) => setMcpOpen(event.currentTarget.open)}
+      summary={
+        <>
+          <Icon name="plug" size={16} />
+          <span>{t("本机 MCP")}</span>
+          <span className="launch-mcp-state">
+            {disabled.length ? t("已关闭 {0} 个", { 0: disabled.length }) : t("全部加载")}
+          </span>
+        </>
+      }
+    >
+      <McpChecklist
+        data={mcpData}
+        failed={mcpFailed}
+        disabled={new Set(disabled)}
+        measuring={mcpMeasuring}
+        busy={busy}
+        onToggle={(name) =>
+          onChange(
+            disabled.includes(name)
+              ? disabled.filter((item) => item !== name)
+              : [...disabled, name],
+          )
+        }
+      />
+      {mcpFailed && <p className="agent-mcp-hint">{t("没能读取 MCP 列表。")}</p>}
+    </Disclosure>
+  );
+}
+
+function DraftFields({
+  draft,
+  local,
+  provider,
+  profileState,
+  edit,
+  showIdentity,
+  rejoin,
+  problem,
+  invalidName,
+  cwd,
+  busy,
+}: {
+  draft: Draft;
+  local: LocalAgentsState;
+  provider: LocalAgentProvider;
+  profileState: ReturnType<typeof useProfiles>;
+  edit: (patch: Partial<Draft>) => void;
+  showIdentity: boolean;
+  rejoin: boolean;
+  problem: string | undefined;
+  invalidName: boolean;
+  cwd: string;
+  busy: boolean;
+}) {
+  const id = useId();
+  const { profiles, loading, error } = profileState;
+  const writableOnly = !supportsReadOnlyAccess(provider);
+  const choices = agentAccessOptions.filter((item) => !writableOnly || item.id !== "read-only");
+  const access = draft.access;
+  const workingDir = !access || access === "read-only" ? undefined : cwd.trim() || undefined;
+  const scope = modelScope(provider, draft, profiles, cwd);
+  const profileId = profiles?.hiveDefault ? draft.profileId : undefined;
+  return (
+    <div className="launch-editor">
+      <div className="launch-fields">
+        <label className="launch-field">
+          <span>{t("名称")}</span>
+          <Input
+            value={draft.name}
+            aria-label={t("Agent 名称")}
+            readOnly={rejoin}
+            onChange={(event) => edit({ name: event.target.value, manualName: true })}
+            maxLength={32}
+            required
+            invalid={invalidName}
+            aria-describedby={invalidName ? id + "-problem" : undefined}
+          />
+        </label>
+        <div className="launch-field launch-access" role="group" aria-labelledby={id}>
+          <span className="launch-access-heading">
+            <span id={id}>{t("权限")}</span>
+            <DocsLink to="permissions">{t("说明")}</DocsLink>
+          </span>
+          <Select<AgentAccessMode | "">
+            aria-labelledby={id}
+            value={access}
+            placeholder={t("请选择权限")}
+            aria-describedby={!access && !invalidName ? id + "-problem" : undefined}
+            menuMinWidth={328}
+            options={choices.map((item) => ({
+              value: item.id,
+              label: item.label,
+              description: workspaceLacksSandbox(provider, item.id, local.hostPlatform)
+                ? noSandboxNote()
+                : writableOnly
+                  ? accessDescription(item, true)
+                  : item.summary,
+            }))}
+            onChange={(access) => edit({ access })}
+          />
+        </div>
+        {/* 等待配置时就排好这一行，避免数据返回后把正在编辑的身份推到底栏下面。 */}
+        {(loading || profiles?.hiveDefault) && (
+          <ProfilePicker
+            data={profiles}
+            value={draft.profileId}
+            disabled={loading}
+            onChange={(profileId) => edit({ profileId, model: "", modelReset: false })}
+          />
+        )}
+        <LaunchModels
+          scope={scope}
+          disabled={loading || !!error}
+          cwd={workingDir}
+          draft={draft}
+          provider={provider}
+          local={local}
+          {...(profileId ? { profileId } : {})}
+          onChange={(model) => edit({ model, modelScope: scope, modelReset: false })}
+        />
+      </div>
+      {problem && (
+        <p
+          id={id + "-problem"}
+          className={!access && !invalidName ? "openclaw-access-note" : "local-agent-error"}
+          role={!access && !invalidName ? "note" : "alert"}
+        >
+          {problem}
+        </p>
+      )}
+      <div className="launch-details">
+        {access && access !== "read-only" && (
+          <div className="local-launch-cwd">
+            <span>{t("工作目录")}</span>
+            <FolderField
+              label={t("工作目录")}
+              value={cwd}
+              onChange={(cwd) => edit({ cwd })}
+              load={local.directories}
+              native={local.mode !== "device"}
+              emptyText={t("还没选文件夹")}
+              placeholder={t("例如 ~/project")}
+            />
+          </div>
+        )}
+        {showIdentity && (
+          <AgentIdentityField
+            value={draft.identity}
+            onChange={(identity) => edit({ identity })}
+            hint={t("选填，仅本房间")}
+            readOnly={busy}
+          />
+        )}
+      </div>
+      <RuntimeAccessNote provider={provider} access={access || undefined} />
+      {access === "full" && (
+        <p className="local-launch-warning" role="note">
+          {t(
+            "完全访问没有任何沙箱：Agent 可以执行你这个系统用户能做的一切，包括读写任意文件、运行命令和联网。",
+          )}
+        </p>
+      )}
+      {access && workspaceLacksSandbox(provider, access, local.hostPlatform) && (
+        <p className="local-launch-warning" role="note">
+          {noSandboxNote()}
+        </p>
+      )}
+      {(provider === "claude" || provider === "codex") && (
+        <LaunchMcp
+          local={local}
+          provider={provider}
+          cwd={workingDir}
+          disabled={draft.mcpDisabled}
+          onChange={(mcpDisabled) => edit({ mcpDisabled })}
+          busy={busy}
+        />
+      )}
+    </div>
+  );
+}
+
+// 自动取名常常只差末尾数字，省略中间部分，窄屏上也能分清同名前缀的成员。
+function LaunchName({ name }: { name: string }) {
+  const letters = Array.from(name);
+  if (letters.length <= 8) return <strong>{name}</strong>;
+  return (
+    <Tooltip content={name}>
+      <strong className="launch-name">
+        <span>{letters.slice(0, -4).join("")}</span>
+        {letters.slice(-4).join("")}
+      </strong>
+    </Tooltip>
+  );
+}
+
+function DeviceLaunchLabel({ host }: { host: string }) {
+  const [before, after] = t("在 {0} 上启动").split("{0}");
+  return (
+    <span className="launch-device-label">
+      {before}
+      <Tooltip content={host} overflowOnly>
+        <bdi>{host}</bdi>
+      </Tooltip>
+      {after}
+    </span>
+  );
+}
+
+function LaunchResult({ agent }: { agent: LocalAgent }) {
+  const running = agent.status === "running";
+  const crashed = agent.status === "crashed";
+  const stopped = agent.status === "stopped";
+  return (
+    <div className={`local-launch-result ${agent.status}`} role="status">
+      <span className="launch-symbol">
+        <Icon
+          name={running ? "check" : crashed ? "alert" : stopped ? "minus" : "clock"}
+          size={16}
+        />
+      </span>
+      <LaunchName name={agent.name} />
+      <span className="launch-state">
+        {running ? t("已上线") : crashed ? t("启动失败") : stopped ? t("已停止") : t("正在启动")}
+      </span>
+      {crashed && agent.lastError && <p className="local-agent-error">{agent.lastError}</p>}
+    </div>
+  );
+}
+
+function DraftSummary({
+  draft,
+  profiles,
+  failed,
+  invalid,
+  pending,
+  progress,
+}: {
+  draft: Draft;
+  profiles: RuntimeProfiles | undefined;
+  failed: boolean;
+  invalid: boolean;
+  pending: boolean;
+  progress: number | undefined;
+}) {
+  const profile = profiles?.hiveDefault ? profileLabel(profiles, draft.profileId) : undefined;
+  const name = draft.name.trim() || t("未命名");
+  const model = launchModelLabel(draft.model);
+  const access =
+    agentAccessOptions.find((item) => item.id === draft.access)?.label ?? t("请选择权限");
+  const created = progress !== undefined && progress > 0;
+  let state: string | undefined;
+  if (progress !== undefined) {
+    state = created ? t("已创建") : progress === 0 ? t("启动中") : t("待启动");
+  } else if (failed) state = t("接入失败");
+  else if (invalid) state = t("待修改");
+  else if (pending) state = t("待启动");
+  const icon = failed || invalid ? "alert" : created ? "check" : state ? "clock" : "user";
+  return (
+    <>
+      <span className="launch-symbol">
+        <Icon name={icon} size={16} />
+      </span>
+      <LaunchName name={name} />
+      <span className={state ? "launch-state" : "launch-state launch-source"}>
+        {state ?? profile ?? model}
+      </span>
+      <span className="launch-comparison">
+        {profile && (
+          <Tooltip content={profile} overflowOnly>
+            <span>{profile}</span>
+          </Tooltip>
+        )}
+        <Tooltip content={model} overflowOnly>
+          <span>{model}</span>
+        </Tooltip>
+        <span className={"launch-access-" + draft.access}>{access}</span>
+      </span>
+    </>
+  );
+}
+
+type LaunchProps = {
+  memory?: RefObject<LaunchMemory | null>;
+  onBusy?: (value: boolean) => void;
+  onAccessChange?: (value: AgentAccessMode) => void;
+  /**
+   * 「在本机启动」放到哪：接入向导把它放进底栏，和第一步的「下一步」同一个位置（按钮用 form 属性
+   * 关联表单，回车照样提交）；不给就在表单最后占满一行
+   */
+  submitSlot?: HTMLElement | null;
+  rejoin?: { participantId: string; name: string; cwd: string | null; identity: string };
+  onNameChange?: (name: string) => void;
+  identity?: {
+    roomId: string;
+    ownerName: string;
+    value: string;
+    onChange: (value: string) => void;
+  };
+  /** 这次接入的 Agent 用的模型（写进它自己的模型设置）；不给就跟着运行时的默认模型 */
+  model?: string;
+  /** 房间里已有的成员名（小写）：一次接入多个时给后面几个自增取名用 */
+  takenNames?: ReadonlySet<string>;
+  /** 已经在本机启动：弹窗据此显示「完成」 */
+  onLaunched?: () => void;
+  local: LocalAgentsState;
+  provider: LocalAgentProvider;
+  access: "read-only" | "workspace" | "full";
+  defaultName: string;
+  providerLabel: string;
+  /** 命令区块，折叠在"或复制命令"里 */
+  children: ReactNode;
+};
+export function LocalLaunch(props: LaunchProps) {
+  return <LaunchForm key={props.provider} {...props} />;
+}
+
+// 返回后，前面成员上线、配置加载完毕都可能让提示下移。只滚列表，不抢步骤标题的焦点。
+function keepErrorVisible(
+  list: HTMLElement,
+  row: HTMLElement,
+  recheck: RefObject<(() => void) | null>,
+) {
+  const target = row.querySelector('[role="alert"]');
+  if (!target) return;
+  let position = list.scrollTop;
+  const reveal = () => {
+    // 滚动条可能已经拖动，但 scroll 事件还没送到。
+    if (list.scrollTop !== position) return stop();
+    const viewport = list.getBoundingClientRect();
+    const { top, bottom } = target.getBoundingClientRect();
+    if (top < viewport.top) list.scrollTop += top - viewport.top;
+    else if (bottom > viewport.bottom)
+      list.scrollTop += Math.min(top - viewport.top, bottom - viewport.bottom + 12);
+    position = list.scrollTop;
+  };
+  recheck.current = reveal;
+  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
+  observer?.observe(list);
+  for (const child of list.children) observer?.observe(child);
+
+  // 用户接手后不再跟随。上面写 scrollTop 产生的滚动事件不算用户操作。
+  const controller = new AbortController();
+  const stop = () => {
+    recheck.current = null;
+    observer?.disconnect();
+    controller.abort();
+  };
+  const options = { signal: controller.signal, passive: true, capture: true };
+  for (const type of ["pointerdown", "wheel", "keydown", "focusin", "input"])
+    list.addEventListener(type, stop, options);
+  list.addEventListener(
+    "scroll",
+    () => {
+      if (list.scrollTop !== position) stop();
+    },
+    options,
+  );
+  return stop;
+}
+
+function LaunchForm({
+  memory,
+  onBusy,
+  onAccessChange,
+  local,
+  provider,
+  access,
+  defaultName,
+  onNameChange,
+  identity,
+  takenNames,
+  providerLabel,
+  children,
+  onLaunched,
+  rejoin,
+  model,
+  submitSlot,
+}: LaunchProps) {
+  const formId = useId();
+  const [rows, setRows] = useState<Draft[]>(() => {
+    const saved = memory?.current;
+    if (saved?.drafts.length)
+      return saved.drafts.map((row, i) =>
+        i
+          ? row
+          : {
+              ...row,
+              model: saved.model === (model ?? "") ? row.model : (model ?? ""),
+            },
+      );
+    return [
+      {
+        id: 1,
+        name: defaultName,
+        manualName: !!rejoin,
+        // 不支持只读时，不能把上一次的权限当成本次授权。
+        access: supportsReadOnlyAccess(provider) ? access : "",
+        cwd: rejoin?.cwd ?? undefined,
+        identity: identity?.value ?? "",
+        profileId: "default",
+        model: model ?? "",
+        mcpDisabled: [],
+        open: true,
+      },
+    ];
+  });
+  const [launched, setLaunched] = useState<LocalAgent[]>(() => memory?.current?.launched ?? []);
+  const [creating, setCreating] = useState<number>();
+  const submitting = creating !== undefined;
+  const active = rows.find((row) => row.open)?.id;
+  const lastActive = useRef(memory?.current?.lastActive);
+  const [error, setError] = useState<LaunchMemory["error"]>(() => {
+    const saved = memory?.current;
+    // 在第一步改选 Bee 模型也算编辑了第一行。
+    return saved?.model === (model ?? "") ? saved.error : undefined;
+  });
+  const [removed, setRemoved] = useState<{ row: Draft; at: number }>();
+  const [defaultDir, setDefaultDir] = useState("");
+  const profileState = useProfiles(provider, local);
+  const { profiles, error: profileError, loading: profileLoading, reload } = profileState;
+  const cwdOf = (d: Draft) => d.cwd ?? defaultDir;
+  // 目录、权限和跟随的默认配置都可能换掉模型来源。折叠行和恢复的草稿也须在提交前同步检查。
+  const checkModel = (d: Draft): Draft => {
+    if (!d.model || !d.modelScope || profileLoading || profileError) return d;
+    if (d.access !== "read-only" && d.cwd === undefined && !defaultDir) return d;
+    return d.modelScope === modelScope(provider, d, profiles, cwdOf(d))
+      ? d
+      : { ...d, model: "", modelReset: true };
+  };
+  const drafts = rows.map(checkModel);
+  const form = useRef<HTMLFormElement>(null);
+  const nextId = useRef(Math.max(0, ...drafts.map((d) => d.id)) + 1);
+  const focusRow = useRef<number | null>(null);
+  const revealError = useRef<(() => void) | null>(null);
+  const { directories, canManage } = local;
+  const needsDir = drafts.some((d) => d.access && d.access !== "read-only" && d.cwd === undefined);
+  useEffect(() => {
+    if (!needsDir) return;
+    let cancelled = false;
+    directories().then(
+      (listing) => {
+        if (!cancelled) setDefaultDir(listing.defaults.launch);
+      },
+      () => undefined,
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [directories, needsDir]);
+  // 向导返回上一步再回来，保留整批草稿。已提交的行不再进入下次提交。
+  useLayoutEffect(() => {
+    if (memory)
+      memory.current = drafts.length
+        ? { drafts, lastActive: active ?? lastActive.current, launched, model: model ?? "", error }
+        : null;
+    const id = focusRow.current;
+    if (id === null) return;
+    focusRow.current = null;
+    const row = form.current?.querySelector<HTMLElement>('[data-draft="' + id + '"]');
+    if (!row) return;
+    const input = row.querySelector<HTMLInputElement>("input");
+    input?.focus({ preventScroll: true });
+    input?.select();
+    const scroll = row.closest<HTMLElement>(".local-launch");
+    if (scroll) {
+      const viewport = scroll.getBoundingClientRect();
+      const { top } = row.getBoundingClientRect();
+      const bottom = input?.getBoundingClientRect().bottom ?? top;
+      // 露出名称输入框即可。窄屏上不要把前面的名单和添加入口整个滚走。
+      if (top < viewport.top) scroll.scrollTop += top - viewport.top;
+      else if (bottom > viewport.bottom)
+        scroll.scrollTop += Math.min(top - viewport.top, bottom - viewport.bottom + 16);
+    }
+  }, [drafts, active, model, memory, launched, error]);
+  useLayoutEffect(() => {
+    if (!error || active !== error.id) return;
+    const row = form.current?.querySelector<HTMLElement>('[data-draft="' + error.id + '"]');
+    const list = row?.closest<HTMLElement>(".local-launch");
+    if (list && row) return keepErrorVisible(list, row, revealError);
+  }, [error, active]);
+  // 成员状态和配置刷新时立即校正，尺寸观察回调在后台窗口可能延迟。
+  useLayoutEffect(() => {
+    revealError.current?.();
+  }, [error, active, local.agents, profiles, profileError]);
+  useEffect(() => {
+    setRows((current) =>
+      current.length === 1 && !current[0]!.manualName && current[0]!.name !== defaultName
+        ? [{ ...current[0]!, name: defaultName }]
+        : current,
+    );
+  }, [defaultName]);
+  const info = providerInfo(local, provider);
+  const beeProblem = builtinBeeProblem(info);
+  const launchedAgents = launched.map(
+    (created) => local.agents.find((agent) => agent.id === created.id) ?? created,
+  );
+  const full = launched.length + drafts.length >= MAX_BATCH;
+  const syncFirst = (draft: Draft) => {
+    onNameChange?.(draft.name);
+    identity?.onChange(draft.identity);
+    if (draft.access) onAccessChange?.(draft.access);
+  };
+  const edit = (row: Draft, patch: Partial<Draft>) => {
+    if (error?.id === row.id) setError(undefined);
+    setRows((current) =>
+      current.map((d) => (d.id === row.id ? checkModel({ ...checkModel(d), ...patch }) : d)),
+    );
+    if (row.id !== drafts[0]?.id) return;
+    if (patch.name !== undefined) onNameChange?.(patch.name);
+    if (patch.identity !== undefined) identity?.onChange(patch.identity);
+    if (patch.access) onAccessChange?.(patch.access);
+  };
+  // 只展开一位，再点当前成员可对照整批配置。切换不清除草稿或上次的错误。
+  const toggleRow = (id: number) => {
+    lastActive.current = id;
+    const list = form.current?.closest(".local-launch");
+    if (list) list.scrollTop = 0;
+    setRows((rows) => rows.map((row) => ({ ...row, open: row.id === id && !row.open })));
+  };
+  const add = () => {
+    const previous = drafts.at(-1);
+    if (!previous || full || submitting) return;
+    const first = drafts[0]!.name.trim() || defaultName;
+    const used = new Set([
+      ...(takenNames ?? []),
+      ...drafts.map((d) => d.name.trim().toLocaleLowerCase()),
+      ...launched.map((d) => d.name.toLocaleLowerCase()),
+    ]);
+    const name = agentBatchNames(first, 2, used)[1] ?? "";
+    const added = {
+      ...previous,
+      id: nextId.current++,
+      name,
+      manualName: true,
+      open: true,
+      modelReset: false,
+    };
+    focusRow.current = added.id;
+    setRemoved(undefined);
+    setRows([...drafts.map((d) => ({ ...d, manualName: true, open: false })), added]);
+  };
+  const remove = (row: Draft, at: number) => {
+    const remaining = drafts.filter((d) => d.id !== row.id);
+    if (!remaining.length) return;
+    const next = remaining[Math.min(at, remaining.length - 1)]!;
+    focusRow.current = next.id;
+    if (!at) syncFirst(next);
+    setRemoved({ row, at });
+    if (error?.id === row.id) setError(undefined);
+    setRows(remaining.map((d) => ({ ...d, open: d.id === next.id })));
+  };
+  const undo = () => {
+    if (!removed) return;
+    const rows = drafts.map((d) => ({ ...d, open: false }));
+    rows.splice(removed.at, 0, { ...removed.row, open: true });
+    if (!removed.at) syncFirst(removed.row);
+    focusRow.current = removed.row.id;
+    setRemoved(undefined);
+    setRows(rows);
+  };
+  const nameProblems = drafts.map((d) => {
+    const key = d.name.trim().toLocaleLowerCase();
+    if (rejoin && takenNames?.has(key))
+      return t("名称 {0} 已被占用，请关闭表单并刷新成员列表。", { 0: rejoin.name });
+    const invalid = agentNameProblem(d.name, takenNames);
+    if (invalid) return invalid;
+    if (drafts.some((other) => other.id !== d.id && other.name.trim().toLocaleLowerCase() === key))
+      return t("这批 Agent 中有重名，请换个名称。");
+    return undefined;
+  });
+  const problems = drafts.map((d, i) => {
+    if (nameProblems[i]) return nameProblems[i];
+    if (!d.access) return t("这个运行时不支持只读限制，请明确选择权限。");
+    if (d.access !== "read-only" && !cwdOf(d).trim()) return t("请选择工作目录。");
+    if (d.model.trim().length > 200) return t("模型 ID 不能超过 200 个字符。");
+    const id = d.profileId === "default" ? profiles?.hiveDefault : d.profileId;
+    if (!profileLoading && !profiles?.hiveDefault && id && id !== "cli") return t("配置已失效");
+    if (profiles?.hiveDefault && needsClaudeLogin(profiles, d.profileId))
+      return t("请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。");
+    if (
+      id &&
+      id !== "cli" &&
+      id !== "official" &&
+      profiles &&
+      !profiles.profiles.some((p) => p.id === id)
+    )
+      return t("配置已失效");
+    return undefined;
+  });
+  const disabledReason =
+    problems.find(Boolean) ??
+    profileError ??
+    (profileLoading ? t("加载中…") : undefined) ??
+    (!canManage
+      ? t("需要房主管理权限。")
+      : info && (!info.installed || info.tooOld)
+        ? t("请先安装或升级运行时。")
+        : undefined);
+  const submit = async () => {
+    if (submitting || disabledReason || !drafts.length) return;
+    setCreating(0);
+    onBusy?.(true);
+    setRemoved(undefined);
+    setError(undefined);
+    const created: LocalAgent[] = [];
+    try {
+      for (const row of drafts) {
+        if (!row.access) throw new Error(t("请选择权限"));
+        const role = row.identity.trim();
+        const agent = await local.create({
+          provider,
+          name: row.name.trim(),
+          access: row.access,
+          ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
+          ...(identity && role !== (rejoin?.identity ?? "").trim()
+            ? {
+                roomIdentity: {
+                  roomId: identity.roomId,
+                  ownerName: identity.ownerName,
+                  identity: role,
+                },
+              }
+            : {}),
+          ...(row.access === "read-only" ? {} : { cwd: cwdOf(row).trim() }),
+          ...(row.model.trim() ? { model: row.model.trim() } : {}),
+          ...(profiles?.hiveDefault ? { profileId: row.profileId } : {}),
+          ...(row.mcpDisabled.length ? { mcpDisabled: row.mcpDisabled } : {}),
+        });
+        created.push(agent);
+        if (created.length < drafts.length) setCreating(created.length);
+      }
+    } catch (reason) {
+      const failed = drafts[created.length]!;
+      setError({
+        id: failed.id,
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+      focusRow.current = failed.id;
+      if (created.length) syncFirst(failed);
+    } finally {
+      setLaunched((old) => [...old, ...created]);
+      setRows(
+        drafts.slice(created.length).map((d, i) => ({ ...d, manualName: true, open: i === 0 })),
+      );
+      setCreating(undefined);
+      onBusy?.(false);
+    }
+    if (created.length === drafts.length) onLaunched?.();
+  };
+  const submitButton = (
+    <Tooltip content={disabledReason}>
+      <Button
+        type="submit"
+        form={formId}
+        variant="primary"
+        block={!submitSlot}
+        disabled={submitting || !!disabledReason}
+      >
+        {submitting ? (
+          <>
+            {t("正在启动…")}
+            {drafts.length > 1 && ` ${creating + 1}/${drafts.length}`}
+          </>
+        ) : rejoin ? (
+          t("确认重新接入")
+        ) : error || launched.length > 0 ? (
+          <>
+            <Icon name="refresh" size={15} />
+            {drafts.length === 1 ? t("重试") : t("重试剩余 {0} 个", { 0: drafts.length })}
+          </>
+        ) : (
+          <>
+            {local.mode === "device" ? (
+              <DeviceLaunchLabel host={local.hostLabel ?? t("Server 所在电脑")} />
+            ) : (
+              t("在本机启动")
+            )}
+            {drafts.length > 1 ? " ×" + drafts.length : ""}
+          </>
+        )}
+      </Button>
+    </Tooltip>
+  );
+  const addButton =
+    !rejoin && drafts.length > 0 ? (
+      <Tooltip
+        content={
+          full
+            ? t("一次最多接入 {0} 个 Agent", { 0: MAX_BATCH })
+            : t("沿用上一项的设置，可单独修改。")
+        }
+      >
+        <Button className="launch-add" disabled={full || submitting} onClick={add}>
+          <Icon name="plus" size={16} />
+          {t("添加同类 Agent")}
+        </Button>
+      </Tooltip>
+    ) : null;
+  const results = launchedAgents.length > 0 && (
+    <div className="local-launch-results">
+      {launchedAgents.map((agent) => (
+        <LaunchResult agent={agent} key={agent.id} />
+      ))}
+    </div>
+  );
+  if (!drafts.length) {
+    return (
+      <div className="local-launch launch-complete">
+        {results}
+        {launchedAgents.some((agent) => agent.status === "running") && (
+          <p className="launch-followup">{t("在消息里 @ 成员，开始协作。")}</p>
+        )}
+        {launchedAgents.some((agent) => agent.status === "starting") && (
+          <p className="launch-followup">{t("首次启动可能需要十几秒。")}</p>
+        )}
+      </div>
+    );
+  }
+  const total = launched.length + drafts.length;
+  const layout = rejoin
+    ? "launch-rejoin"
+    : total === 1
+      ? "launch-single"
+      : active === undefined
+        ? "launch-overview"
+        : "launch-batch";
+  return (
+    <div className={`local-launch ${layout}`}>
+      {!rejoin && (
+        <div className="launch-roster">
+          <div className="launch-roster-inner">
+            <div className="launch-roster-title">
+              <span className="launch-roster-label">{t("本批成员")}</span>
+              <span className="launch-count">
+                {total}/{MAX_BATCH}
+              </span>
+              {drafts.length > 1 && (
+                <Button
+                  className="launch-compare"
+                  variant="link"
+                  disabled={submitting}
+                  onClick={() =>
+                    toggleRow(
+                      active ??
+                        drafts.find((row) => row.id === lastActive.current)?.id ??
+                        drafts[0]!.id,
+                    )
+                  }
+                >
+                  {active === undefined ? t("编辑") : t("对比")}
+                </Button>
+              )}
+            </div>
+            {results}
+            {active === undefined && (
+              <div className="launch-comparison-head" aria-hidden="true">
+                <span>{t("名称")}</span>
+                <span className="launch-comparison">
+                  {profiles?.hiveDefault && <span>{t("使用配置")}</span>}
+                  <span>{t("模型")}</span>
+                  <span>{t("权限")}</span>
+                </span>
+              </div>
+            )}
+            {total > 1 &&
+              drafts.map((draft, i) => {
+                const failed = error?.id === draft.id;
+                const invalid = !!problems[i];
+                const name = draft.name.trim() || t("未命名");
+                return (
+                  <div
+                    key={draft.id}
+                    className={
+                      "launch-entry" +
+                      (draft.open ? " selected" : "") +
+                      (failed || invalid ? " attention" : "")
+                    }
+                  >
+                    <Pressable
+                      className="launch-row-heading"
+                      aria-pressed={draft.open}
+                      aria-expanded={draft.open}
+                      aria-controls={formId + "-" + draft.id}
+                      disabled={submitting}
+                      onClick={() => toggleRow(draft.id)}
+                    >
+                      <DraftSummary
+                        draft={draft}
+                        profiles={profiles}
+                        failed={failed}
+                        invalid={invalid}
+                        pending={!!launched.length || !!error}
+                        progress={creating === undefined ? undefined : creating - i}
+                      />
+                    </Pressable>
+                    {drafts.length > 1 && (
+                      <IconButton
+                        label={t("移除 {0}", { 0: name })}
+                        className="launch-remove"
+                        disabled={submitting}
+                        size="sm"
+                        onClick={() => remove(draft, i)}
+                      >
+                        <Icon name="trash" size={15} />
+                      </IconButton>
+                    )}
+                  </div>
+                );
+              })}
+            {addButton}
+          </div>
+        </div>
+      )}
+      <form
+        id={formId}
+        ref={form}
+        className="local-launch-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+        {profileError && <ProfileError message={profileError} reload={reload} />}
+        {removed && (
+          <div className="launch-removed" role="status">
+            <span>{t("已移除 {0}", { 0: removed.row.name })}</span>
+            <Button variant="link" onClick={undo}>
+              {t("撤销")}
+            </Button>
+          </div>
+        )}
+        <fieldset disabled={submitting} className="launch-list">
+          {drafts.map((draft, i) => (
+            <div
+              id={formId + "-" + draft.id}
+              data-draft={draft.id}
+              className="launch-row"
+              key={draft.id}
+              hidden={!draft.open}
+            >
+              {error?.id === draft.id && (
+                <p className="launch-failure" role="alert">
+                  <Icon name="alert" size={16} />
+                  <span>{error.message}</span>
+                </p>
+              )}
+              <DraftFields
+                draft={draft}
+                local={local}
+                provider={provider}
+                profileState={profileState}
+                cwd={cwdOf(draft)}
+                showIdentity={!!identity}
+                rejoin={!!rejoin}
+                busy={submitting}
+                problem={problems[i]}
+                invalidName={!!nameProblems[i]}
+                edit={(patch) => edit(draft, patch)}
+              />
+            </div>
+          ))}
+        </fieldset>
+        {beeProblem && <p className="local-agent-error">{beeProblem}</p>}
+        {info && !info.installed && !beeProblem && info.error && (
+          <p className="local-agent-error">
+            {keepFlagsWhole(
+              t("找到了 {0}，但运行 {1} 失败：{2}", {
+                0: info.path ?? info.command,
+                1: "--version",
+                2: info.error.trim().split("\n")[0]!,
+              }),
+            )}
+          </p>
+        )}
+        {info && !info.installed && !beeProblem && !info.error && (
+          <p className="local-agent-error">
+            {local.mode === "device"
+              ? t("{0} 上没有找到", { 0: local.hostLabel ?? t("Server 所在电脑") })
+              : t("本机没有找到")}{" "}
+            <code>{info.command}</code> {t("命令，请先安装")} {providerLabel} {t("并完成登录。")}
+          </p>
+        )}
+        {info?.installed && info.tooOld && (
+          <p className="local-agent-error">{cliTooOldText(providerLabel, info.tooOld)}</p>
+        )}
+        {!rejoin &&
+          children &&
+          drafts.length === 1 &&
+          !!drafts[0]?.access &&
+          !launched.length &&
+          !profileLoading &&
+          !profileError &&
+          (!profiles?.hiveDefault ||
+            (drafts[0]?.profileId === "default" ? profiles.hiveDefault : drafts[0]?.profileId) ===
+              "cli") && (
+            <Disclosure className="local-launch-command" summary={t("或复制命令，到其他终端运行")}>
+              {children}
+            </Disclosure>
+          )}
+        {!submitSlot && submitButton}
+      </form>
+      {submitSlot && createPortal(submitButton, submitSlot)}
+    </div>
+  );
+}

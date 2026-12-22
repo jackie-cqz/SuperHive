@@ -1808,6 +1808,34 @@ export const serverTexts = {
     zh: "不能在网页上切换：{reason}",
     en: "Can't switch here: {reason}",
   },
+  "error.runtimeProfiles.localOnly": {
+    zh: "独立配置仅在本机接入时使用。带进其他房间请改选使用终端配置的 Agent。",
+    en: "Remote joins require an agent using the terminal configuration.",
+  },
+  "error.runtimeProfiles.inUse": {
+    zh: "这套配置仍是 Hive 默认或已绑定成员，请先更换配置。",
+    en: "Change the Hive default or unpin this profile from agents before deleting it.",
+  },
+  "error.runtimeProfiles.unavailable": {
+    zh: "此运行时不支持独立配置。",
+    en: "This runtime does not support per-agent profiles.",
+  },
+  "error.runtimeProfiles.conflict": {
+    zh: "项目或托管设置指定了其他接入方式，无法使用独立配置。请先核对 Claude Code 设置。",
+    en: "Project or managed settings conflict with this profile. Check Claude Code settings first.",
+  },
+  "error.runtimeProfiles.workspaceConflict": {
+    zh: "未更改配置。请先检查这些成员的项目或托管设置：{names}。",
+    en: "No changes saved. Check project or managed settings for {names}.",
+  },
+  "error.runtimeProfiles.loginRequired": {
+    zh: "请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。",
+    en: "Sign in to your subscription in Settings → Agent runtimes → Claude Code → Connection.",
+  },
+  "error.runtimeProfiles.invalid": {
+    zh: "这套配置的地址或密钥无效，请在 Agent 运行时设置中检查。",
+    en: "Check this profile’s URL and key in Agent runtimes.",
+  },
   "error.runtimeProfiles.notFound": {
     zh: "没有这套供应商，可能已经删掉了。",
     en: "That provider profile no longer exists.",

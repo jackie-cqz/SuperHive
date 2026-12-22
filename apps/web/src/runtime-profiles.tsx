@@ -4,6 +4,8 @@ import type {
   RuntimeProfile,
   RuntimeProfiles,
 } from "@superhive/protocol";
+import { ProfilePicker, profileLabel } from "./agent-profile";
+import { confirmAction } from "./confirm-dialog";
 import { Button, IconButton } from "./button";
 import { ConfirmPopover } from "./confirm-popover";
 import { ContextMenu } from "./context-menu";
@@ -12,6 +14,7 @@ import { Icon } from "./app-icons";
 import { t } from "./i18n";
 import type { LocalAgentsState, RuntimeConfigResult, RuntimeProfilesResult } from "./local-agents";
 import { Input } from "./input";
+import { Select } from "./select";
 import { Checkbox } from "./checkbox";
 
 /**
@@ -30,7 +33,8 @@ export type RuntimeProfilesApi = Pick<
   | "switchRuntimeProfile"
   | "importCcSwitchProviders"
   | "openRuntimeLogin"
->;
+> &
+  Partial<Pick<LocalAgentsState, "setHiveDefault">>;
 
 const errorMessage = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
@@ -39,7 +43,13 @@ const OFFICIAL = "official";
 const validUrl = (value: string) => /^https?:\/\/\S+$/.test(value.trim());
 const validKey = (value: string) => /^[\x21-\x7e]+$/.test(value.trim());
 
-type Draft = { id?: string; name: string; baseUrl: string; apiKey: string };
+type Draft = {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  claudeAuth?: RuntimeProfile["claudeAuth"];
+};
 
 /** 切换成功后的一句话，带「切回」 */
 type Switched = { name: string; saved?: string; back?: { key: string; name: string } };
@@ -70,6 +80,7 @@ export function ProfilesSection({
   const [switching, setSwitching] = useState<string>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  const [defaultFeedback, setDefaultFeedback] = useState<{ error?: string; saved?: boolean }>();
   const [switched, setSwitched] = useState<Switched>();
   const [confirming, setConfirming] = useState<string>();
   const [deleting, setDeleting] = useState<string>();
@@ -97,7 +108,8 @@ export function ProfilesSection({
   }, [drafting]);
   const draftOpenedFrom = useReturnFocusOnClose(drafting, (key) => anchors.current.get(key));
 
-  const run = async (action: () => Promise<RuntimeProfilesResult>) => {
+  const run = async (action: () => Promise<RuntimeProfilesResult>, target?: "default") => {
+    setDefaultFeedback(undefined);
     setBusy(true);
     setError(undefined);
     setNotice(undefined);
@@ -108,7 +120,8 @@ export function ProfilesSection({
       if (result.imported !== undefined) setNotice(t("导入了 {0} 套。", { 0: result.imported }));
       return result;
     } catch (reason) {
-      setError(errorMessage(reason));
+      if (target === "default") setDefaultFeedback({ error: errorMessage(reason) });
+      else setError(errorMessage(reason));
       return undefined;
     } finally {
       setBusy(false);
@@ -126,6 +139,22 @@ export function ProfilesSection({
     );
   }
   const official = data.official;
+  const hiveDefault = provider === "claude" ? data.hiveDefault : undefined;
+  const changeDefault = async (id: string) => {
+    if (
+      !api.setHiveDefault ||
+      !(await confirmAction({
+        title: t("将「{0}」设为 Hive 默认配置？", { 0: profileLabel(data, id) }),
+        message: t(
+          "跟随默认的 Agent 空闲后会切换到新配置的默认模型，新开模型会话。固定配置和终端不变。",
+        ),
+        confirmLabel: t("设为默认"),
+      }))
+    )
+      return;
+    const result = await run(() => api.setHiveDefault!(id), "default");
+    if (result) setDefaultFeedback({ saved: true });
+  };
   const anchor = (key: string) => ({ current: anchors.current.get(key) ?? null });
   const ref = (key: string) => (element: HTMLButtonElement | null) => {
     anchors.current.set(key, element);
@@ -187,7 +216,12 @@ export function ProfilesSection({
       <div className="runtime-provider-main">
         <div className="runtime-provider-title">
           <strong>{name}</strong>
-          {active && <span className="runtime-badge accent">{t("使用中")}</span>}
+          {active && (
+            <span className="runtime-badge accent">
+              {hiveDefault ? t("终端使用中") : t("使用中")}
+            </span>
+          )}
+          {hiveDefault === key && <span className="runtime-badge accent">{t("Hive 默认")}</span>}
           {badges}
         </div>
         {meta && <div className="runtime-provider-meta">{meta}</div>}
@@ -208,7 +242,7 @@ export function ProfilesSection({
               key === OFFICIAL && official?.login === "no" ? setConfirming(key) : void switchTo(key)
             }
           >
-            {t("切换")}
+            {hiveDefault ? t("用于终端") : t("切换")}
           </Button>
         )}
         {profile && (
@@ -265,7 +299,13 @@ export function ProfilesSection({
                 label: t("编辑"),
                 onSelect: () => {
                   draftOpenedFrom(`more:${key}`);
-                  setDraft({ id: profile.id, name: profile.name, baseUrl: "", apiKey: "" });
+                  setDraft({
+                    id: profile.id,
+                    name: profile.name,
+                    baseUrl: "",
+                    apiKey: "",
+                    claudeAuth: profile.claudeAuth,
+                  });
                 },
               },
               // 红色只留给确认那一步
@@ -308,7 +348,12 @@ export function ProfilesSection({
     const name = draft.name.trim();
     const baseUrl = draft.baseUrl.trim();
     const apiKey = draft.apiKey.trim();
+    const auth =
+      hiveDefault && draft.claudeAuth && draft.claudeAuth !== (editing?.claudeAuth ?? "auto")
+        ? { claudeAuth: draft.claudeAuth }
+        : {};
     const patch = {
+      ...auth,
       ...(name !== editing?.name ? { name } : {}),
       ...(baseUrl ? { baseUrl } : {}),
       ...(apiKey ? { apiKey } : {}),
@@ -320,7 +365,7 @@ export function ProfilesSection({
     void run(() =>
       draft.id
         ? api.updateRuntimeProfile(provider, draft.id, patch)
-        : api.createRuntimeProfile(provider, { name, baseUrl, apiKey }),
+        : api.createRuntimeProfile(provider, { name, baseUrl, apiKey, ...auth }),
     ).then((ok) => ok && setDraft(undefined));
   };
 
@@ -356,7 +401,11 @@ export function ProfilesSection({
         <div>
           <h4 id={`runtime-providers-${provider}`}>{t("供应商")}</h4>
           <p>
-            {t("{0} 用哪套接口地址和 key。切换立刻生效，原文件先备份，随时能切回。", { 0: label })}
+            {hiveDefault
+              ? t("新 Agent 跟随 Hive 默认，也可以单独指定。")
+              : t("{0} 用哪套接口地址和 key。切换立刻生效，原文件先备份，随时能切回。", {
+                  0: label,
+                })}
           </p>
         </div>
         {!draft && (
@@ -374,6 +423,28 @@ export function ProfilesSection({
           </Button>
         )}
       </header>
+      {hiveDefault && api.setHiveDefault && (
+        <div className="runtime-hive-default">
+          <ProfilePicker
+            asDefault
+            data={data}
+            value={hiveDefault}
+            onChange={(id) => void changeDefault(id)}
+            disabled={busy}
+          />
+          {defaultFeedback?.error ? (
+            <p className="settings-note error" role="alert">
+              {defaultFeedback.error}
+            </p>
+          ) : (
+            <p className="settings-note" role="status">
+              {defaultFeedback?.saved
+                ? t("已更新 Hive 默认配置。")
+                : t("选择独立配置时，Claude 仅加载托管设置和 Hive 提供的设置。")}
+            </p>
+          )}
+        </div>
+      )}
       {data.note && <p className="runtime-callout warn">{data.note}</p>}
       <ul className="runtime-provider-list">
         {data.unsaved &&
@@ -385,6 +456,23 @@ export function ProfilesSection({
             body: (
               <>
                 {current?.(undefined)}
+                {hiveDefault && (
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      const base = t("终端配置副本");
+                      let name = base;
+                      for (let i = 2; data.profiles.some((item) => item.name === name); i++)
+                        name = base + " " + i;
+                      void run(() =>
+                        api.createRuntimeProfile(provider, { name, fromCurrent: true }),
+                      );
+                    }}
+                  >
+                    {t("存为独立配置")}
+                  </Button>
+                )}
                 <small className="runtime-provider-hint">
                   {t("切到别的供应商时会自动存成一套，随时可以切回。")}
                 </small>
@@ -467,7 +555,7 @@ export function ProfilesSection({
             saveDraft();
           }}
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
+            if (event.key === "Escape" && !event.defaultPrevented) {
               event.stopPropagation();
               setDraft(undefined);
             }
@@ -510,6 +598,26 @@ export function ProfilesSection({
                 onChange={(event) => setDraft({ ...draft, apiKey: event.target.value })}
               />
             </label>
+            {hiveDefault && (
+              <div className="runtime-profile-auth">
+                <span>{t("Hive 鉴权方式")}</span>
+                <Select<NonNullable<RuntimeProfile["claudeAuth"]>>
+                  aria-label={t("Hive 鉴权方式")}
+                  value={draft.claudeAuth ?? "auto"}
+                  options={[
+                    {
+                      value: "auto",
+                      label: t("自动识别"),
+                      description: t("记住同地址终端的鉴权方式，未识别时默认用 Bearer。"),
+                    },
+                    { value: "api-key", label: "API key (x-api-key)" },
+                    { value: "bearer", label: "Bearer (Authorization)" },
+                  ]}
+                  menuMinWidth={224}
+                  onChange={(claudeAuth) => setDraft({ ...draft, claudeAuth })}
+                />
+              </div>
+            )}
           </div>
           <div className="runtime-inline-form-actions">
             <Button size="sm" onClick={() => setDraft(undefined)}>

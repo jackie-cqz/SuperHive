@@ -1,18 +1,7 @@
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
 import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { createPortal } from "react-dom";
-import { AgentIdentityField } from "./agent-identity";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
 import type {
   AgentCodeVersion,
@@ -94,14 +83,6 @@ import type {
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
 import { createGuestRoomsApi, type GuestRoomsApi } from "./guest-rooms-api";
-import { McpChecklist } from "./agent-settings-dialog";
-import { agentBatchNames } from "./agent-name";
-import { Stepper } from "./stepper";
-import { Button } from "./button";
-import { Input } from "./input";
-import { Disclosure } from "./disclosure";
-import { FolderField } from "./folder-field";
-import { keepFlagsWhole } from "./agent-clis";
 
 /**
  * 管理 Hive Server 所在电脑（本机 Agent、目录、保持在线…）：
@@ -284,6 +265,7 @@ export type LocalAgentsState = {
   updateSettings(
     id: string,
     settings: {
+      profileId?: string;
       mcpDisabled?: string[];
       autoSteer?: boolean;
       model?: string | null;
@@ -393,6 +375,12 @@ export type LocalAgentsState = {
   /** 本机：Agent CLI 的配置面板（附加项、行为、MCP、提示词、原始文件） */
   runtimeConfig(provider: RuntimeCredentialProvider): Promise<RuntimeConfigResult>;
   /** 本机：这个运行时按全局配置能选的模型（「接入」里的模型下拉）；refresh 让 Server 重新拉 */
+  launchModels(
+    provider: LocalAgentProvider,
+    profileId?: string,
+    cwd?: string,
+  ): Promise<LocalAgentModelsResponse>;
+  setHiveDefault(profileId: string): Promise<RuntimeProfilesResult>;
   runtimeModels(
     provider: RuntimeCredentialProvider,
     refresh?: boolean,
@@ -1066,6 +1054,7 @@ export function useLocalAgents(
     async (
       id: string,
       settings: {
+        profileId?: string;
         mcpDisabled?: string[];
         autoSteer?: boolean;
         model?: string | null;
@@ -1485,6 +1474,16 @@ export function useLocalAgents(
     (provider: RuntimeCredentialProvider) => configRequest(provider),
     [configRequest],
   );
+  const launchModels = useCallback(
+    async (provider: LocalAgentProvider, profileId?: string, cwd?: string) => {
+      const response = await request("/api/local/launch-models", {
+        method: "POST",
+        body: JSON.stringify({ provider, profileId, cwd }),
+      });
+      return modelsResponse((await response.json()) as Partial<LocalAgentModelsResponse>);
+    },
+    [request],
+  );
   const runtimeModels = useCallback(
     async (provider: RuntimeCredentialProvider, refresh = false) => {
       const response = await request(
@@ -1592,6 +1591,14 @@ export function useLocalAgents(
   const deleteRuntimeProfile = useCallback(
     (provider: RuntimeCredentialProvider, id: string) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    [profilesRequest],
+  );
+  const setHiveDefault = useCallback(
+    (profileId: string) =>
+      profilesRequest("claude/profiles/default", {
+        method: "POST",
+        body: JSON.stringify({ profileId }),
+      }),
     [profilesRequest],
   );
   const switchRuntimeProfile = useCallback(
@@ -1877,6 +1884,8 @@ export function useLocalAgents(
     revealRuntimeCredential,
     updateRuntimeCredentials,
     runtimeConfig,
+    launchModels,
+    setHiveDefault,
     runtimeModels,
     updateRuntimeFields,
     putRuntimeMcp,
@@ -2042,376 +2051,4 @@ export function LogViewer({
   );
 }
 
-/** 第 3 步：在本机启动；下方保留"复制命令"作为备选 */
-/** 一次最多接入几个：再多就该考虑别的方式了，也避免手滑一次拉起几十个进程 */
-const MAX_BATCH = 5;
-
-export function LocalLaunch({
-  local,
-  provider,
-  access,
-  defaultName,
-  onNameChange,
-  identity,
-  takenNames,
-  providerLabel,
-  children,
-  onLaunched,
-  rejoin,
-  model,
-  submitSlot,
-}: {
-  /**
-   * 「在本机启动」放到哪：接入向导把它放进底栏，和前两步的「下一步」同一个位置（按钮用 form 属性
-   * 关联表单，回车照样提交）；不给就在表单最后占满一行
-   */
-  submitSlot?: HTMLElement | null;
-  rejoin?: { participantId: string; name: string; cwd: string | null; identity: string };
-  onNameChange?: (name: string) => void;
-  identity?: {
-    roomId: string;
-    ownerName: string;
-    value: string;
-    onChange: (value: string) => void;
-  };
-  /** 这次接入的 Agent 用的模型（写进它自己的模型设置）；不给就跟着运行时的默认模型 */
-  model?: string;
-  /** 房间里已有的成员名（小写）：一次接入多个时给后面几个自增取名用 */
-  takenNames?: ReadonlySet<string>;
-  /** 已经在本机启动：弹窗据此显示「完成」 */
-  onLaunched?: () => void;
-  local: LocalAgentsState;
-  provider: LocalAgentProvider;
-  access: "read-only" | "workspace" | "full";
-  defaultName: string;
-  providerLabel: string;
-  /** 命令区块，折叠在"或复制命令"里 */
-  children: ReactNode;
-}) {
-  const formId = useId();
-  const [name, setName] = useState(defaultName);
-  // 用户手动改过名字后，自动建议（含重名自增）不再覆盖输入；切换 provider 时重新采用建议
-  const nameEditedRef = useRef(false);
-  const lastProviderRef = useRef(provider);
-  const [cwd, setCwd] = useState(rejoin?.cwd ?? "");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string>();
-  const [launchedIds, setLaunchedIds] = useState<string[]>([]);
-  // 一次接入几个同类 Agent（同样的权限、目录和 MCP 设置），名字按第一个往后自增
-  const [count, setCount] = useState(1);
-  useEffect(() => {
-    if (provider !== lastProviderRef.current) {
-      lastProviderRef.current = provider;
-      nameEditedRef.current = false;
-    }
-    if (!nameEditedRef.current) setName(defaultName);
-  }, [defaultName, provider]);
-  // 默认用启动 Hive 服务的目录，省掉大多数情况下的输入
-  const { directories } = local;
-  useEffect(() => {
-    if (access === "read-only") return;
-    let cancelled = false;
-    directories().then(
-      (listing) => !cancelled && setCwd((current) => current || listing.defaults.launch),
-      () => undefined,
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [access, directories]);
-
-  const info = providerInfo(local, provider);
-  const beeProblem = builtinBeeProblem(info);
-  const launchedAgents = launchedIds
-    .map((id) => local.agents.find((agent) => agent.id === id))
-    .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent));
-  const batchNames = rejoin
-    ? [rejoin.name]
-    : name.trim()
-      ? agentBatchNames(name.trim(), count, takenNames)
-      : [];
-  const nameTaken = rejoin && takenNames?.has(rejoin.name.toLocaleLowerCase());
-
-  // Claude Code / Codex 接入时就能选加载哪些本机 MCP，不必先接入再去设置里改
-  const mcpSelectable = provider === "claude" || provider === "codex";
-  const [mcpOpen, setMcpOpen] = useState(false);
-  const [mcpData, setMcpData] = useState<LocalAgentMcpResponse | undefined>();
-  const [mcpFailed, setMcpFailed] = useState(false);
-  const [mcpMeasuring, setMcpMeasuring] = useState(false);
-  const [mcpDisabled, setMcpDisabled] = useState<Set<string>>(() => new Set());
-  const { mcpCandidates, canManage } = local;
-  const mcpCwd = access === "read-only" ? undefined : cwd.trim() || undefined;
-  useEffect(() => {
-    if (!mcpSelectable || !mcpOpen) return;
-    let cancelled = false;
-    setMcpFailed(false);
-    const load = async () => {
-      try {
-        const listed = await mcpCandidates(provider, mcpCwd);
-        if (cancelled) return;
-        setMcpData(listed);
-        // 估算大小要在 Server 所在电脑上起进程：没有管理权的设备只列出来
-        if (!canManage) return;
-        setMcpMeasuring(true);
-        const measured = await mcpCandidates(provider, mcpCwd, true);
-        if (!cancelled) setMcpData(measured);
-      } catch {
-        if (!cancelled) setMcpFailed(true);
-      } finally {
-        if (!cancelled) setMcpMeasuring(false);
-      }
-    };
-    // 手输目录时等停下来再读
-    const timer = window.setTimeout(() => void load(), 400);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [canManage, mcpCandidates, mcpCwd, mcpOpen, mcpSelectable, provider]);
-
-  const submit = async () => {
-    setSubmitting(true);
-    setError(undefined);
-    const created: string[] = [];
-    const roomIdentity =
-      identity && identity.value.trim() !== (rejoin?.identity ?? "").trim()
-        ? {
-            roomId: identity.roomId,
-            ownerName: identity.ownerName,
-            identity: identity.value.trim(),
-          }
-        : undefined;
-    try {
-      // 逐个创建：某一个失败（比如重名）就停下，已经启动的照常显示
-      for (const agentName of batchNames) {
-        const agent = await local.create({
-          provider,
-          name: agentName,
-          access,
-          ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
-          ...(roomIdentity ? { roomIdentity } : {}),
-          ...(access === "read-only" ? {} : { cwd: cwd.trim() }),
-          ...(model ? { model } : {}),
-          ...(mcpSelectable && mcpDisabled.size > 0 ? { mcpDisabled: [...mcpDisabled] } : {}),
-        });
-        created.push(agent.id);
-      }
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (created.length) {
-        setLaunchedIds(created);
-        onLaunched?.();
-      }
-      setSubmitting(false);
-    }
-  };
-
-  const submitButton = (
-    <Button
-      type="submit"
-      form={formId}
-      variant="primary"
-      block={!submitSlot}
-      disabled={
-        submitting ||
-        !canManage ||
-        !name.trim() ||
-        Boolean(nameTaken) ||
-        // 工作区、完全访问要有工作目录：还没选文件夹时先别让点，免得点了再被 Server 拒
-        (access !== "read-only" && !cwd.trim()) ||
-        (info !== undefined && (!info.installed || Boolean(info.tooOld)))
-      }
-    >
-      {submitting
-        ? t("正在启动…")
-        : rejoin
-          ? t("确认重新接入")
-          : local.mode === "device"
-            ? t("在 {0} 上启动", { 0: local.hostLabel ?? t("Server 所在电脑") })
-            : t("在本机启动")}
-      {!submitting && count > 1 ? ` ×${count}` : ""}
-    </Button>
-  );
-
-  return (
-    <div className="local-launch">
-      {launchedAgents.length > 0 && (
-        <div className="local-launch-results">
-          {launchedAgents.map((launched) => (
-            <div
-              key={launched.id}
-              className={`local-launch-result ${launched.status}`}
-              role="status"
-            >
-              {launched.status === "running" ? (
-                <p>
-                  <strong>{launched.name}</strong> {t("已上线，在消息里输入")}{" "}
-                  <code>@{launched.name}</code> {t("试试。")}
-                </p>
-              ) : launched.status === "crashed" ? (
-                <p>
-                  <strong>{launched.name}</strong> {t("启动失败：")}
-                  {launched.lastError ?? t("请查看上方的日志")}
-                </p>
-              ) : (
-                <p>
-                  {t("正在启动")} <strong>{launched.name}</strong>
-                  {t("…首次启动可能需要十几秒。")}
-                </p>
-              )}
-            </div>
-          ))}
-          {error && (
-            <p className="local-agent-error" role="alert">
-              {error}
-            </p>
-          )}
-        </div>
-      )}
-      {launchedAgents.length === 0 && (
-        <form
-          id={formId}
-          className="local-launch-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
-        >
-          <div className="local-launch-name-row">
-            <label>
-              <span>{t("名称")}</span>
-              <Input
-                value={name}
-                readOnly={Boolean(rejoin)}
-                onChange={(event) => {
-                  nameEditedRef.current = true;
-                  setName(event.target.value);
-                  onNameChange?.(event.target.value);
-                }}
-                maxLength={32}
-                required
-                aria-label={t("Agent 名称")}
-              />
-            </label>
-            {!rejoin && (
-              <div className="local-launch-count">
-                <span aria-hidden="true">{t("数量")}</span>
-                <Stepper
-                  value={count}
-                  min={1}
-                  max={MAX_BATCH}
-                  onChange={setCount}
-                  label={t("一次接入几个")}
-                  disabled={submitting}
-                />
-              </div>
-            )}
-          </div>
-          {count > 1 && batchNames.length > 1 && (
-            <p className="local-launch-batch">
-              {t("将依次启动：{0}", { 0: batchNames.join("、") })}
-            </p>
-          )}
-          {identity && (
-            <AgentIdentityField
-              value={identity.value}
-              onChange={identity.onChange}
-              readOnly={submitting}
-              hint={count > 1 ? t("这批 Agent 共用，仅本房间") : t("选填，仅本房间")}
-            />
-          )}
-          {access === "full" && (
-            <p className="local-launch-warning" role="note">
-              {t(
-                "完全访问没有任何沙箱：Agent 可以执行你这个系统用户能做的一切，包括读写任意文件、运行命令和联网。",
-              )}
-            </p>
-          )}
-          {access !== "read-only" && (
-            <div className="local-launch-cwd">
-              <span>{t("工作目录")}</span>
-              <FolderField
-                label={t("工作目录")}
-                value={cwd}
-                onChange={setCwd}
-                load={local.directories}
-                native={local.mode !== "device"}
-                emptyText={t("还没选文件夹")}
-                placeholder={t("例如 ~/project")}
-              />
-            </div>
-          )}
-          {mcpSelectable && (
-            <Disclosure
-              className="local-launch-mcp"
-              onToggle={(event) => setMcpOpen((event.currentTarget as HTMLDetailsElement).open)}
-              summary={
-                mcpDisabled.size > 0
-                  ? t("本机 MCP：已关闭 {0} 个", { 0: mcpDisabled.size })
-                  : t("本机 MCP：全部加载（可选择）")
-              }
-            >
-              <McpChecklist
-                data={mcpData}
-                failed={mcpFailed}
-                disabled={mcpDisabled}
-                measuring={mcpMeasuring}
-                busy={submitting}
-                onToggle={(name) =>
-                  setMcpDisabled((current) => {
-                    const next = new Set(current);
-                    if (next.has(name)) next.delete(name);
-                    else next.add(name);
-                    return next;
-                  })
-                }
-              />
-              {mcpFailed && <p className="agent-mcp-hint">{t("没能读取 MCP 列表。")}</p>}
-            </Disclosure>
-          )}
-          {beeProblem && <p className="local-agent-error">{beeProblem}</p>}
-          {info && !info.installed && !beeProblem && info.error && (
-            <p className="local-agent-error">
-              {keepFlagsWhole(
-                t("找到了 {0}，但运行 {1} 失败：{2}", {
-                  0: info.path ?? info.command,
-                  1: "--version",
-                  2: info.error.trim().split("\n")[0]!,
-                }),
-              )}
-            </p>
-          )}
-          {info && !info.installed && !beeProblem && !info.error && (
-            <p className="local-agent-error">
-              {local.mode === "device"
-                ? t("{0} 上没有找到", { 0: local.hostLabel ?? t("Server 所在电脑") })
-                : t("本机没有找到")}{" "}
-              <code>{info.command}</code> {t("命令，请先安装")} {providerLabel} {t("并完成登录。")}
-            </p>
-          )}
-          {info?.installed && info.tooOld && (
-            <p className="local-agent-error">{cliTooOldText(providerLabel, info.tooOld)}</p>
-          )}
-          {error && (
-            <p className="local-agent-error" role="alert">
-              {error}
-            </p>
-          )}
-          {nameTaken && (
-            <p className="local-agent-error" role="alert">
-              {t("名称 {0} 已被占用，请关闭表单并刷新成员列表。", { 0: rejoin.name })}
-            </p>
-          )}
-          {!submitSlot && submitButton}
-        </form>
-      )}
-      {!rejoin && children && (
-        <Disclosure className="local-launch-command" summary={t("或复制命令，到其他终端运行")}>
-          {children}
-        </Disclosure>
-      )}
-      {submitSlot && launchedAgents.length === 0 && createPortal(submitButton, submitSlot)}
-    </div>
-  );
-}
+export { LocalLaunch } from "./local-launch";

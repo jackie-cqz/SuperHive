@@ -130,11 +130,16 @@ type LocalAgentRow = {
   effort?: string | null;
   compact_window?: string | null;
   cache_ttl?: string | null;
+  profile_id?: string | null;
+  launched_profile?: string | null;
   renamed_from?: string | null;
   avatar?: string | null;
 };
 
 export type LocalAgentConfig = {
+  profileId?: string;
+  /** 实际运行的进程所用版本，用于 Server 交接后继续等待空闲切换。 */
+  launchedProfile?: string;
   id: string;
   provider: LocalAgentProvider;
   name: string;
@@ -210,6 +215,8 @@ function mapLocalAgent(row: LocalAgentRow): LocalAgentConfig {
     createdAt: row.created_at,
     pid: row.pid ?? null,
     pidStartedAt: row.pid_started_at ?? null,
+    ...(row.profile_id ? { profileId: row.profile_id } : {}),
+    ...(row.launched_profile ? { launchedProfile: row.launched_profile } : {}),
     mcpDisabled: parseNameList(row.mcp_disabled),
     effort: row.effort ?? null,
     compactWindow: parseCompactWindow(row.compact_window),
@@ -1106,6 +1113,12 @@ export class HiveDatabase {
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
+    if (!localAgentColumns.some((column) => column.name === "profile_id")) {
+      this.db.exec("ALTER TABLE local_agents ADD COLUMN profile_id TEXT");
+    }
+    if (!localAgentColumns.some((column) => column.name === "launched_profile")) {
+      this.db.exec("ALTER TABLE local_agents ADD COLUMN launched_profile TEXT");
+    }
     if (!localAgentColumns.some((column) => column.name === "pid")) {
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid INTEGER");
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid_started_at TEXT");
@@ -4331,8 +4344,8 @@ export class HiveDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         config.id,
@@ -4345,8 +4358,17 @@ export class HiveDatabase {
         1,
         config.createdAt,
         JSON.stringify(config.mcpDisabled ?? []),
+        config.profileId ?? null,
       );
     return config;
+  }
+
+  setLocalAgentProfile(id: string, profile: string): void {
+    this.db.prepare("UPDATE local_agents SET profile_id = ? WHERE id = ?").run(profile, id);
+  }
+
+  setLaunchedProfile(id: string, stamp: string): void {
+    this.db.prepare("UPDATE local_agents SET launched_profile = ? WHERE id = ?").run(stamp, id);
   }
 
   /** 手动停止的 Agent 不随服务重启自动拉起，再次启动后恢复 */

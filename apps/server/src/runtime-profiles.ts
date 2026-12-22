@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -71,6 +71,7 @@ type Row = {
   source: RuntimeProfile["source"];
   created_at: string;
   updated_at: string;
+  revision?: string | null;
 };
 
 type Live = { baseUrl: string | undefined; apiKey: string | undefined };
@@ -100,6 +101,21 @@ const CLAUDE_LEFTOVER_ENV = [
 ];
 /** cc-switch 代理接管时写进 live 配置的 key 占位符 */
 const CC_SWITCH_PROXY_KEY = "PROXY_MANAGED";
+// 只在固定来源的进程里清掉终端可能带来的入口、模型别名和认证。大小写由 applyProxyEnv 归一。
+const claudeRoute =
+  /^(?:ANTHROPIC_|CLAUDE_CODE_(?:USE_|OAUTH|API_KEY|SUBAGENT_MODEL|CUSTOM_HEADERS|PROXY|BASE_URL)|CLAUDE_AI_|CLAUDE_CONFIG_DIR$|HIVE_CLAUDE_PROFILE$)/i;
+function claudeAuthEnv(auth: RuntimeProfile["claudeAuth"]) {
+  if (auth === "api-key") return "ANTHROPIC_API_KEY";
+  if (auth === "bearer") return "ANTHROPIC_AUTH_TOKEN";
+  return undefined;
+}
+
+function claudeAuthSetting(env: string | null): RuntimeProfile["claudeAuth"] {
+  if (env === "ANTHROPIC_API_KEY") return "api-key";
+  if (env === "ANTHROPIC_AUTH_TOKEN") return "bearer";
+  return "auto";
+}
+
 const CLAUDE_CREDENTIAL_ENV = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"];
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -169,7 +185,124 @@ export class RuntimeProfileStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS runtime_profiles_provider ON runtime_profiles(provider, created_at);
+      CREATE TABLE IF NOT EXISTS hive_defaults(provider TEXT PRIMARY KEY, profile_id TEXT NOT NULL);
     `);
+    const columns = this.db.pragma("table_info(runtime_profiles)") as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "revision")) {
+      this.db.exec("ALTER TABLE runtime_profiles ADD COLUMN revision TEXT");
+    }
+    // 升级时趁同地址的终端设置还在，给未记录鉴权方式的旧配置补上请求头类型。
+    const legacy = this.db
+      .prepare(
+        "SELECT id, base_url FROM runtime_profiles WHERE provider='claude' AND provider_id IS NULL",
+      )
+      .all() as Pick<Row, "id" | "base_url">[];
+    if (legacy.length)
+      this.db.transaction(() => {
+        for (const row of legacy) this.rememberClaudeAuth(row);
+      })();
+  }
+
+  /** Hive 的默认值与终端的 active 分开。旧版已经运行的成员不自动加入跟随。 */
+  hiveDefault(): string {
+    const row = this.db
+      .prepare("SELECT profile_id FROM hive_defaults WHERE provider='claude'")
+      .get() as { profile_id: string } | undefined;
+    return row?.profile_id ?? "cli";
+  }
+
+  /** 只在写入前确认已知的未登录状态。登录状态未知时仍由 Bridge 在模型调用前核实。 */
+  async requireClaudeLogin() {
+    if ((await this.login("claude")) === "no")
+      throw new HiveError(
+        "RUNTIME_PROFILE_CONFLICT",
+        serverText("error.runtimeProfiles.loginRequired"),
+      );
+  }
+
+  setHiveDefault(id: string): void {
+    this.claudeLaunch(id);
+    this.db
+      .prepare(
+        "INSERT INTO hive_defaults VALUES ('claude', ?) ON CONFLICT(provider) DO UPDATE SET profile_id=excluded.profile_id",
+      )
+      .run(id);
+  }
+
+  claudeStamp(id: string): string {
+    if (id === "cli" || id === "official") return id;
+    const row = this.row("claude", id);
+    return row.revision ? id + "." + row.revision : id;
+  }
+
+  checkClaudeSettings(cwd?: string | null) {
+    const managed = this.credentials.managed;
+    const fragments = path.join(path.dirname(managed), "managed-settings.d");
+    const files = [
+      managed,
+      ...(existsSync(fragments)
+        ? readdirSync(fragments)
+            .filter((name) => name.endsWith(".json"))
+            .map((name) => path.join(fragments, name))
+        : []),
+      ...(cwd && path.resolve(cwd, ".claude") !== path.resolve(this.credentials.claudeDir)
+        ? ["settings.json", "settings.local.json"].map((name) => path.join(cwd, ".claude", name))
+        : []),
+    ];
+    for (const file of files) {
+      if (!existsSync(file)) continue;
+      const raw = readText(file);
+      const settings = raw === undefined ? undefined : record(parseJsonc(raw));
+      if (
+        !settings ||
+        settings.apiKeyHelper ||
+        settings.forceLoginMethod ||
+        Object.keys(record(settings.env) ?? {}).some((k) => claudeRoute.test(k))
+      ) {
+        throw new HiveError(
+          "RUNTIME_PROFILE_CONFLICT",
+          serverText("error.runtimeProfiles.conflict"),
+        );
+      }
+    }
+  }
+
+  /** 显式绑定才走这里。官方沿用原登录，禁用终端和项目里的接入覆盖，托管策略不能被绕开。 */
+  claudeLaunch(id: string, cwd?: string | null) {
+    if (id === "cli") return undefined;
+    this.checkClaudeSettings(cwd);
+    const set: Record<string, string> = { HIVE_CLAUDE_PROFILE: this.claudeStamp(id) };
+    // 指向自定义登录目录时沿用它。默认目录不能显式传入，否则 CLI 会选择另一个钥匙串。
+    if (this.credentials.env.CLAUDE_CONFIG_DIR) set.CLAUDE_CONFIG_DIR = this.credentials.claudeDir;
+    if (id !== "official") {
+      const row = this.row("claude", id);
+      try {
+        const url = new URL(row.base_url);
+        if (
+          !["https:", "http:"].includes(url.protocol) ||
+          url.username ||
+          url.password ||
+          url.search ||
+          url.hash
+        )
+          throw new Error();
+        const key = this.key(row);
+        if (!key.trim() || key === CC_SWITCH_PROXY_KEY) throw new Error();
+        set.ANTHROPIC_BASE_URL = row.base_url;
+        // 只固定有依据的类型。未知网关保留 Bearer 兼容行为，不重试其他请求头。
+        const header =
+          claudeAuthEnv(claudeAuthSetting(row.provider_id)) ??
+          this.rememberClaudeAuth(row) ??
+          "ANTHROPIC_AUTH_TOKEN";
+        set[header] = key;
+      } catch {
+        throw new HiveError("RUNTIME_PROFILE_INVALID", serverText("error.runtimeProfiles.invalid"));
+      }
+    }
+    const unset = Object.keys({ ...process.env, ...this.credentials.env }).filter((k) =>
+      claudeRoute.test(k),
+    );
+    return { set, unset };
   }
 
   private rows(provider: RuntimeCredentialProvider): Row[] {
@@ -223,7 +356,9 @@ export class RuntimeProfileStore {
         input.name,
         input.baseUrl,
         this.box.seal(input.apiKey),
-        input.providerId ?? null,
+        input.providerId ??
+          (provider === "claude" ? this.inferClaudeAuth(input.baseUrl) : null) ??
+          null,
         input.source,
         at,
         at,
@@ -255,13 +390,15 @@ export class RuntimeProfileStore {
       apiKey: maskSecret(this.key(row)),
       active: !officialActive && this.matches(row, live),
       source: row.source,
-      ...(row.provider_id ? { providerId: row.provider_id } : {}),
+      ...(provider === "claude" ? { claudeAuth: claudeAuthSetting(row.provider_id) } : {}),
+      ...(provider === "codex" && row.provider_id ? { providerId: row.provider_id } : {}),
       updatedAt: row.updated_at,
     }));
     const note = this.blocker(provider);
     return {
       provider,
       profiles,
+      ...(provider === "claude" ? { hiveDefault: this.hiveDefault() } : {}),
       official: official
         ? {
             active: officialActive,
@@ -332,30 +469,57 @@ export class RuntimeProfileStore {
         name: input.name,
         baseUrl: live.baseUrl,
         apiKey: live.apiKey,
-        providerId: this.codexProviderId(provider),
+        providerId: provider === "claude" ? this.claudeKeyType() : this.codexProviderId(provider),
         source: "current",
       });
     }
-    return this.insert(provider, { ...input, source: "hive" });
+    return this.insert(provider, {
+      ...input,
+      ...(provider === "claude" ? { providerId: claudeAuthEnv(input.claudeAuth) } : {}),
+      source: "hive",
+    });
   }
 
-  update(provider: RuntimeCredentialProvider, id: string, input: UpdateRuntimeProfileRequest) {
+  update(
+    provider: RuntimeCredentialProvider,
+    id: string,
+    input: UpdateRuntimeProfileRequest,
+    options: { validateForHive?: boolean } = {},
+  ) {
     const row = this.row(provider, id);
-    this.db
-      .prepare(
-        "UPDATE runtime_profiles SET name = ?, base_url = ?, api_key = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(
-        input.name ?? row.name,
-        input.baseUrl ?? row.base_url,
-        input.apiKey !== undefined ? this.box.seal(input.apiKey) : row.api_key,
-        this.stamp(),
-        id,
-      );
+    const providerId =
+      provider === "claude" && input.claudeAuth !== undefined
+        ? (claudeAuthEnv(input.claudeAuth) ??
+          this.inferClaudeAuth(input.baseUrl ?? row.base_url) ??
+          null)
+        : row.provider_id;
+    // 正在使用的配置必须能启动才提交，失败时连同密钥和版本号一起回滚。
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE runtime_profiles SET name = ?, base_url = ?, api_key = ?, provider_id = ?, updated_at = ?, revision = ? WHERE id = ?",
+        )
+        .run(
+          input.name ?? row.name,
+          input.baseUrl ?? row.base_url,
+          input.apiKey !== undefined ? this.box.seal(input.apiKey) : row.api_key,
+          providerId,
+          this.stamp(),
+          input.baseUrl !== undefined ||
+            input.apiKey !== undefined ||
+            providerId !== row.provider_id
+            ? randomUUID()
+            : (row.revision ?? null),
+          id,
+        );
+      if (options.validateForHive) this.claudeLaunch(id);
+    })();
   }
 
   remove(provider: RuntimeCredentialProvider, id: string) {
     this.row(provider, id);
+    if (provider === "claude" && id === this.hiveDefault())
+      throw new HiveError("RUNTIME_PROFILE_IN_USE", serverText("error.runtimeProfiles.inUse"));
     this.db.prepare("DELETE FROM runtime_profiles WHERE id = ?").run(id);
   }
 
@@ -388,7 +552,7 @@ export class RuntimeProfileStore {
         name: saved,
         baseUrl: live.baseUrl,
         apiKey: live.apiKey,
-        providerId: this.codexProviderId(provider),
+        providerId: provider === "claude" ? this.claudeKeyType() : this.codexProviderId(provider),
         source: "current",
       });
     }
@@ -410,6 +574,35 @@ export class RuntimeProfileStore {
 
   private codexConfig(): string {
     return path.join(this.credentials.codexHome, "config.toml");
+  }
+
+  private inferClaudeAuth(baseUrl: string) {
+    // 官方 API 始终按 API key 处理，地址有效性仍由启动校验负责。
+    try {
+      if (new URL(baseUrl).origin === "https://api.anthropic.com") return "ANTHROPIC_API_KEY";
+    } catch {
+      return undefined;
+    }
+    return this.claudeKeyType(baseUrl);
+  }
+
+  private rememberClaudeAuth(row: Pick<Row, "id" | "base_url">) {
+    const header = this.inferClaudeAuth(row.base_url);
+    if (header) {
+      this.db
+        .prepare(
+          "UPDATE runtime_profiles SET provider_id=? WHERE id=? AND provider='claude' AND provider_id IS NULL",
+        )
+        .run(header, row.id);
+    }
+    return header;
+  }
+
+  private claudeKeyType(baseUrl?: string): string | undefined {
+    const env = record(record(parseJsonc(readText(this.claudeSettings()) ?? ""))?.env);
+    if (baseUrl && !sameUrl(baseUrl, str(env?.ANTHROPIC_BASE_URL))) return undefined;
+    if (str(env?.ANTHROPIC_AUTH_TOKEN)) return "ANTHROPIC_AUTH_TOKEN";
+    return str(env?.ANTHROPIC_API_KEY) ? "ANTHROPIC_API_KEY" : undefined;
   }
 
   private claudeSettings(): string {
@@ -692,12 +885,15 @@ export class RuntimeProfileStore {
 }
 
 /** cc-switch 存的 Claude 供应商：整份 settings.json 快照，地址和 key 在 env 里 */
-function claudeEntry(config: Record<string, unknown> | undefined): Live | undefined {
+function claudeEntry(
+  config: Record<string, unknown> | undefined,
+): (Live & { providerId?: string }) | undefined {
   const env = record(config?.env);
   if (!env) return undefined;
   return {
     baseUrl: str(env.ANTHROPIC_BASE_URL),
     apiKey: str(env.ANTHROPIC_AUTH_TOKEN) ?? str(env.ANTHROPIC_API_KEY),
+    providerId: str(env.ANTHROPIC_AUTH_TOKEN) ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY",
   };
 }
 

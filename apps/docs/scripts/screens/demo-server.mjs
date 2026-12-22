@@ -26,6 +26,7 @@ const { AgentCliManager } = await import(path.join(SERVER, "src/agent-clis.ts"))
 const { WorktreeManager } = await import(path.join(SERVER, "src/worktrees.ts"));
 const { IncidentStore } = await import(path.join(SERVER, "src/incident-store.ts"));
 const { RuntimeCredentialStore } = await import(path.join(SERVER, "src/runtime-credentials.ts"));
+const { RuntimeProfileStore } = await import(path.join(SERVER, "src/runtime-profiles.ts"));
 const { ImStore } = await import(path.join(SERVER, "src/im/im-store.ts"));
 const { SecretBox } = await import(path.join(SERVER, "src/im/secret-box.ts"));
 const { AccessStore } = await import(path.join(SERVER, "src/access-store.ts"));
@@ -1547,6 +1548,28 @@ seedIncidents(seeded);
 // IM 的密钥文件：启动前写飞书连接、Server 起来后读它，两边用同一把
 const imKeyPath = path.join(dataDir, "im.key");
 const feishuTimes = seedFeishu(seeded, imKeyPath);
+// 接入示例只用演示库。第一位跟随公司网关，第二位选择已登录的官方订阅。
+const runtimeCredentials = new RuntimeCredentialStore({
+  home: HOME,
+  env: { HOME },
+  claudeManagedSettings: path.join(HOME, "managed-settings.json"),
+});
+const runtimeProfileOptions = {
+  platform: "darwin",
+  keychainHas: async (service) => service === "Claude Code-credentials",
+};
+const profiles = new RuntimeProfileStore({
+  db: seeded.connection(),
+  box: SecretBox.open(imKeyPath),
+  credentials: runtimeCredentials,
+  ...runtimeProfileOptions,
+});
+const gateway = profiles.create("claude", {
+  name: "公司网关",
+  baseUrl: "https://gateway.example.invalid",
+  apiKey: "demo-only",
+});
+profiles.setHiveDefault(gateway);
 seeded.close();
 
 const token = randomBytes(24).toString("hex");
@@ -1565,12 +1588,8 @@ const app = await buildApp({
   worktreeScan: { initialDelayMs: 1_000, intervalMs: 5_000 },
   // 故障单不去核对 SuperHive 自己仓库的提交：演示数据里不出现真实的代码版本
   incidentRepo: false,
-  // 向导里的 Bee 卡片要读它的配置：只看演示 HOME 里的（还没选服务商），不碰这台电脑的
-  runtimeCredentials: new RuntimeCredentialStore({
-    home: HOME,
-    env: { HOME },
-    claudeManagedSettings: path.join(HOME, "managed-settings.json"),
-  }),
+  runtimeCredentials,
+  runtimeProfileOptions,
   agentClis: new AgentCliManager({
     home: HOME,
     env: { PATH: [...cliDirs, "/usr/bin", "/bin"].join(":"), HOME },
@@ -1608,6 +1627,12 @@ const app = await buildApp({
       return { installed: Boolean(cli), version: cli?.version ?? null };
     },
     listMcp: async () => [],
+    // 展开模型菜单时直接返回示例选项，不启动 CLI 或访问网关。
+    listModels: async (provider) => ({
+      source: "runtime",
+      models: provider === "claude" ? [{ id: "sonnet", label: "Sonnet" }] : [],
+      efforts: [],
+    }),
   },
 });
 await app.listen({ host: "127.0.0.1", port: 0 });

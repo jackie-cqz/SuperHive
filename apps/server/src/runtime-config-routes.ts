@@ -21,6 +21,7 @@ import {
   updateRuntimeConfigFileRequestSchema,
   type RuntimeCredentialProvider,
   createRuntimeProfileRequestSchema,
+  runtimeProfileIdSchema,
   importCcSwitchProvidersRequestSchema,
   switchRuntimeProfileRequestSchema,
   updateRuntimeProfileRequestSchema,
@@ -74,6 +75,9 @@ const ERROR_STATUS: Record<string, number> = {
   RUNTIME_CREDENTIALS_WRITE_FAILED: 500,
   RUNTIME_PROFILE_NOT_SWITCHABLE: 409,
   RUNTIME_PROFILE_NOT_FOUND: 404,
+  RUNTIME_PROFILE_CONFLICT: 409,
+  RUNTIME_PROFILE_INVALID: 400,
+  RUNTIME_PROFILE_IN_USE: 409,
   RUNTIME_PROFILE_NOTHING_TO_SAVE: 409,
   CC_SWITCH_UNAVAILABLE: 404,
   RUNTIME_CONFIG_INVALID: 400,
@@ -420,10 +424,16 @@ export function registerRuntimeConfigRoutes(
       const body = updateRuntimeProfileRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
-        ok.profiles.update(ok.provider, request.params.id, body.data);
-        // 改的可能是正在用的那一套（直接写进配置）
-        supervisor.forgetModels(ok.provider);
-        const fields = (["name", "baseUrl", "apiKey"] as const).filter(
+        const validateForHive =
+          ok.provider === "claude" &&
+          (body.data.baseUrl !== undefined ||
+            body.data.apiKey !== undefined ||
+            body.data.claudeAuth !== undefined) &&
+          supervisor.checkProfileChange(request.params.id, "bound");
+        ok.profiles.update(ok.provider, request.params.id, body.data, { validateForHive });
+        if (ok.provider === "claude") supervisor.profilesChanged();
+        else supervisor.forgetModels(ok.provider);
+        const fields = (["name", "baseUrl", "apiKey", "claudeAuth"] as const).filter(
           (field) => body.data[field] !== undefined,
         );
         audit(request, "update", ok.provider, [`profile:${request.params.id}:${fields.join(",")}`]);
@@ -440,8 +450,39 @@ export function registerRuntimeConfigRoutes(
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
       try {
+        if (
+          supervisor
+            .list()
+            .some(
+              (agent) => agent.provider === ok.provider && agent.profileId === request.params.id,
+            )
+        ) {
+          throw new HiveError("RUNTIME_PROFILE_IN_USE", serverText("error.runtimeProfiles.inUse"));
+        }
         ok.profiles.remove(ok.provider, request.params.id);
         audit(request, "delete", ok.provider, [`profile:${request.params.id}`]);
+        return await profilesResult(ok.store, ok.profiles, ok.provider);
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.post<{ Params: { provider: string } }>(
+    "/api/local/runtime-config/:provider/profiles/default",
+    async (request, reply) => {
+      const ok = beginProfiles(request, reply);
+      if (!ok) return reply;
+      const body = runtimeProfileIdSchema.safeParse(
+        (request.body as { profileId?: unknown } | null)?.profileId,
+      );
+      if (!body.success || ok.provider !== "claude") return badRequest(reply);
+      try {
+        if (body.data === "official") await ok.profiles.requireClaudeLogin();
+        supervisor.checkProfileChange(body.data, "default");
+        ok.profiles.setHiveDefault(body.data);
+        supervisor.profilesChanged();
+        audit(request, "update", ok.provider, ["default", body.data]);
         return await profilesResult(ok.store, ok.profiles, ok.provider);
       } catch (error) {
         return fail(reply, error);

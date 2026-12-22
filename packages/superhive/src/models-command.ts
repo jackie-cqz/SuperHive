@@ -785,6 +785,7 @@ function parseOpenClaw(stdout: string): ModelEntry[] {
  * 都没有就是账号默认，不知道是哪个
  */
 export function claudeConfiguredModel(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.HIVE_CLAUDE_PROFILE) return undefined;
   const fromEnv = env.ANTHROPIC_MODEL?.trim();
   if (fromEnv) return fromEnv;
   const dir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".claude");

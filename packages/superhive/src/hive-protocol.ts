@@ -1,5 +1,19 @@
 // Bridge 自带的一份协议类型，不依赖 @superhive/protocol。改 packages/protocol 的消息字段时同步改这里，
 // 再跑 pnpm typecheck（vitest 不查类型，漏改只有 tsc 能发现）。
+/** 与 agentProfileIdSchema 一致。仅本机启动和设置接口使用，不在房间成员消息中广播。 */
+export type LocalAgentProfile = {
+  profileId?: string;
+  resolvedProfileId?: string;
+  profilePendingRestart?: boolean;
+};
+/** 本机预览与 Hive 独立配置的字段，不参与房间消息。 */
+export type LaunchModelsRequest = {
+  provider: string;
+  profileId?: string;
+  cwd?: string;
+  refresh?: boolean;
+};
+export type ClaudeProfileAuth = "auto" | "api-key" | "bearer";
 export type ParticipantType = "human" | "agent";
 export type ParticipantStatus = "online" | "offline" | "busy";
 

@@ -46,6 +46,7 @@ import type {
   RuntimeCredentialProvider,
   RuntimeMcpStatus,
 } from "@superhive/protocol";
+import type { RuntimeProfileStore } from "./runtime-profiles.js";
 import { readCliEffort } from "./cli-effort.js";
 import { codeVersionAt, packageRootOfCli } from "./code-version.js";
 import {
@@ -134,6 +135,8 @@ export type ProviderProbe = (
 
 export type LocalAgentSupervisorOptions = {
   database: HiveDatabase;
+  runtimeProfiles?: RuntimeProfileStore;
+  onProfileChanged?: (name: string) => void;
   cli: AgentCli;
   /** Agent 连接 Hive 用的地址（本机回环） */
   serverUrl: string;
@@ -297,7 +300,7 @@ export type McpMeasurementResult =
 /** cwd：Agent 的工作目录（Claude 的项目级配置会盖过全局配置，决定它实际用的接口和密钥） */
 export type ModelLister = (
   provider: LocalAgentProvider,
-  context: { cwd?: string },
+  context: { cwd?: string; profileId?: string },
 ) => Promise<LocalAgentModelsResponse>;
 /** 模型列表缓存：起 Codex app-server、跑 opencode models 都要几秒 */
 const MODELS_CACHE_MS = 10 * 60_000;
@@ -354,6 +357,8 @@ export const PROVIDER_COMMANDS: Record<LocalAgentProvider, string> = {
 
 type Runtime = {
   config: LocalAgentConfig;
+  /** 等当前任务结束再换来源，旧进程仍只读旧模型。撤销切换时也用它还原。 */
+  previousModel?: { profile: string; model: string | null };
   child?: ChildHandle | undefined;
   pid: number | null;
   startedAt: number | null;
@@ -390,6 +395,8 @@ type Runtime = {
         guard?: ((agent: LocalAgent) => boolean) | undefined;
         /** 只是为了换成新权限才等着重启：权限又改回启动时的样子就不用重启了 */
         forAccess?: boolean;
+        /** 配置改回正在用的来源时，只取消自动排队的重启。 */
+        forProfile?: boolean;
       }
     | undefined;
   /** 上次自动更新重启时的目标版本：同一个目标只自动重启一次，重启后仍判为旧就不再重试 */
@@ -484,6 +491,7 @@ export const defaultSpawnAgent: SpawnAgent = (command, args, options) => {
   );
   // Agent 是独立进程：不带拉起 Server 的那个 Claude Code / Codex 会话的印记，这次显式给的变量照样盖上去
   const env = independentProcessEnv(options.env, { base: inherited });
+  if (!options.env.HIVE_CLAUDE_PROFILE) delete env.HIVE_CLAUDE_PROFILE;
   if (!logFile) {
     // 输出走管道：随 Server 一起结束；windowsHide 且不继承句柄，Windows 上得到一个看不见的控制台
     const child = spawn(command, args, {
@@ -865,7 +873,9 @@ export class LocalAgentSupervisor {
   private idleTimer?: { cancel(): void } | undefined;
   private checking = false;
 
+  private previousDefault: string;
   constructor(private readonly options: LocalAgentSupervisorOptions) {
+    this.previousDefault = options.runtimeProfiles?.hiveDefault() ?? "cli";
     this.spawnAgent = options.spawn ?? defaultSpawnAgent;
     this.adoptAgent = options.adopt ?? defaultAdoptAgent;
     this.probe = options.probe ?? defaultProbe;
@@ -997,7 +1007,12 @@ export class LocalAgentSupervisor {
           proxy = undefined;
         }
         // 有的运行时要起 CLI 问模型（kimi acp 等）：和 Agent 用同一份 PATH
-        const env = applyProxyEnv(await this.commandEnv(), proxy) as NodeJS.ProcessEnv;
+        const profile = this.profileEnv(provider, context.profileId, context.cwd);
+        const env = applyProxyEnv(
+          applyProxyEnv(await this.commandEnv(), proxy),
+          profile,
+        ) as NodeJS.ProcessEnv;
+        if (!profile) delete env.HIVE_CLAUDE_PROFILE;
         const stdout = await new Promise<string>((resolve, reject) =>
           execFile(
             options.cli.command,
@@ -1084,7 +1099,18 @@ export class LocalAgentSupervisor {
             : await processHasArgument(previous.pid, "--agent-settings");
         runtime.launched = adoptedLaunch(config, previous.commandLine, this.options.home?.());
         // 上一个 Server 改了权限、还没等到它空闲就交接了：接着等它空闲再按新权限重启
-        if (runtime.launched.access !== config.access || runtime.launched.cwd !== config.cwd) {
+        if (this.profilePending(runtime)) {
+          runtime.pendingRestart = {
+            forProfile: true,
+            ...(runtime.launched.access !== config.access || runtime.launched.cwd !== config.cwd
+              ? { forAccess: true }
+              : {}),
+          };
+          this.checkSoon();
+        } else if (
+          runtime.launched.access !== config.access ||
+          runtime.launched.cwd !== config.cwd
+        ) {
           runtime.pendingRestart = { forAccess: true };
           this.appendLog(runtime, "[hive] 权限设置改过还没生效，手上的任务做完后按新权限重启\n");
           this.checkSoon();
@@ -1136,7 +1162,12 @@ export class LocalAgentSupervisor {
       : undefined;
   }
 
-  private writeSettings(config: LocalAgentConfig): string | undefined {
+  private writeSettings(config: LocalAgentConfig, launching = false): string | undefined {
+    const runtime = this.runtimes.get(config.id);
+    const model =
+      !launching && runtime?.child && runtime.previousModel
+        ? runtime.previousModel.model
+        : config.model;
     const file = this.settingsFile(config);
     if (!file) return undefined;
     mkdirSync(path.dirname(file), { recursive: true });
@@ -1145,7 +1176,7 @@ export class LocalAgentSupervisor {
       tmp,
       JSON.stringify({
         mcpDisabled: config.mcpDisabled ?? [],
-        ...(config.model ? { model: config.model } : {}),
+        ...(model ? { model } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
         // 只写 Claude 的：没设过就不写，Bridge 按默认 20 万压缩、缓存时长交给 Claude Code
         ...(config.compactWindow ? { compactWindow: config.compactWindow } : {}),
@@ -1162,6 +1193,7 @@ export class LocalAgentSupervisor {
   updateSettings(
     id: string,
     settings: {
+      profileId?: string | undefined;
       mcpDisabled?: string[] | undefined;
       autoSteer?: boolean | undefined;
       model?: string | null | undefined;
@@ -1179,6 +1211,15 @@ export class LocalAgentSupervisor {
       settings.access !== undefined || settings.cwd !== undefined
         ? this.accessChange(runtime, settings.access, settings.cwd)
         : undefined;
+    if (settings.profileId !== undefined || (accessChange && runtime.config.profileId)) {
+      if (runtime.transitioning)
+        throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restartingSettings"));
+      this.profileEnv(
+        runtime.config.provider,
+        settings.profileId ?? runtime.config.profileId,
+        accessChange ? accessChange.cwd : runtime.config.cwd,
+      );
+    }
     // 自动压缩阈值、缓存时长：只有 Claude Code 有，写进设置文件，下一轮生效
     if (settings.compactWindow !== undefined || settings.cacheTtl !== undefined) {
       if (!supportsClaudeContextSettings(runtime.config.provider)) {
@@ -1210,7 +1251,13 @@ export class LocalAgentSupervisor {
       runtime.config.effort = this.options.database.setLocalAgentEffort(id, effort);
       this.writeSettings(runtime.config);
     }
-    // 模型写进设置文件，Agent 下一轮就按新模型跑，不用重启
+    if (settings.profileId !== undefined) {
+      const before = this.resolvedProfile(runtime.config.profileId);
+      this.options.database.setLocalAgentProfile(id, settings.profileId);
+      runtime.config.profileId = settings.profileId;
+      this.resetProfileModel(runtime, before);
+    }
+    // 显式同时选择新来源和模型时，使用指定的新模型。
     if (settings.model !== undefined) {
       runtime.config.model = this.options.database.setLocalAgentModel(
         id,
@@ -1229,22 +1276,24 @@ export class LocalAgentSupervisor {
         settings.autoSteer ? "1" : "0",
       );
     }
-    if (accessChange) this.applyAccess(runtime, accessChange);
-    if (settings.mcpDisabled === undefined) return this.view(runtime);
-    if (runtime.transitioning) {
-      throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restartingSettings"));
-    }
-    if (!MCP_SELECTABLE.has(runtime.config.provider)) {
-      throw new HiveError(
-        "LOCAL_AGENT_MCP_UNSUPPORTED",
-        serverText("error.localAgent.mcpUnsupported"),
+    if (settings.mcpDisabled !== undefined) {
+      if (runtime.transitioning) {
+        throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restartingSettings"));
+      }
+      if (!MCP_SELECTABLE.has(runtime.config.provider)) {
+        throw new HiveError(
+          "LOCAL_AGENT_MCP_UNSUPPORTED",
+          serverText("error.localAgent.mcpUnsupported"),
+        );
+      }
+      runtime.config.mcpDisabled = this.options.database.setLocalAgentMcpDisabled(
+        id,
+        settings.mcpDisabled,
       );
+      this.writeSettings(runtime.config);
     }
-    runtime.config.mcpDisabled = this.options.database.setLocalAgentMcpDisabled(
-      id,
-      settings.mcpDisabled,
-    );
-    this.writeSettings(runtime.config);
+    if (accessChange) this.applyAccess(runtime, accessChange);
+    if (settings.profileId !== undefined) this.applyProfile(runtime);
     return this.view(runtime);
   }
 
@@ -1289,12 +1338,18 @@ export class LocalAgentSupervisor {
       runtime.launched.cwd === change.cwd
     ) {
       if (runtime.pendingRestart?.forAccess) {
-        runtime.pendingRestart = undefined;
-        this.appendLog(runtime, "[hive] 权限改回了原来的，不用重启了\n");
+        delete runtime.pendingRestart.forAccess;
+        if (!runtime.pendingRestart.forProfile) {
+          runtime.pendingRestart = undefined;
+          this.appendLog(runtime, "[hive] 权限改回了原来的，不用重启了\n");
+        }
       }
       return;
     }
-    const manual = runtime.pendingRestart !== undefined && !runtime.pendingRestart.forAccess;
+    if (runtime.pendingRestart) {
+      if (runtime.pendingRestart.forProfile) runtime.pendingRestart.forAccess = true;
+      return;
+    }
     this.appendLog(
       runtime,
       `[hive] 权限改成 ${change.access}${change.cwd ? `（${change.cwd}）` : ""}，空闲后按新权限重启\n`,
@@ -1306,7 +1361,145 @@ export class LocalAgentSupervisor {
       );
     });
     // 正忙、记下了空闲后重启（restartWhenIdle 同步记下）：人另外点过「重启」的不算只为权限
-    if (runtime.pendingRestart && !manual) runtime.pendingRestart.forAccess = true;
+    this.notePendingReason(runtime, "forAccess");
+  }
+
+  private resolvedProfile(id: string | undefined) {
+    if (id === "default") return this.options.runtimeProfiles?.hiveDefault() ?? "cli";
+    return id ?? "cli";
+  }
+
+  private profileEnv(provider: LocalAgentProvider, id?: string, cwd?: string | null) {
+    if (id === undefined) return undefined;
+    if (provider !== "claude" || !this.options.runtimeProfiles)
+      throw new HiveError(
+        "RUNTIME_PROFILE_UNAVAILABLE",
+        serverText("error.runtimeProfiles.unavailable"),
+      );
+    return this.options.runtimeProfiles.claudeLaunch(this.resolvedProfile(id), cwd);
+  }
+
+  private profileStamp(config: Pick<LocalAgentConfig, "profileId">) {
+    const id = this.resolvedProfile(config.profileId);
+    if (id === "cli") return "cli";
+    // 缺失的绑定仍然可见，用户可在设置中修复。启动时必须重新验证，绝不回退。
+    try {
+      return this.options.runtimeProfiles?.claudeStamp(id) ?? "missing";
+    } catch {
+      return "missing";
+    }
+  }
+
+  // 停机也按上次启动的真实来源判断，不能把未切换的旧会话交给终端。
+  private profilePending(runtime: Runtime) {
+    return (runtime.config.launchedProfile ?? "cli") !== this.profileStamp(runtime.config);
+  }
+
+  private resetProfileModel(runtime: Runtime, before: string) {
+    const { config } = runtime;
+    const next = this.resolvedProfile(config.profileId);
+    if (before === next) return;
+    runtime.previousModel ??= { profile: before, model: config.model };
+    const undo = runtime.previousModel.profile === next;
+    config.model = this.options.database.setLocalAgentModel(
+      config.id,
+      undo ? runtime.previousModel.model : null,
+    );
+    if (undo) delete runtime.previousModel;
+    this.options.onDefaultModelChanged?.([config.name]);
+  }
+
+  private notePendingReason(runtime: Runtime, reason: "forProfile" | "forAccess") {
+    if (runtime.pendingRestart) runtime.pendingRestart[reason] = true;
+  }
+
+  private applyProfile(runtime: Runtime) {
+    if (runtime.transitioning) return;
+    if (!runtime.child || !this.profilePending(runtime)) {
+      if (runtime.pendingRestart?.forProfile) {
+        delete runtime.pendingRestart.forProfile;
+        if (!runtime.pendingRestart.forAccess) runtime.pendingRestart = undefined;
+      }
+      return;
+    }
+    if (runtime.pendingRestart) {
+      if (runtime.pendingRestart.forAccess) runtime.pendingRestart.forProfile = true;
+      return;
+    }
+    void this.restartWhenIdle(runtime.config.id).catch(() => {
+      this.appendLog(runtime, "[hive] 切换接入配置失败，请重启 Agent\n");
+    });
+    this.notePendingReason(runtime, "forProfile");
+  }
+
+  /** 默认值和已绑定的网关都是共享配置。先核完全部工作目录，遇到冲突不写库、不重启。 */
+  checkProfileChange(id: string, target: "default" | "bound"): boolean {
+    const store = this.options.runtimeProfiles;
+    const changingDefault = target === "default";
+    if (!store || id === "cli" || (changingDefault && id === store.hiveDefault())) return false;
+    let inUse = id === store.hiveDefault();
+    const conflicts: string[] = [];
+    for (const { config } of this.runtimes.values()) {
+      if (config.provider !== "claude") continue;
+      if (
+        changingDefault
+          ? config.profileId !== "default"
+          : this.resolvedProfile(config.profileId) !== id
+      )
+        continue;
+      inUse = true;
+      const cwd = checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd;
+      try {
+        store.checkClaudeSettings(cwd);
+      } catch (error) {
+        if (!(error instanceof HiveError) || error.code !== "RUNTIME_PROFILE_CONFLICT") throw error;
+        conflicts.push(config.name);
+      }
+    }
+    if (conflicts.length)
+      throw new HiveError(
+        "RUNTIME_PROFILE_CONFLICT",
+        serverText("error.runtimeProfiles.workspaceConflict", { names: conflicts.join(", ") }),
+      );
+    return inUse;
+  }
+
+  profilesChanged() {
+    this.forgetModels("claude");
+    const before = this.previousDefault;
+    this.previousDefault = this.resolvedProfile("default");
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.config.provider !== "claude") continue;
+      if (runtime.config.profileId === "default") this.resetProfileModel(runtime, before);
+      this.applyProfile(runtime);
+    }
+  }
+
+  /** 接入向导按来源预览，不能让一个网关的模型漏到另一个选择里。 */
+  async launchModels(
+    provider: LocalAgentProvider,
+    profileId?: string,
+    refresh = false,
+    workspace?: string,
+  ) {
+    const cwd =
+      workspace && (provider === "claude" || provider === "codex")
+        ? resolveWorkspace(workspace)
+        : null;
+    this.profileEnv(provider, profileId, cwd);
+    const id = this.resolvedProfile(profileId);
+    if (id === "cli") {
+      if (!cwd) return this.runtimeModels(provider, refresh);
+      const target = { provider, cwd };
+      const { key, cwd: resolved } = this.modelsKey(target);
+      const list = await this.cachedModels(provider, key, resolved, refresh);
+      return this.withCliEffort(this.withCatalog(list, provider), target);
+    }
+    const key = provider + "\u0000profile:" + this.options.runtimeProfiles!.claudeStamp(id);
+    return this.withCatalog(
+      await this.cachedModels(provider, key, undefined, refresh, id),
+      provider,
+    );
   }
 
   /**
@@ -1316,6 +1509,8 @@ export class LocalAgentSupervisor {
   async models(id: string, refresh = false): Promise<LocalAgentModelsResponse> {
     const { config } = this.require(id);
     const { provider } = config;
+    if (this.resolvedProfile(config.profileId) !== "cli")
+      return this.launchModels(provider, config.profileId, refresh);
     const { key, cwd } = this.modelsKey(config);
     // 补资料库信息和 CLI 配置的强度：缓存里存的是 CLI 原样返回的列表
     const list = await this.cachedModels(provider, key, cwd, refresh);
@@ -1353,10 +1548,11 @@ export class LocalAgentSupervisor {
     key: string,
     cwd: string | undefined,
     refresh: boolean,
+    profileId?: string,
   ): Promise<LocalAgentModelsResponse> {
     const cached = this.modelsCache.get(key);
     if (cached && !refresh && this.now() - cached.at < MODELS_CACHE_MS) return cached.result;
-    const result = this.listModels(provider, cwd ? { cwd } : {}).catch(
+    const result = this.listModels(provider, profileId ? { profileId } : cwd ? { cwd } : {}).catch(
       (error: unknown): LocalAgentModelsResponse => ({
         source: "preset",
         models: [],
@@ -1381,7 +1577,7 @@ export class LocalAgentSupervisor {
    */
   private withCliEffort(
     list: LocalAgentModelsResponse,
-    config: LocalAgentConfig,
+    config: Pick<LocalAgentConfig, "provider" | "cwd">,
   ): LocalAgentModelsResponse {
     if (list.efforts.length === 0) return list;
     const home = this.options.home?.();
@@ -1394,8 +1590,13 @@ export class LocalAgentSupervisor {
   }
 
   /** 模型列表按什么缓存：provider；Claude、Codex 再按工作目录（读项目级配置，目录用不了就按主目录，和启动时一样） */
-  private modelsKey(config: LocalAgentConfig): { key: string; cwd: string | undefined } {
+  private modelsKey(config: Pick<LocalAgentConfig, "provider" | "cwd" | "profileId">): {
+    key: string;
+    cwd: string | undefined;
+  } {
     const { provider } = config;
+    if (this.resolvedProfile(config.profileId) !== "cli")
+      return { key: "claude\u0000profile:" + this.profileStamp(config), cwd: undefined };
     const cwd =
       provider === "claude" || provider === "codex"
         ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
@@ -1427,6 +1628,8 @@ export class LocalAgentSupervisor {
    * 工作目录用得了时列表按它缓存，用不了时按主目录，两个都看
    */
   private knownDefaultModel(config: LocalAgentConfig): string | undefined {
+    if (this.resolvedProfile(config.profileId) !== "cli")
+      return this.defaultModels.get("claude\u0000profile:" + this.profileStamp(config));
     const { provider, cwd } = config;
     if ((provider !== "claude" && provider !== "codex") || !cwd) {
       return this.defaultModels.get(provider);
@@ -1802,6 +2005,10 @@ export class LocalAgentSupervisor {
     }
     // 与 `hive join` 一致：可写的档位必须明确工作目录，避免授权到错误目录
     const cwd = request.access === "read-only" ? null : resolveWorkspace(request.cwd);
+    const profileId =
+      request.profileId ??
+      (request.provider === "claude" && this.options.runtimeProfiles ? "default" : undefined);
+    this.profileEnv(request.provider, profileId, cwd);
     const config = this.options.database.createLocalAgent(
       {
         provider: request.provider,
@@ -1809,6 +2016,7 @@ export class LocalAgentSupervisor {
         access: request.access,
         cwd,
         model: request.model ?? null,
+        ...(profileId ? { profileId } : {}),
         ...(request.mcpDisabled && MCP_SELECTABLE.has(request.provider)
           ? { mcpDisabled: [...new Set(request.mcpDisabled)].sort() }
           : {}),
@@ -2331,6 +2539,13 @@ export class LocalAgentSupervisor {
       access: config.access,
       cwd: config.cwd,
       model: config.model,
+      ...(config.provider === "claude" && (config.profileId || this.options.runtimeProfiles)
+        ? {
+            profileId: config.profileId ?? "cli",
+            resolvedProfileId: this.resolvedProfile(config.profileId),
+            ...(this.profilePending(runtime) ? { profilePendingRestart: true } : {}),
+          }
+        : {}),
       effort: config.effort ?? null,
       compactWindow: config.compactWindow ?? null,
       cacheTtl: config.cacheTtl ?? null,
@@ -2439,7 +2654,7 @@ export class LocalAgentSupervisor {
     }
     const cwd = fallback ? fallback.to : config.cwd;
     runtime.launched = { access: runtime.config.access, cwd: runtime.config.cwd };
-    const settingsFile = this.writeSettings(runtime.config);
+    const settingsFile = this.writeSettings(runtime.config, true);
     runtime.settingsApplied = settingsFile !== undefined;
     const args = [
       ...this.options.cli.args,
@@ -2475,19 +2690,29 @@ export class LocalAgentSupervisor {
     if (proxyUrl) this.appendLog(runtime, `[hive] 网络代理：${maskProxyUrl(proxyUrl)}\n`);
     else if (proxy?.unset.includes("HTTPS_PROXY"))
       this.appendLog(runtime, "[hive] 网络代理：不用代理\n");
+    const profile = this.profileEnv(config.provider, config.profileId, cwd);
+    const unsetEnv = [...(proxy?.unset ?? []), ...(profile?.unset ?? [])];
     const child = this.spawnAgent(this.options.cli.command, args, {
       cwd: homedir(),
       env: {
         ...proxy?.set,
+        ...profile?.set,
         ...(commandPath ? { PATH: commandPath } : {}),
         // token 走环境变量：命令行参数会被同机其他用户通过 ps 看到
         HIVE_AGENT_TOKEN: this.options.joinToken,
         // 让子进程在 Hive Server 消失（包括被 kill -9）且一段时间内没有回来时自行退出，不留孤儿
         HIVE_SUPERVISOR_PID: String(process.pid),
       },
-      ...(proxy?.unset.length ? { unsetEnv: proxy.unset } : {}),
+      ...(unsetEnv.length ? { unsetEnv } : {}),
       ...(logFile ? { logFile } : {}),
     });
+    delete runtime.previousModel;
+    const stamp = profile?.set.HIVE_CLAUDE_PROFILE ?? "cli";
+    if ((runtime.config.launchedProfile ?? "cli") !== stamp) {
+      this.options.database.setLaunchedProfile(config.id, stamp);
+      runtime.config.launchedProfile = stamp;
+      this.options.onProfileChanged?.(config.name);
+    }
     this.attach(runtime, child, runtime.startedAt);
   }
 

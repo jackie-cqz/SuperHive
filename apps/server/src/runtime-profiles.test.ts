@@ -46,7 +46,7 @@ function fixture(options: Partial<RuntimeProfileStoreOptions> = {}) {
   const settings = path.join(claudeDir, "settings.json");
   const config = path.join(codexHome, "config.toml");
   const readJson = () => JSON.parse(readFileSync(settings, "utf8")) as Record<string, unknown>;
-  return { home, claudeDir, codexHome, db, store, settings, config, readJson };
+  return { home, claudeDir, codexHome, db, store, settings, config, readJson, credentials };
 }
 
 const CLAUDE_SETTINGS = {
@@ -60,6 +60,90 @@ const CLAUDE_SETTINGS = {
 };
 
 describe("RuntimeProfileStore: Claude Code", () => {
+  it("uses the matching API-key header on old profiles and lets a gateway override it without changing the terminal", async () => {
+    const { store, db, settings, readJson } = fixture();
+    const url = "https://gateway.example/api";
+    const terminal = { env: { ANTHROPIC_API_KEY: GW_KEY, ANTHROPIC_BASE_URL: url + "/" } };
+    writeFileSync(settings, JSON.stringify(terminal));
+    const manual = store.create("claude", { name: "Manual", baseUrl: url, apiKey: KIMI_KEY });
+    const old = store.create("claude", { name: "Old", fromCurrent: true });
+    db.prepare("UPDATE runtime_profiles SET provider_id=NULL WHERE id=?").run(old);
+    expect(store.claudeLaunch(old)?.set.ANTHROPIC_API_KEY).toBe(GW_KEY);
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    const another = store.create("claude", {
+      name: "Other",
+      baseUrl: url + "-other",
+      apiKey: CC_KEY,
+      claudeAuth: "api-key",
+    });
+    expect(store.claudeLaunch(another)?.set.ANTHROPIC_API_KEY).toBe(CC_KEY);
+    const first = store.claudeStamp(manual);
+    store.update("claude", manual, { claudeAuth: "bearer" });
+    expect(store.claudeStamp(manual)).not.toBe(first);
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_AUTH_TOKEN).toBe(KIMI_KEY);
+    expect(store.claudeLaunch(manual)?.set).not.toHaveProperty("ANTHROPIC_API_KEY");
+    const list = await store.list("claude");
+    expect(list.profiles.find((p) => p.id === manual)?.claudeAuth).toBe("bearer");
+    expect(JSON.stringify(list)).not.toContain(KIMI_KEY);
+    store.update("claude", manual, { claudeAuth: "auto" });
+    expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    expect(readJson()).toEqual(terminal);
+  });
+
+  it("remembers an inferred header for old and manual profiles after the terminal changes", () => {
+    const { store: previous, db, settings, credentials } = fixture();
+    const baseUrl = "https://gw.example.com";
+    writeFileSync(
+      settings,
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_API_KEY: GW_KEY } }),
+    );
+    const old = previous.create("claude", { name: "Legacy", fromCurrent: true });
+    db.prepare("UPDATE runtime_profiles SET provider_id=NULL WHERE id=?").run(old);
+    const store = new RuntimeProfileStore({
+      db,
+      credentials,
+      box: new SecretBox(Buffer.alloc(32, 7)),
+      platform: "linux",
+      keychainHas: async () => false,
+    });
+    const manual = store.create("claude", { name: "Manual", baseUrl, apiKey: KIMI_KEY });
+    for (const url of ["https://other.example.com", baseUrl]) {
+      writeFileSync(
+        settings,
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: CC_KEY } }),
+      );
+      expect(store.claudeLaunch(old)?.set.ANTHROPIC_API_KEY).toBe(GW_KEY);
+      expect(store.claudeLaunch(manual)?.set.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    }
+    store.update("claude", old, { claudeAuth: "auto" });
+    expect(store.claudeLaunch(old)?.set.ANTHROPIC_AUTH_TOKEN).toBe(GW_KEY);
+  });
+
+  it("pins a copy of the terminal gateway and rotates only on a credential change", () => {
+    const { store, settings, readJson } = fixture();
+    const current = {
+      env: { ANTHROPIC_BASE_URL: "https://company.example", ANTHROPIC_API_KEY: GW_KEY },
+    };
+    writeFileSync(settings, JSON.stringify(current));
+    const id = store.create("claude", { fromCurrent: true, name: "Company" });
+    store.setHiveDefault(id);
+    const first = store.claudeLaunch(id)?.set;
+    expect(first).toMatchObject({
+      ANTHROPIC_API_KEY: GW_KEY,
+      ANTHROPIC_BASE_URL: "https://company.example",
+    });
+    expect(first).not.toHaveProperty("ANTHROPIC_AUTH_TOKEN");
+    store.update("claude", id, { name: "Renamed" });
+    expect(store.claudeLaunch(id)?.set).toEqual(first);
+    store.update("claude", id, { apiKey: KIMI_KEY });
+    const next = store.claudeLaunch(id)?.set;
+    expect(next?.ANTHROPIC_API_KEY).toBe(KIMI_KEY);
+    expect(next?.HIVE_CLAUDE_PROFILE).not.toBe(first?.HIVE_CLAUDE_PROFILE);
+    expect(readJson()).toEqual(current);
+    expect(() => store.remove("claude", id)).toThrow();
+    expect(() => store.claudeLaunch("unavailable")).toThrow();
+  });
+
   it("keeps the current config, switches to a saved one and to the official subscription", async () => {
     const { store, settings, readJson, claudeDir, db } = fixture();
     writeFileSync(settings, JSON.stringify(CLAUDE_SETTINGS, null, 2));
@@ -408,6 +492,44 @@ describe("runtime profile routes", () => {
       listModels,
     };
   }
+
+  it("keeps Hive defaults, model caches and the terminal configuration separate", async () => {
+    const { app, owner, logs, readJson, listModels } = await setup();
+    const url = "/api/local/runtime-config/claude/profiles";
+    const created = await app.inject({
+      method: "POST",
+      url,
+      headers: owner,
+      payload: { name: "Personal", baseUrl: "https://personal.example", apiKey: KIMI_KEY },
+    });
+    expect(created.json().profiles.hiveDefault).toBe("cli");
+    const profileId = created.json().profiles.profiles[0].id as string;
+    const select = { method: "POST" as const, url: url + "/default", payload: { profileId } };
+    expect((await app.inject(select)).statusCode).toBe(401);
+    const selected = await app.inject({ ...select, headers: owner });
+    expect(selected.json().profiles.hiveDefault).toBe(profileId);
+    expect(selected.body).not.toContain(KIMI_KEY);
+    const models = (id: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/local/launch-models",
+        headers: owner,
+        payload: { provider: "claude", profileId: id },
+      });
+    for (const id of ["default", profileId, "official", "cli"])
+      expect((await models(id)).statusCode).toBe(200);
+    expect(listModels).toHaveBeenCalledTimes(3);
+    expect(listModels).toHaveBeenCalledWith("claude", { profileId });
+    expect(listModels).toHaveBeenCalledWith("claude", { profileId: "official" });
+    const remove = () =>
+      app.inject({ method: "DELETE", url: url + "/" + profileId, headers: owner });
+    expect((await remove()).statusCode).toBe(409);
+    await app.inject({ ...select, headers: owner, payload: { profileId: "cli" } });
+    expect((await remove()).statusCode).toBe(200);
+    expect((await models(profileId)).statusCode).toBe(404);
+    expect(readJson()).toEqual(CLAUDE_SETTINGS);
+    expect(logs.join(" ")).not.toContain(KIMI_KEY);
+  });
 
   it("adds, switches and opens the login terminal for the local owner, without logging keys", async () => {
     const { app, owner, logs, openTerminal, readJson, listModels } = await setup();

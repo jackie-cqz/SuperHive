@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   createLocalAgentRequestSchema,
+  launchModelsRequestSchema,
   localAgentAutoUpdateSchema,
   localAgentProviderSchema,
   repairWorktreeRequestSchema,
@@ -134,6 +135,10 @@ const ERROR_STATUS: Record<string, number> = {
   LOCAL_AGENT_MCP_UNSUPPORTED: 400,
   LOCAL_AGENT_EFFORT_UNSUPPORTED: 400,
   LOCAL_AGENT_CONTEXT_UNSUPPORTED: 400,
+  RUNTIME_PROFILE_NOT_FOUND: 404,
+  RUNTIME_PROFILE_UNAVAILABLE: 400,
+  RUNTIME_PROFILE_CONFLICT: 409,
+  RUNTIME_PROFILE_INVALID: 400,
   LOCAL_AGENT_MCP_LIST_FAILED: 502,
   LOCAL_AGENT_BUSY: 409,
   LOCAL_AGENT_CONFIG_CHANGED: 409,
@@ -1289,6 +1294,30 @@ export function registerLocalAgentRoutes(
     return { autoUpdate: supervisor!.autoUpdateEnabled() };
   });
 
+  app.post("/api/local/launch-models", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const input = launchModelsRequestSchema.safeParse(request.body);
+    if (!input.success)
+      return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
+    try {
+      return await supervisor!.launchModels(
+        input.data.provider,
+        input.data.profileId,
+        input.data.refresh,
+        input.data.cwd,
+      );
+    } catch (error) {
+      return fail(reply, error);
+    }
+  });
+
+  function requiresClaudeLogin(selection: string) {
+    return (
+      selection === "official" ||
+      (selection === "default" && rooms.runtimeProfiles?.hiveDefault() === "official")
+    );
+  }
+
   app.post("/api/local/agents", async (request, reply) => {
     const caller = authorize(request, reply);
     if (!caller) return reply;
@@ -1296,6 +1325,11 @@ export function registerLocalAgentRoutes(
     if (!parsed.success)
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
     try {
+      if (
+        parsed.data.provider === "claude" &&
+        requiresClaudeLogin(parsed.data.profileId ?? "default")
+      )
+        await rooms.runtimeProfiles?.requireClaudeLogin();
       const { rejoinParticipantId, roomIdentity, name } = parsed.data;
       if (rejoinParticipantId || roomIdentity) {
         if (!rooms.members)
@@ -1563,14 +1597,18 @@ export function registerLocalAgentRoutes(
   function sessionFor(id: string, roomId: string | undefined) {
     const agent = supervisor!.get(id);
     const session = roomId ? rooms.agentSession?.(roomId, agent.name) : undefined;
-    const command = session
-      ? resumeCommand({
-          provider: agent.provider,
-          sessionId: session.sessionId,
-          cwd: session.cwd,
-          platform: process.platform,
-        })
-      : undefined;
+    // 终端只知道 CLI 全局配置，不能在那里把独立会话交给另一个供应商。
+    const command =
+      session &&
+      !agent.profilePendingRestart &&
+      (!agent.resolvedProfileId || agent.resolvedProfileId === "cli")
+        ? resumeCommand({
+            provider: agent.provider,
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            platform: process.platform,
+          })
+        : undefined;
     return { agent, session, command };
   }
 
@@ -1779,8 +1817,15 @@ export function registerLocalAgentRoutes(
     if (!parsed.success)
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
     try {
+      if (parsed.data.profileId && requiresClaudeLogin(parsed.data.profileId))
+        await rooms.runtimeProfiles?.requireClaudeLogin();
       const before = supervisor!.get(request.params.id);
       const agent = supervisor!.updateSettings(request.params.id, parsed.data);
+      if (parsed.data.profileId !== undefined && before.profileId !== agent.profileId)
+        request.log.info(
+          { agentId: agent.id, profileId: agent.profileId },
+          "local agent profile changed",
+        );
       // 头像或模型变了（「自动」头像按模型认厂商）：各房间成员列表里的头像跟着换
       if (
         (parsed.data.avatar !== undefined && before.avatar !== agent.avatar) ||

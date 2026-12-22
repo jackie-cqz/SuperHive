@@ -24,6 +24,27 @@ const lists = new Map([
 ]);
 
 describe("agent models", () => {
+  it("uses the selected Claude profile for both aliases and defaults", () => {
+    const profiles = new Map(lists).set("claude:work", {
+      source: "runtime",
+      efforts: [],
+      models: [{ id: "opus", label: "Enterprise", isDefault: true }],
+    });
+    const members = [
+      { name: "work", provider: "claude" as const, model: null, resolvedProfileId: "work" },
+      { name: "personal", provider: "claude" as const, model: "opus", resolvedProfileId: "cli" },
+    ];
+    expect(memberModel({ username: "work" }, members, profiles)).toEqual({
+      id: "opus",
+      name: "Enterprise",
+    });
+    expect(memberModel({ username: "personal" }, members, profiles)).toEqual({
+      id: "opus",
+      name: "Opus",
+    });
+    expect(memberModel({ username: "work" }, members, lists)).toBeUndefined();
+  });
+
   it("names a model from the runtime list, then Claude ids, else the id", () => {
     expect(modelDisplayName("zhipu/glm-5.3", omp)).toBe("GLM 5.3");
     expect(modelDisplayName("zhipu/glm-5.3-flash", omp)).toBe("zhipu/glm-5.3-flash");

@@ -26,6 +26,20 @@ export const SCALE = 2;
 export const TIME_ZONE = process.env.TZ || "Asia/Shanghai";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 两张接入图共用同一视口和新建示例，等到演示网关就绪再选择模型。
+const launchFrame = { room: "web", width: 1280, height: 955 };
+const claudeLaunch = [
+  `__shot.click(".sidebar-agent-entry")`,
+  `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
+  `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
+  `__shot.find(".launch-fields .agent-settings-field [role=combobox]:enabled", (el) => /公司网关|Company gateway/.test(el.textContent))`,
+  `__shot.setInput(".launch-fields input", "Alex-claude")`,
+  // 文件夹卡片里的路径不经过 tildeHome，改用显示用的 ~ 写法。
+  `__shot.click(".folder-field-type")`,
+  `__shot.setInput(".folder-field input", "~/work/web")`,
+  `__shot.click(".folder-field-type")`,
+];
+
 /**
  * 每张图：打开哪个房间、视口多大、先做什么、截哪一块。
  * prepare / clip 是在页面里执行的脚本；clip 返回 CSS 像素的矩形，pad 往外留白。
@@ -168,36 +182,37 @@ export const SHOTS = [
     clip: `__shot.rect("[role=dialog]")`,
   },
   {
-    // 接入弹窗第 2 步：选本机权限，默认完全访问
+    // 接入第 2 步，展开当前成员的权限菜单。
     name: "agent-access",
-    room: "web",
+    ...launchFrame,
     prepare: [
-      `__shot.click(".sidebar-agent-entry")`,
-      `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      `__shot.find("[role=dialog] [role=radiogroup]")`,
+      ...claudeLaunch,
       `__shot.isolate(".agent-dialog-layer")`,
+      `__shot.click(".launch-access [role=combobox]")`,
+      `__shot.find(".select-panel [role=option]")`,
     ],
-    clip: `__shot.rect("[role=dialog]")`,
+    clip: `__shot.launchDialog(["[role=dialog]", ".select-panel"])`,
   },
   {
-    // 接入弹窗第 3 步：名称、数量、工作目录、本机 MCP，在本机启动
+    // 第一位使用工作区和 Sonnet，第二位改用官方订阅后模型自动恢复为默认。
     name: "agent-launch",
-    room: "web",
-    height: 1100,
+    ...launchFrame,
     prepare: [
-      `__shot.click(".sidebar-agent-entry")`,
-      `__shot.click("[role=dialog] [role=radio]", (el) => /Claude Code/.test(el.textContent))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      `__shot.click("[role=dialog] button", (el) => /^(下一步|Next)/.test(el.textContent.trim()))`,
-      // 工作目录预填的是演示 HOME 下的真实路径（文件夹卡片上的字不经过 tildeHome）：点「手动输入路径」
-      // 换成显示用的 ~ 写法，再收起输入框，卡片上显示 web 和 ~/work/web
-      `__shot.click(".folder-field-type")`,
-      `__shot.setInput(".folder-field input", "~/work/web")`,
-      `__shot.click(".folder-field-type")`,
+      ...claudeLaunch,
+      `__shot.click(".launch-access [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^(工作区|Workspace)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-fields .launch-field:last-child [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^Sonnet/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-add")`,
+      `__shot.click(".launch-row:not([hidden]) .agent-settings-field [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]:not([aria-disabled=true])", (el) => /^(官方订阅|Official subscription)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-row:not([hidden]) .launch-access [role=combobox]")`,
+      `__shot.click(".select-panel [role=option]", (el) => /^(只读|Read-only)/.test(el.textContent.trim()))`,
+      `__shot.click(".launch-compare")`,
+      `__shot.find(".launch-overview")`,
       `__shot.isolate(".agent-dialog-layer")`,
     ],
-    clip: `__shot.rect("[role=dialog]")`,
+    clip: `__shot.launchDialog(["[role=dialog]"])`,
   },
   {
     // 邀请成员面板：最上面「对方进来后可以」的四个开关（直接干活、执行过程、看工作区文件、再邀请别人）和有效期，
@@ -426,6 +441,13 @@ Object.assign(window.__shot, {
     const right = Math.max(...rects.map((r) => r.right)) + pad.x;
     const bottom = Math.max(...rects.map((r) => r.bottom)) + pad.y;
     return { x: left, y: top, width: right - left, height: bottom - top };
+  },
+  /** 接入弹窗居中时边缘可能落在半像素上，四边都向外取整，保留完整的 10px 留白。 */
+  async launchDialog(selectors) {
+    const r = await this.union(selectors, { x: 10, y: 10 });
+    const x = Math.floor(r.x);
+    const y = Math.floor(r.y);
+    return { x, y, width: Math.ceil(r.x + r.width) - x, height: Math.ceil(r.y + r.height) - y };
   },
   /** 把页面（含 shadow DOM）文字里的演示 HOME 换成 ~；之后新渲染的也换 */
   tildeHome(home) {

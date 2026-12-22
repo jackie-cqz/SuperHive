@@ -736,6 +736,20 @@ export class AgentBridge {
       }
       this.state.workspace = this.options.cwd;
     }
+    const profile =
+      this.options.provider === "claude" ? process.env.HIVE_CLAUDE_PROFILE : undefined;
+    const changed = this.state.claudeProfile !== profile;
+    if (changed) {
+      // 继续使用消息游标和工具副作用记录，但不能跨账户恢复中断会话。
+      if (this.state.inflight) delete this.state.inflight.threadId;
+      for (const history of Object.values(this.state.pendingTools ?? {})) delete history.threadId;
+      this.dropSession();
+      delete this.state.parkedSessions;
+      delete this.state.sessionCost;
+      if (profile) this.state.claudeProfile = profile;
+      else delete this.state.claudeProfile;
+      await this.store.save(this.state);
+    }
     await this.recoverInterruptedExecution();
     // 换新会话时手上有任务、做完前进程退出了：启动时补上，别把旧会话再报给服务端
     if (this.state.newSessionRequested) this.applyNewSession();
