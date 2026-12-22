@@ -5296,6 +5296,8 @@ describe("App mention autocomplete", () => {
     const panel = within(settingsDialog).getByRole("tabpanel", { name: "设备" });
     expect(within(panel).getByRole("heading", { name: "在其他设备登录" })).toBeTruthy();
     expect(within(panel).getByText(/直接以房主身份进入/)).toBeTruthy();
+    expect(within(panel).getByText(/为 SuperHive App 选择房间和权限/)).toBeTruthy();
+    expect(within(panel).getByText("手机配对")).toBeTruthy();
     expect(within(panel).getByRole("button", { name: "显示登录二维码" })).toBeTruthy();
   });
 

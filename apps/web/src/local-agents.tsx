@@ -1,3 +1,4 @@
+import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
 import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
 import {
@@ -372,6 +373,9 @@ export type LocalAgentsState = {
   /** 房主在其他设备上的登录 */
   ownerDevices(): Promise<OwnerDevice[]>;
   revokeOwnerDevice(id: string): Promise<void>;
+  mobileDevices(signal?: AbortSignal): Promise<MobileAccess>;
+  pairMobile(input: MobilePair): Promise<MobilePairCode>;
+  revokeMobile(id: string, pendingOnly?: boolean): Promise<void>;
   /** origin：链接用哪个网页地址；不传用当前页面的（开在 localhost 上时 Server 换成它公布的地址） */
   pairOwnerDevice(origin?: string): Promise<{ url: string; expiresAt: string; qrDataUrl: string }>;
   ownerToken(): Promise<string>;
@@ -1349,6 +1353,28 @@ export function useLocalAgents(
     [request],
   );
 
+  const mobileDevices = useCallback(
+    async (signal?: AbortSignal) =>
+      (await request("/api/local/mobile-devices", { signal })).json() as Promise<MobileAccess>,
+    [request],
+  );
+  const pairMobile = useCallback(
+    async (input: MobilePair) =>
+      (
+        await request("/api/local/mobile-devices", { method: "POST", body: JSON.stringify(input) })
+      ).json() as Promise<MobilePairCode>,
+    [request],
+  );
+  const revokeMobile = useCallback(
+    async (id: string, pendingOnly = false) => {
+      await request(
+        `/api/local/mobile-devices/${encodeURIComponent(id)}${pendingOnly ? "?pending=1" : ""}`,
+        { method: "DELETE" },
+      );
+    },
+    [request],
+  );
+
   const ownerDevices = useCallback(async () => {
     const response = await request("/api/local/owner-devices");
     return ((await response.json()) as { devices: OwnerDevice[] }).devices;
@@ -1842,6 +1868,9 @@ export function useLocalAgents(
     decideRuleProposal,
     ownerDevices,
     revokeOwnerDevice,
+    mobileDevices,
+    pairMobile,
+    revokeMobile,
     pairOwnerDevice,
     ownerToken,
     runtimeCredentials,

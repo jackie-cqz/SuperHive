@@ -472,9 +472,10 @@ export class AttachmentStore {
 
   /**
    * 房间里随消息发出、仍可读的附件（产物面板用）：没撤回、所属消息还在且没撤回。
-   * 新消息在前；同一条消息里的附件按上传顺序。只给元数据，不含本机路径。
+   * 新消息在前，同一条消息里的附件按上传顺序。只给元数据，不含本机路径。
+   * SQLite 的 LIMIT -1 不限条数，桌面端需要完整历史来合并同名版本。
    */
-  listSent(roomId: string): SentAttachment[] {
+  listSent(roomId: string, limit = -1): SentAttachment[] {
     const rows = this.db
       .prepare(
         `SELECT a.*, m.seq AS message_seq, m.sender_id, m.sender_name, m.sender_type,
@@ -482,9 +483,9 @@ export class AttachmentStore {
           FROM attachments a JOIN messages m ON m.id = a.message_id
           WHERE a.room_id = ? AND m.room_id = a.room_id
             AND a.revoked_at IS NULL AND m.deleted_at IS NULL
-          ORDER BY m.seq DESC, a.rowid ASC`,
+          ORDER BY m.seq DESC, a.rowid ASC LIMIT ?`,
       )
-      .all(roomId) as Array<
+      .all(roomId, limit) as Array<
       AttachmentRow & {
         message_seq: number;
         sender_id: string;

@@ -612,7 +612,7 @@
 }
 
 .room-item.active .room-item-pin {
-  color: var(--chat-amber);
+  color: var(--chat-ink);
 }
 
 .room-item {
@@ -630,8 +630,7 @@
 /* 当前房间常亮底色；右侧状态和其它房间一样，齿轮只在悬停或键盘聚焦时出现，
    鼠标点进房间后按钮留着的焦点不算（用 :focus-visible 而不是 :focus-within） */
 .room-item.active {
-  background: var(--chat-selected);
-  box-shadow: inset 3px 0 var(--chat-marker);
+  background: var(--bg-active);
 }
 
 .room-item:has(.room-unread) .room-item-name {
@@ -640,8 +639,8 @@
 }
 
 .room-item.active .room-item-name {
-  color: var(--chat-amber);
-  font-weight: var(--weight-semibold);
+  color: var(--chat-ink);
+  font-weight: 650;
 }
 
 .room-item-main {
@@ -1592,6 +1591,11 @@
 
   .members-panel {
     border-left: 1px solid CanvasText;
+  }
+
+  .room-item.active .room-item-name {
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
   }
 
   .side-tabs::before {

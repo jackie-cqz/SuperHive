@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MobileDevicesPanel } from "./mobile-devices";
 import { confirmAction } from "./confirm-dialog";
 import {
   normalizePublicUrl,
@@ -522,6 +523,7 @@ export function OwnerDevicesPanel({
     <div className="settings-group owner-devices-panel">
       {local.mode === "local" && lan && <LanAccessGroup lan={lan} />}
       {showPublicUrl && <PublicUrlSettings local={local} lan={lan} />}
+      {showPublicUrl && local.mode === "local" && <MobileDevicesPanel local={local} />}
       {local.mode !== "device" && !lanOff && <ShareAddressRow />}
       {lanOff ? (
         <LanShareNote
