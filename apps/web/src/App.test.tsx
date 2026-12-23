@@ -1103,6 +1103,76 @@ describe("App mention autocomplete", () => {
     expect(models()).toEqual(["GPT-5.4"]);
   });
 
+  it("keeps the last ID in compact and expanded rows when a binding is pending or absent", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localApi.enabled = true;
+    const at = new Date().toISOString();
+    const members = ["Orchid", "Moving", "Remote", "Active"].map((name, index) => ({
+      ...participant(`00000000-0000-4000-8000-00000000000${index + 2}`, name, "agent"),
+      provider: "claude" as const,
+      lastModel: { id: "shared", at },
+    }));
+    localApi.agents = ["Elsewhere", "Orchid", "Moving", "Active"].map((name, index) =>
+      localAgent({
+        id: `00000000-0000-4000-8000-00000000001${index}`,
+        name,
+        provider: "claude",
+        status: "running",
+        cwd: null,
+        profilePendingRestart: name === "Orchid",
+        accessPendingRestart: name === "Moving",
+        ...(name === "Elsewhere" ? { roomScope: { mode: "selected", rooms: ["other"] } } : {}),
+      }),
+    );
+    const original = globalThis.fetch;
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const match = /\/api\/local\/agents\/([^/]+)\/models$/.exec(String(input));
+      if (!match) return original(input, init);
+      requests.push(match[1]!);
+      const label = match[1] === localApi.agents[3]!.id ? "Project" : "Personal";
+      return jsonResponse({ source: "runtime", models: [{ id: "shared", label }], efforts: [] });
+    });
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    act(() => {
+      socket.open();
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, ...members],
+        messages: [],
+        latestSeq: 0,
+      });
+    });
+    const sidebar = within(screen.getByLabelText("成员列表"));
+    const labels = (selector: string) =>
+      Object.fromEntries(
+        members.map(({ username }) => [
+          username,
+          sidebar.getByText(username).closest(".member")?.querySelector(selector)?.textContent,
+        ]),
+      );
+    await waitFor(() =>
+      expect(labels(".member-model")).toEqual({
+        Orchid: "shared",
+        Moving: "shared",
+        Remote: "shared",
+        Active: "Project",
+      }),
+    );
+    expect(requests).toEqual([localApi.agents[3]!.id]);
+    fireEvent.click(screen.getByRole("button", { name: "显示详情" }));
+    expect(labels(".member-info")).toEqual({
+      Orchid: expect.stringContaining("shared"),
+      Moving: expect.stringContaining("shared"),
+      Remote: expect.stringContaining("shared"),
+      Active: expect.stringContaining("Project"),
+    });
+  });
+
   it("distinguishes stopped local, removed local and remote agents and prefills recovery", async () => {
     const user = userEvent.setup();
     localStorage.setItem("superhive.username", "Alice");

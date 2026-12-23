@@ -78,7 +78,7 @@
 }
 
 /* 待答和放行的英文都以 Waiting for 开头。窄栏写短语，保留原文给读屏、任务提示和详情。 */
-@container member-line (max-width: 300px) {
+@container member-line (max-width: 340px) {
   .member-brief.warning:not(.member-limit):lang(en),
   .member-badges:not(:empty) + .member-brief.warning {
     --short-size: var(--text-xs);
@@ -178,8 +178,9 @@
   content: "i" / "";
 }
 
-/* 窄栏同时出现几个异常时，把小圆标排在头像高度内，避免把名字挤到 0 宽。 */
-@container member-line (max-width: 190px) {
+/* 四个圆标单排宽 76px，连同英文 Lead、忙碌点、Approval 和间距约占 187px。
+ * 至少为名字再留 40px，空间不够时把圆标排在头像高度内。 */
+@container member-line (max-width: 230px) {
   .member-name-row[data-badges="dot"] .member-badges:has(.member-badge:nth-child(2)) {
     display: grid;
     grid-auto-flow: column;
@@ -197,8 +198,8 @@
 /* 并排显示两个操作时，若异常标记和提醒同时出现，先给名字腾位置。
  * 「主」和忙碌点保留给读屏，展开详情后仍能看到。 */
 @container member-line (max-width: 160px) {
-  .member-name-row:has(.member-badges:not(:empty) + .member-brief:not(.optional))
-    :is(.member-lead-mark, .status-dot) {
+  .member-name-row:has(.member-brief:not(.optional)) .member-lead-mark,
+  .member-name-row:has(.member-badges:not(:empty) + .member-brief:not(.optional)) .status-dot {
     position: absolute;
     clip-path: inset(50%);
   }

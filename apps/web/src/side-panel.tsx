@@ -194,10 +194,11 @@ export function SidePanel({
             agent.status === "running" &&
             !agent.settingsPendingRestart &&
             !agent.profilePendingRestart &&
+            !agent.accessPendingRestart &&
             agentJoinsRoom(agent.roomScope, currentRoomId),
         )
       : [];
-  const runtimeModels = useRuntimeModels(local.canManage ? local.agents : [], local.models);
+  const runtimeModels = useRuntimeModels(roomAgents, local.models);
   const progressCount = progressGroups.attention.length;
   const progressHint = progressCount ? t("需要你处理 {0} 件", { 0: progressCount }) : t("进展");
   const reconnectHint = (participant: Participant) =>
