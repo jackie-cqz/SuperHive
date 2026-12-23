@@ -2713,6 +2713,262 @@ describe("App mention autocomplete", () => {
     return { socket, a, b, sessions, row, composer, draft, list, message };
   }
 
+  it("展开后只高亮当前会话，右键和更多操作独立，主对话不冒泡到房间菜单", async () => {
+    const { row, list, a } = await renderRoomSessions(true);
+    const main = row("主对话");
+    const item = row("设计稿");
+    const room = item.closest(".room-item")!;
+    const current = () => [...room.querySelectorAll('[aria-current="true"]')];
+    expect(current()).toEqual([main]);
+    fireEvent.click(item);
+    expect(room.classList.contains("active")).toBe(false);
+    expect(current()).toEqual([item]);
+    for (const target of [
+      main,
+      main.closest(".session-branch")!,
+      screen.getByText("查看全部会话"),
+    ]) {
+      fireEvent.contextMenu(target);
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    fireEvent.contextMenu(row("发布包"), { clientX: 128, clientY: 140 });
+    const menu = screen.getByRole("menu", { name: "发布包" });
+    expect(menu.textContent).not.toMatch(/清空房间|删除房间|管理房间/);
+    expect(within(menu).getByText("删除子话题")).toBeTruthy();
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(document.activeElement).toBe(row("发布包"));
+    expect(current()).toEqual([item]);
+    expect(list().textContent).toContain("设计正文");
+    const trigger = screen.getByLabelText("子话题「设计稿」的更多操作");
+    const user = userEvent.setup();
+    await user.click(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    await user.click(trigger);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    await user.click(trigger);
+    fireEvent.pointerDown(document.body, { button: 0 });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    await user.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
+    expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([a]);
+    expect(document.activeElement).toBe(trigger);
+    await user.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "取消置顶" }));
+    expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([]);
+    await user.click(trigger);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Enter" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(current()).toEqual([item]);
+    fireEvent.contextMenu(room.querySelector(".room-item-main")!);
+    expect(screen.getByRole("menu").textContent).toMatch(/管理房间/);
+  });
+
+  it("删除子话题默认取消，确认只发送目标 ID，切换后的草稿不受迟到回复影响", async () => {
+    const { row, socket, a, b, sessions, draft, composer, list } = await renderRoomSessions(true);
+    fireEvent.click(row("设计稿"));
+    draft("核对草稿");
+    const trigger = screen.getByLabelText("子话题「发布包」的更多操作");
+    const open = async () => {
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("menuitem", { name: "删除子话题" }));
+      const prompt = await screen.findByRole("alertdialog");
+      expect(prompt.textContent).toContain("# general / 发布包");
+      expect(document.activeElement).toBe(within(prompt).getByText("取消").closest("button"));
+      return prompt;
+    };
+    const sent = () =>
+      vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === "DELETE");
+    const cancel = await open();
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+    expect(sent()).toHaveLength(0);
+    const confirm = await open();
+    let resolve!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise<Response>((done) => {
+        resolve = done;
+      }),
+    );
+    fireEvent.click(within(confirm).getByRole("button", { name: "删除子话题" }));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(String(sent()[0]![0])).toMatch(new RegExp("/api/rooms/general/sessions/" + b + "$"));
+    expect(JSON.parse(String(sent()[0]![1]?.body))).toEqual({ confirm: true, latestSeq: 3 });
+    const room = {
+      ...roomSummary("general"),
+      sessions: sessions.filter((item) => item.id !== b),
+      latestSeq: 2,
+    };
+    act(() => socket.serverEvent({ type: "rooms.changed", room }));
+    expect(row("发布包")).toBeUndefined();
+    expect(composer().value).toBe("核对草稿");
+    fireEvent.click(row("主对话"));
+    draft("仍在主对话");
+    await act(async () => resolve(jsonResponse({ id: b, room })));
+    expect(list().textContent).toContain("原始需求");
+    expect(composer().value).toBe("仍在主对话");
+    fireEvent.click(row("设计稿"));
+    fireEvent.keyDown(composer(), { key: "Enter", code: "Enter" });
+    expect(
+      socket.sent.map((raw) => JSON.parse(raw)).filter((e) => e.type === "message.send"),
+    ).toEqual([expect.objectContaining({ sessionId: a, content: "核对草稿" })]);
+  });
+
+  it("另一窗口删除当前子话题自动回到主对话，最后一个删除后恢复房间高亮", async () => {
+    const { row, socket, a, sessions, draft, composer, list } = await renderRoomSessions(true);
+    draft("主对话草稿");
+    fireEvent.click(row("设计稿"));
+    draft("设计稿草稿");
+    const parent = row("主对话").closest(".room-item")!;
+    fireEvent.contextMenu(row("设计稿"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: {
+          ...roomSummary("general"),
+          latestSeq: 3,
+          sessions: sessions.filter((item) => item.id !== a),
+        },
+      }),
+    );
+    expect(composer().value).toBe("主对话草稿");
+    expect(localStorage.getItem("superhive.draft.alice.general/" + a)).toBeNull();
+    expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([]);
+    expect(row("主对话").getAttribute("aria-current")).toBe("true");
+    expect(list().textContent).toContain("原始需求");
+    fireEvent.click(row("发布包"));
+    act(() =>
+      socket.serverEvent({ type: "rooms.changed", room: roomSummary("general", { latestSeq: 1 }) }),
+    );
+    expect(parent.querySelector(".session-branch")).toBeNull();
+    expect(parent.classList.contains("active")).toBe(true);
+    expect(composer().value).toBe("主对话草稿");
+    expect(list().textContent).not.toContain("发布正文");
+  });
+
+  it("同名子话题单独标记，远端删除菜单目标或最后一项后仍能回焦", async () => {
+    const { row, socket, b, sessions } = await renderRoomSessions(true);
+    const same = sessions.map((item) => (item.id === b ? { ...item, title: "设计稿" } : item));
+    const publish = (kept: typeof sessions) =>
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: { ...roomSummary("general"), latestSeq: kept.length, sessions: kept },
+        }),
+      );
+    publish(same);
+    const main = row("主对话").closest(".room-item")!.querySelector(".room-item-main")!;
+    fireEvent.contextMenu(row("设计稿 · #3"));
+    expect(screen.getByRole("menu", { name: "设计稿 · #3" })).toBeTruthy();
+    publish(same.filter((item) => item.id !== b));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(main);
+    expect(row("设计稿").textContent).not.toContain("#");
+    fireEvent.click(screen.getByText("查看全部会话"));
+    const dialog = screen.getByRole("dialog", { name: "general 的会话" });
+    fireEvent.click(within(dialog).getByLabelText("子话题「设计稿」的更多操作"));
+    publish([]);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(within(dialog).getByRole("searchbox"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(document.activeElement).toBe(main);
+  });
+
+  it("子话题菜单随着任务状态禁用和恢复删除，写入冲突不切换会话", async () => {
+    const { row, socket, a, message, list } = await renderRoomSessions(true);
+    const now = new Date().toISOString();
+    const update = (status: Invocation["status"]) =>
+      act(() =>
+        socket.serverEvent({
+          type: "invocation.updated",
+          invocation: {
+            id: "00000000-0000-4000-8000-000000000063",
+            roomId: "general",
+            sessionId: a,
+            messageId: message(2, "").id,
+            agentId: "00000000-0000-4000-8000-000000000051",
+            agentName: "worker",
+            requesterName: "Alice",
+            requesterType: "human",
+            status,
+            attempts: 1,
+            createdAt: now,
+            updatedAt: now,
+          },
+        }),
+      );
+    fireEvent.click(row("设计稿"));
+    fireEvent.contextMenu(row("设计稿"));
+    const remove = () => screen.getByRole<HTMLButtonElement>("menuitem", { name: /删除子话题/ });
+    expect(remove().disabled).toBe(false);
+    for (const status of [
+      "queued",
+      "running",
+      "cancelling",
+      "waiting_human",
+      "blocked",
+      "timed_out",
+    ] as const) {
+      update(status);
+      expect(remove().disabled).toBe(true);
+      expect(remove().textContent).toContain("有未完成任务");
+    }
+    update("completed");
+    expect(remove().disabled).toBe(false);
+    fireEvent.click(remove());
+    const confirm = await screen.findByRole("alertdialog");
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({ error: "子话题的消息有变化，请查看后再删除。" }, 409),
+    );
+    fireEvent.click(within(confirm).getByRole("button", { name: "删除子话题" }));
+    const error = await screen.findByText("子话题的消息有变化，请查看后再删除。");
+    fireEvent.click(
+      within(error.closest('[role="alertdialog"]') as HTMLElement).getByText("知道了"),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(list().textContent).toContain("设计正文");
+    expect(row("设计稿").getAttribute("aria-current")).toBe("true");
+  });
+
+  it("从已归档列表删除子话题，回焦搜索框，侧栏保留当前选中", async () => {
+    const { row, a, b, sessions } = await renderRoomSessions(true);
+    fireEvent.click(row("发布包"));
+    const archived = sessions.map((item) => (item.id === a ? { ...item, archived: true } : item));
+    fireEvent.contextMenu(row("设计稿"));
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ id: a, sessions: archived }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档" }));
+    await waitFor(() => expect(row("设计稿")).toBeUndefined());
+    fireEvent.click(screen.getByText("查看全部会话"));
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByText("已归档"));
+    const trigger = within(dialog).getByLabelText("子话题「设计稿」的更多操作");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: "恢复" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除子话题" }));
+    const confirm = await screen.findByRole("alertdialog");
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({
+        id: a,
+        room: {
+          ...roomSummary("general"),
+          sessions: sessions.filter((i) => i.id !== a),
+          latestSeq: 3,
+        },
+      }),
+    );
+    fireEvent.click(within(confirm).getByRole("button", { name: "删除子话题" }));
+    await within(dialog).findByText("没有已归档的会话");
+    expect(document.activeElement).toBe(within(dialog).getByRole("searchbox"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(row("发布包").getAttribute("aria-current")).toBe("true");
+    expect(
+      vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/" + b)),
+    ).toHaveLength(0);
+  });
+
   it("从贴底的主对话切到子会话再定位原文，恢复位置的滚动事件不能打断定位", async () => {
     // 贴底跟随与高亮定位分别观察同一个列表，尺寸变化须通知所有仍在监听的观察者。
     const listeners = new Set<() => void>();

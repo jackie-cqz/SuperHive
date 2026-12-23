@@ -24,8 +24,14 @@
   padding-right: 4px;
 }
 .session-branch {
-  margin: 2px 0 4px 24px;
-  padding-left: 7px;
+  position: relative;
+  padding: 2px 0 4px 32px;
+}
+/* 缩进也属于会话列表，空白处右击不能落在父房间上。 */
+.session-branch::before {
+  content: "";
+  position: absolute;
+  inset: 2px auto 4px 24px;
   border-left: 1px solid var(--border-heavy);
 }
 .session-row,
@@ -121,10 +127,21 @@
   gap: 4px;
   padding-block: 2px;
 }
-.session-entry .session-row {
+.session-dialog .session-row {
   height: 32px;
   padding-block: 0;
   font-size: var(--text-base);
+}
+.session-branch .session-entry {
+  gap: 2px;
+  padding: 0;
+}
+.session-branch .session-row {
+  min-height: 28px;
+  padding-block: 3px;
+}
+.session-entry .session-more {
+  flex: none;
 }
 
 .session-dialog .app-dialog-toolbar {
@@ -167,13 +184,17 @@
 }
 .room-item:has(.session-branch) .session-branch {
   min-width: 0;
-  flex: 0 0 calc(100% - 24px);
+  flex: 0 0 100%;
 }
 .room-item:has(.session-branch) .room-drag-handle {
   top: 18px;
 }
-.room-item:has(.session-branch) .session-row[aria-current="true"] {
-  background: var(--bg-main);
+.room-item:has(.session-branch):hover {
+  background: transparent;
+}
+.room-item:has(.session-branch) .room-item-main:hover {
+  background: var(--bg-hover);
+  border-radius: var(--radius-sm);
 }
 
 /* 长会话名只占一行。WebKit 不会给 textarea 的提示加省略号，末尾淡出。 */

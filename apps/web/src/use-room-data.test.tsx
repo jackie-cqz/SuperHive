@@ -2,7 +2,7 @@
 
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { Todo } from "@superhive/protocol";
+import type { ChatMessage, Invocation, Todo } from "@superhive/protocol";
 import { useRoomData } from "./use-room-data";
 
 function todo(roomId: string): Todo {
@@ -25,6 +25,41 @@ function todo(roomId: string): Todo {
     updatedAt: now,
   };
 }
+
+it("删除子话题后恢复缓存、补拉旧消息和任务都不重新显示它，主对话和其它子话题保留", () => {
+  const { result } = renderHook(() =>
+    useRoomData({ base: "http://localhost", authToken: "owner", currentRoomId: "general" }),
+  );
+  const messages = [
+    { id: "main" },
+    { id: "a", sessionId: "a" },
+    { id: "b", sessionId: "b" },
+  ] as ChatMessage[];
+  const runs = new Map(
+    messages.map((m) => [m.id, { id: m.id, sessionId: m.sessionId } as Invocation]),
+  );
+  const scroll = { scrollTop: 50, nearBottom: false, visibleLimit: 30 };
+  const load = () => {
+    result.current.setMessages(messages);
+    result.current.setInvocations(runs);
+    result.current.setMessagesLoaded(true);
+  };
+  act(load);
+  act(() => {
+    result.current.activateRoom("other", scroll);
+  });
+  act(() => result.current.dropSessions(new Set(["a"])));
+  act(() => {
+    expect(result.current.activateRoom("general", undefined)).toEqual(scroll);
+  });
+  const check = () => {
+    expect(result.current.messages.map((m) => m.id)).toEqual(["main", "b"]);
+    expect([...result.current.invocations.keys()]).toEqual(["main", "b"]);
+  };
+  check();
+  act(load);
+  check();
+});
 
 describe("room to-do cache", () => {
   it("clears uncached rooms and restores the latest to-dos when returning", () => {

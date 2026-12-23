@@ -54,7 +54,18 @@ export function useRoomData({
   sourceId?: string;
 }) {
   const [participants, setParticipants] = useState<Participant[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, updateMessages] = useState<ChatMessage[]>([]);
+  // 子话题 ID 不复用。删除前发起的补拉、跳转或切房缓存都不能把旧消息写回来。
+  const removedSessions = useRef(new Set<string>());
+  const setMessages = useCallback((change: SetStateAction<ChatMessage[]>) => {
+    updateMessages((current) => {
+      const next = typeof change === "function" ? change(current) : change;
+      if (!removedSessions.current.size) return next;
+      return next.filter(
+        (message) => !message.sessionId || !removedSessions.current.has(message.sessionId),
+      );
+    });
+  }, []);
   // 收到房间快照之前为 false：区分"还在加载"和"房间真的是空的"，避免欢迎页闪现
   const [messagesLoaded, setMessagesLoaded] = useState(false);
   /** 房间现存最早一条的 seq（快照和往前翻页的响应里带）：已载入的最早一条比它新，往上就还能翻 */
@@ -71,7 +82,13 @@ export function useRoomData({
   });
   const setInvocations = useCallback((change: SetStateAction<CachedRoom["invocations"]>) => {
     setRuns((current) => {
-      const next = typeof change === "function" ? change(current.invocations) : change;
+      let next = typeof change === "function" ? change(current.invocations) : change;
+      if (removedSessions.current.size)
+        next = new Map(
+          [...next].filter(
+            ([, item]) => !item.sessionId || !removedSessions.current.has(item.sessionId),
+          ),
+        );
       if (next === current.invocations) return current;
       // 重试沿用 ID。Agent 给步骤打的时间和服务端的开工时间不在同一台机器上，不能据此分轮。
       let kept: Map<string, TraceStep[]> | undefined;
@@ -111,6 +128,15 @@ export function useRoomData({
   const activeSourceIdRef = useRef(sourceId);
   const roomEpochRef = useRef(0);
   const cacheRef = useRef(new RoomCache<CachedRoom>());
+  const dropSessions = useCallback(
+    (ids: ReadonlySet<string>) => {
+      for (const id of ids) removedSessions.current.add(id);
+      // 让当前列表也走一遍上面的过滤。切回缓存房间时同样过滤，保留其余消息和滚动位置。
+      setMessages((current) => current);
+      setInvocations((current) => current);
+    },
+    [setMessages, setInvocations],
+  );
   const cacheIdentityRef = useRef({ sourceId, base, authToken });
   /** 每个来源的缓存是用哪个地址和令牌拿到的 */
   const sourceIdentitiesRef = useRef(new Map([[sourceId, { base, authToken }]]));
@@ -200,6 +226,7 @@ export function useRoomData({
         invocations: cached?.invocations ?? new Map(),
         traces: cached?.traces ?? new Map(),
       });
+      if (cached && removedSessions.current.size) setInvocations((current) => current);
       setWhiteboard(cached?.whiteboard ?? new Map());
       setTodos(cached?.todos ?? new Map());
       whiteboardEpochRef.current += 1;
@@ -291,6 +318,8 @@ export function useRoomData({
     setParticipants,
     messages,
     setMessages,
+    dropSessions,
+    sessionRemoved: (id: string) => removedSessions.current.has(id),
     firstSeq,
     setFirstSeq,
     prunedThrough,

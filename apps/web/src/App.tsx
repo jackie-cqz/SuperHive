@@ -3,12 +3,15 @@ import {
   SessionBranch,
   SessionChevron,
   SessionDialog,
+  saveSession,
+  type SessionDirectory,
   sessionStatuses,
   type SessionPanel,
 } from "./room-sessions";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -109,6 +112,7 @@ import { ShareAddressContext, useShareAddressState } from "./share-address";
 import { getLocalePreference, t, useLocale } from "./i18n";
 import { usePanelWidths, type CollapsiblePanel } from "./panel-resizer";
 import {
+  draftStorageKey,
   storedUsernameKey,
   storedRoomKey,
   storedAutoSaveDraftKey,
@@ -1980,6 +1984,41 @@ export function App({
     attentionRef,
     globalEventsRef,
   });
+  // 删除的通知、HTTP 响应和重连快照都走房间摘要。只处理实际消失的子话题，
+  // 不因删除请求迟到把用户从已经切到的其它会话拉回主对话。
+  const previousRooms = useRef(rooms);
+  useLayoutEffect(() => {
+    const before = previousRooms.current;
+    previousRooms.current = rooms;
+    const removed = new Set<string>();
+    const byId = new Map(rooms.map((item) => [item.id, item]));
+    for (const old of before) {
+      const next = byId.get(old.id);
+      if (!next || !old.sessions || next.sessions === old.sessions) continue;
+      const present = new Set(next.sessions?.map((item) => item.id));
+      for (const { id } of old.sessions) {
+        if (id === "main" || present.has(id)) continue;
+        removed.add(id);
+        localStorage.removeItem(draftStorageKey(username, sessionReadKey(old.id, id)));
+      }
+    }
+    if (!removed.size) return;
+    if (sessionId && removed.has(sessionId)) workspace.switchSession();
+    if (sessionPanel?.source?.sessionId && removed.has(sessionPanel.source.sessionId))
+      closeSessionPanel();
+    if (currentRoom?.sessions !== before.find((item) => item.id === currentRoomId)?.sessions)
+      setArtifactsEpoch((value) => value + 1);
+    room.dropSessions(removed);
+    attentionRef.current?.markRoomsSeen([], removed);
+    for (const pending of pendingRef.current?.pending ?? [])
+      if (pending.payload.sessionId && removed.has(pending.payload.sessionId))
+        pendingRef.current?.take(pending.clientMessageId);
+    if ([...sessionPins].some((id) => removed.has(id)))
+      saveSessionPins(new Set([...sessionPins].filter((id) => !removed.has(id))));
+    void refreshMentions().catch(() => undefined);
+    void refreshTasks().catch(() => undefined);
+  }, [rooms]);
+
   // 切换语言：已经收到的消息、任务、定时按新语言重新显示服务端写的文字
   useEffect(() => {
     const relocalize = <T,>(map: ReadonlyMap<string, T>) =>
@@ -2585,16 +2624,22 @@ export function App({
   const panelRoom = rooms.find((item) => item.id === sessionPanel?.roomId && !item.archivedAt);
   function closeSessionPanel() {
     setSessionPanel(undefined);
-    if (sessionPanel?.trigger) returnFocus(sessionPanel.trigger);
+    if (sessionPanel?.trigger)
+      returnFocus(sessionPanel.trigger.isConnected ? sessionPanel.trigger : sessionPanel.fallback);
   }
   function selectSession(roomId: string, id: string) {
+    if (room.sessionRemoved(id)) return;
     closeSessionPanel();
     if (mobilePanel === "rooms") closeMobilePanel();
     switchRoom(roomId);
     workspace.switchSession(id === "main" ? undefined : id, roomId);
     if (id !== "main") setExpandedSessions((current) => ({ ...current, [roomId]: true }));
   }
-  function directoryOf(item: RoomSummary) {
+  function saveSessionPins(pins: Set<string>) {
+    setSessionPins(pins);
+    localStorage.setItem("superhive.session-pins", JSON.stringify([...pins]));
+  }
+  function directoryOf(item: RoomSummary): SessionDirectory {
     return {
       room: item,
       readSeqs,
@@ -2602,6 +2647,31 @@ export function App({
       pins: sessionPins,
       current: item.id === viewingRoomId ? (sessionId ?? "main") : undefined,
       select: (id: string) => selectSession(item.id, id),
+      canManage: isOwner,
+      canCreate: !!authToken,
+      pin: (id) => {
+        const pins = new Set(sessionPins);
+        if (pins.has(id)) pins.delete(id);
+        else pins.add(id);
+        saveSessionPins(pins);
+      },
+      write: async (change) => {
+        const result = await saveSession(base, authToken, item, change);
+        setRooms((current) =>
+          current.map((room) => {
+            if (room.id !== item.id) return room;
+            if (room.sessions !== item.sessions) {
+              // 写入期间有新通知时，保留新目录，只移除服务端已确认删除的目标。
+              if (!("confirm" in change) || !room.sessions?.some((s) => s.id === change.id))
+                return room;
+              const kept = room.sessions.filter((s) => s.id !== change.id);
+              return { ...room, sessions: kept.length > 1 ? kept : undefined };
+            }
+            return result.room ?? { ...room, sessions: result.sessions };
+          }),
+        );
+        return result.id;
+      },
     };
   }
 
@@ -2613,20 +2683,24 @@ export function App({
     const status = roomStatusOf(room);
     const hasSessions = !room.archivedAt && !!room.sessions?.length;
     const expanded = hasSessions && (expandedSessions[room.id] ?? room.id === viewingRoomId);
+    const active = room.id === viewingRoomId && !expanded && !sessionId;
     return (
       <div
         key={room.id}
         {...reorderProps}
         {...longPress}
         onPointerDown={(event) => {
-          if ((event.target as Element).closest(".session-branch,.session-expand,.session-add"))
+          if (
+            isPortalBubble(event) ||
+            (event.target as Element).closest(".session-branch,.session-expand,.session-add")
+          )
             return;
           reorderProps?.onPointerDown(event);
           longPress.onPointerDown(event);
         }}
         onContextMenu={(event) => openRoomMenu(event, room)}
         style={placement?.style}
-        className={`room-item ${pinned ? "pinned" : ""} ${room.id === viewingRoomId ? "active" : ""} ${room.archivedAt ? "archived" : ""} ${placement?.dragging ? "dragging" : ""}`}
+        className={`room-item ${pinned ? "pinned" : ""} ${active ? "active" : ""} ${room.archivedAt ? "archived" : ""} ${placement?.dragging ? "dragging" : ""}`}
       >
         {pinned && (
           <span className="room-drag-handle" aria-hidden="true" data-no-long-press="">
@@ -2661,7 +2735,7 @@ export function App({
         >
           <Pressable
             className="room-item-main"
-            aria-current={room.id === viewingRoomId}
+            aria-current={active}
             {...(pinned ? { "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown" } : {})}
             onClick={(event) => {
               // 点的是 ✓：跳到这个房间最早那条没看的回复；点别处照旧只切房间
@@ -2777,7 +2851,15 @@ export function App({
         {expanded && (
           <SessionBranch
             directory={directoryOf(room)}
-            open={(trigger) => setSessionPanel({ roomId: room.id, trigger })}
+            open={(trigger) =>
+              setSessionPanel({
+                roomId: room.id,
+                trigger,
+                fallback: trigger
+                  .closest(".room-item")
+                  ?.querySelector<HTMLElement>(".room-item-main"),
+              })
+            }
           />
         )}
       </div>
@@ -4391,27 +4473,8 @@ export function App({
       {sessionPanel && panelRoom && (
         <SessionDialog
           panel={sessionPanel}
-          canArchive={isOwner}
           directory={directoryOf(panelRoom)}
-          base={base}
-          token={authToken}
           close={closeSessionPanel}
-          update={(sessions) =>
-            setRooms((current) =>
-              current.map((item) =>
-                item.id === panelRoom.id && item.sessions === panelRoom.sessions
-                  ? { ...item, sessions }
-                  : item,
-              ),
-            )
-          }
-          pin={(id) => {
-            const pins = new Set(sessionPins);
-            if (pins.has(id)) pins.delete(id);
-            else pins.add(id);
-            setSessionPins(pins);
-            localStorage.setItem("superhive.session-pins", JSON.stringify([...pins]));
-          }}
         />
       )}
       {contextMenu && <ContextMenu menu={contextMenu} onClose={closeContextMenu} />}

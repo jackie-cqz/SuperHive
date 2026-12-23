@@ -305,6 +305,15 @@ describe("房间被删", () => {
     expect(result.current.toasts).toHaveLength(1);
     act(() => result.current.markRoomsSeen(["design"]));
     expect(result.current.unseenByRoom.get("frontend")).toBe(1);
+    const child = { ...running, id: "child", sessionId: "child-session" };
+    act(() => {
+      result.current.seed([child]);
+      result.current.observe({ ...child, status: "completed", finishedAt: done.finishedAt });
+    });
+    expect(result.current.unseenByRoom.get("frontend")).toBe(2);
+    act(() => result.current.markRoomsSeen([], new Set(["child-session"])));
+    expect(result.current.unseenByRoom.get("frontend")).toBe(1);
+    expect(result.current.toasts.map((toast) => toast.invocation.id)).toEqual([done.id]);
     act(() => result.current.markRoomsSeen(["frontend"]));
     expect(result.current.unseenByRoom.get("frontend")).toBeUndefined();
     expect(result.current.toasts).toHaveLength(0);

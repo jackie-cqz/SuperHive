@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import {
   sessionReadKey,
   type ChatMessage,
@@ -9,23 +9,58 @@ import {
 import { AppDialog } from "./app-dialog";
 import { Icon, PinGlyph } from "./app-icons";
 import { Button, IconButton } from "./button";
+import { confirmAction } from "./confirm-dialog";
+import {
+  ContextMenu,
+  anchoredMenuPoint,
+  contextMenuPoint,
+  type ContextMenuState,
+  type ContextMenuItem,
+} from "./context-menu";
 import { Input } from "./input";
 import { Pressable } from "./pressable";
 import { Tooltip } from "./tooltip";
-import { attentionKind, attentionLabels, concernsMe } from "./attention";
+import { attentionKind, attentionLabels, concernsMe, needsDecision } from "./attention";
 import { t } from "./i18n";
 import { serverError } from "./server-text";
 import "./styles/room-sessions.css";
 
 type Open = (trigger: HTMLElement) => void;
-type Status = { label: string; priority: number };
-type Directory = {
+type Status = { label: string; priority: number; busy?: boolean };
+type Change =
+  | { title: string; sourceMessageId?: string | undefined }
+  | { id: string; archived: boolean }
+  | { id: string; confirm: true; latestSeq: number };
+
+export async function saveSession(
+  base: string,
+  token: string | undefined,
+  room: RoomSummary,
+  change: Change,
+) {
+  const removing = "confirm" in change;
+  const path = base + "/api/rooms/" + encodeURIComponent(room.id) + "/sessions";
+  const response = await fetch(removing ? path + "/" + encodeURIComponent(change.id) : path, {
+    method: removing ? "DELETE" : "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify(removing ? { confirm: true, latestSeq: change.latestSeq } : change),
+  });
+  if (!response.ok)
+    throw new Error(serverError(await response.json().catch(() => undefined)) ?? t("会话保存失败"));
+  return (await response.json()) as { id: string; sessions?: RoomSession[]; room?: RoomSummary };
+}
+
+export type SessionDirectory = {
   room: RoomSummary;
   current: string | undefined;
   pins: ReadonlySet<string>;
   status: ReadonlyMap<string, Status>;
   readSeqs: Readonly<Record<string, number>>;
   select: (id: string) => void;
+  canManage: boolean;
+  canCreate: boolean;
+  pin: (id: string) => void;
+  write: (change: Change) => Promise<string>;
 };
 
 export function sessionStatuses(
@@ -51,7 +86,19 @@ export function sessionStatuses(
       };
     else if (task.status === "running") status = { label: t("执行中"), priority: 3 };
     else if (task.status === "queued") status = { label: t("排队中"), priority: 2 };
-    if (status && status.priority > (result.get(key)?.priority ?? 0)) result.set(key, status);
+    else if (task.status === "cancelling") status = { label: t("正在停止"), priority: 3 };
+    const busy =
+      task.status === "queued" ||
+      task.status === "running" ||
+      task.status === "cancelling" ||
+      task.status === "waiting_human" ||
+      needsDecision(task) ||
+      (!task.resolution && (task.status === "blocked" || task.status === "timed_out"));
+    if (!status && busy) status = { label: t("待处理"), priority: 2 };
+    const previous = result.get(key);
+    if (status && status.priority > (previous?.priority ?? 0))
+      result.set(key, { ...status, busy: busy || !!previous?.busy });
+    else if (previous && busy) previous.busy = true;
   }
   return result;
 }
@@ -170,34 +217,209 @@ export function SessionSummary({
   );
 }
 
-function SessionRow({ directory, item }: { directory: Directory; item: RoomSession }) {
-  const key = sessionReadKey(directory.room.id, item.id);
-  const unread = item.unreadSeq > (directory.readSeqs[key] ?? 0);
-  const state = directory.status.get(key);
-  const selected = item.id === directory.current;
+function listFallback(entry: HTMLElement) {
   return (
-    <Pressable
-      className="session-row"
-      aria-current={selected}
-      onClick={() => directory.select(item.id)}
-    >
-      <Tooltip content={title(item)} overflowOnly>
-        <span className="session-name">{title(item)}</span>
-      </Tooltip>
-      {directory.pins.has(item.id) && <PinGlyph />}
-      {state && (
-        <span className="session-status" data-priority={state.priority}>
-          {state.label}
-        </span>
-      )}
-      {unread && <span className="room-unread" role="img" aria-label={t("未读")} />}
-      {selected && <Icon name="check" size={14} />}
-    </Pressable>
+    entry.closest(".session-dialog")?.querySelector("input") ??
+    entry.closest(".room-item")?.querySelector<HTMLElement>(".room-item-main")
   );
 }
 
-export function SessionBranch({ directory, open }: { directory: Directory; open: Open }) {
+function duplicateTitles(room: RoomSummary) {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const item of room.sessions ?? []) {
+    if (seen.has(item.title)) duplicates.add(item.title);
+    seen.add(item.title);
+  }
+  return duplicates;
+}
+
+function SessionRow({
+  directory,
+  item,
+  duplicate,
+  panel,
+}: {
+  directory: SessionDirectory;
+  item: RoomSession;
+  duplicate: boolean;
+  panel?: { busy: string | undefined; toggle: () => void };
+}) {
+  const { room, pins, canManage } = directory;
+  const key = sessionReadKey(room.id, item.id);
+  const unread = item.unreadSeq > (directory.readSeqs[key] ?? 0);
+  const state = directory.status.get(key);
+  const selected = item.id === directory.current;
+  const child = item.id !== "main";
+  const pinned = pins.has(item.id);
+  const entry = useRef<HTMLDivElement>(null);
+  const [point, setPoint] = useState<Omit<ContextMenuState, "items">>();
+  const [saving, setSaving] = useState(false);
+  const name = duplicate
+    ? title(item) + " · " + (item.firstSeq ? "#" + item.firstSeq : item.id.slice(-6))
+    : title(item);
+  const toggleLabel = item.archived ? t("恢复") : t("归档");
+
+  // 归档、删除或重新排序会卸载入口。只在焦点仍留在这一行时回到同一列表。
+  useLayoutEffect(() => {
+    const element = entry.current;
+    return () => {
+      if (!element?.contains(document.activeElement)) return;
+      listFallback(element)?.focus({ preventScroll: true });
+    };
+  }, []);
+
+  function openMenu(event: MouseEvent<HTMLElement>, button?: HTMLElement) {
+    event.stopPropagation();
+    event.preventDefault();
+    if (!child || !event.currentTarget.contains(event.target as Node)) return;
+    if (button && point) {
+      setPoint(undefined);
+      return;
+    }
+    const trigger = button ?? entry.current?.querySelector<HTMLElement>(".session-row");
+    if (!trigger) return;
+    const fallback = listFallback(trigger);
+    setPoint({
+      ...(button
+        ? {
+            ...anchoredMenuPoint(button),
+            onTriggerExpanded: (open) => button.setAttribute("aria-expanded", String(open)),
+          }
+        : contextMenuPoint(event)),
+      anchor: trigger,
+      onReturnFocus: () =>
+        (trigger.isConnected ? trigger : fallback)?.focus({ preventScroll: true }),
+      scrollable: true,
+    });
+  }
+
+  async function change(remove: boolean, click?: MouseEvent<HTMLButtonElement>) {
+    if (!canManage || !child || saving || panel?.busy) return;
+    point?.anchor?.focus({ preventScroll: true });
+    if (remove) {
+      if (
+        !(await confirmAction({
+          title: t("删除子话题？"),
+          message: (
+            <>
+              <strong>
+                # {room.name} / {name}
+              </strong>
+              {"\n"}
+              {t("此子话题的消息、任务记录和附件将永久删除。房间和其他会话保留。")}
+            </>
+          ),
+          confirmLabel: t("删除子话题"),
+          danger: true,
+          ...(click ? { openingClick: click } : {}),
+        }))
+      )
+        return;
+    } else if (panel) {
+      panel.toggle();
+      return;
+    }
+    setSaving(true);
+    try {
+      await directory.write(
+        remove
+          ? { id: item.id, confirm: true, latestSeq: item.latestSeq }
+          : { id: item.id, archived: !item.archived },
+      );
+    } catch (error) {
+      await confirmAction({
+        title: t("会话保存失败"),
+        message: error instanceof Error ? error.message : String(error),
+        confirmLabel: t("知道了"),
+        acknowledge: true,
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function actions(): ContextMenuItem[] {
+    const items: ContextMenuItem[] = [
+      { label: t("打开"), onSelect: () => directory.select(item.id) },
+    ];
+    if (!item.archived)
+      items.push({
+        label: pinned ? t("取消置顶") : t("置顶"),
+        onSelect: () => directory.pin(item.id),
+      });
+    if (canManage) {
+      const busy = saving || !!panel?.busy;
+      items.push(
+        { label: toggleLabel, disabled: busy, onSelect: () => void change(false) },
+        "separator",
+        {
+          label: t("删除子话题"),
+          danger: true,
+          disabled: busy || !!state?.busy,
+          ...(state?.busy ? { hint: t("有未完成任务") } : {}),
+          onSelect: (click) => void change(true, click),
+        },
+      );
+    }
+    return items;
+  }
+
+  return (
+    <div ref={entry} className="session-entry" onContextMenu={(event) => openMenu(event)}>
+      <Pressable
+        className="session-row"
+        aria-current={selected}
+        onClick={() => directory.select(item.id)}
+      >
+        <Tooltip content={name} overflowOnly>
+          <span className="session-name">{name}</span>
+        </Tooltip>
+        {pinned && <PinGlyph />}
+        {state && (
+          <span className="session-status" data-priority={state.priority}>
+            {state.label}
+          </span>
+        )}
+        {unread && <span className="room-unread" role="img" aria-label={t("未读")} />}
+        {selected && <Icon name="check" size={14} />}
+      </Pressable>
+      {child && panel && canManage && (
+        <Button
+          variant="ghost"
+          disabled={!!panel.busy || saving}
+          loading={panel.busy === item.id}
+          onClick={panel.toggle}
+        >
+          {toggleLabel}
+        </Button>
+      )}
+      {child && (
+        <IconButton
+          className="session-more"
+          size={panel ? "md" : "sm"}
+          label={t("子话题「{0}」的更多操作", { 0: name })}
+          tooltip={false}
+          aria-haspopup="menu"
+          aria-expanded={!!point?.onTriggerExpanded}
+          onClick={(event) => openMenu(event, event.currentTarget)}
+        >
+          <Icon name="more" size={16} />
+        </IconButton>
+      )}
+      {point && (
+        <ContextMenu
+          menu={{ ...point, title: name, items: actions() }}
+          onClose={() => setPoint(undefined)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function SessionBranch({ directory, open }: { directory: SessionDirectory; open: Open }) {
   const { room, current, pins } = directory;
+  const duplicates = duplicateTitles(room);
   const entries = sorted(
     (room.sessions ?? []).filter((item) => !item.archived || item.id === current),
     pins,
@@ -206,9 +428,24 @@ export function SessionBranch({ directory, open }: { directory: Directory; open:
   const active = entries.find((item) => item.id === current);
   if (active && !rows.includes(active)) rows[rows.length - 1] = active;
   return (
-    <div className="session-branch">
+    <div
+      className="session-branch"
+      onKeyDown={(event) => {
+        if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown"))
+          event.stopPropagation();
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
       {rows.map((item) => (
-        <SessionRow key={item.id} item={item} directory={directory} />
+        <SessionRow
+          key={item.id}
+          item={item}
+          directory={directory}
+          duplicate={duplicates.has(item.title)}
+        />
       ))}
       <Button size="sm" variant="ghost" onClick={(event) => open(event.currentTarget)}>
         {t("查看全部会话")}
@@ -223,28 +460,20 @@ export type SessionPanel = {
   archived?: boolean;
   source?: ChatMessage;
   trigger?: HTMLElement;
+  fallback?: HTMLElement | null | undefined;
 };
 
 export function SessionDialog({
   panel,
   directory,
-  canArchive,
-  base,
-  token,
   close,
-  update,
-  pin,
 }: {
   panel: SessionPanel;
-  canArchive: boolean;
-  directory: Directory;
-  base: string;
-  token: string | undefined;
+  directory: SessionDirectory;
   close: () => void;
-  update: (sessions: RoomSession[]) => void;
-  pin: (id: string) => void;
 }) {
   const { room, pins } = directory;
+  const duplicates = duplicateTitles(room);
   const [creating, setCreating] = useState(!!panel.create);
   const [archived, setArchived] = useState(!!panel.archived);
   const [query, setQuery] = useState("");
@@ -286,26 +515,13 @@ export function SessionDialog({
     setBusy(item?.id ?? "create");
     setError(undefined);
     try {
-      const response = await fetch(
-        base + "/api/rooms/" + encodeURIComponent(room.id) + "/sessions",
-        {
-          method: "POST",
-          headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-          body: JSON.stringify(
-            item
-              ? { id: item.id, archived: !item.archived }
-              : { title: name.trim(), sourceMessageId: panel.source?.id },
-          ),
-        },
+      const id = await directory.write(
+        item
+          ? { id: item.id, archived: !item.archived }
+          : { title: name.trim(), sourceMessageId: panel.source?.id },
       );
-      if (!response.ok)
-        throw new Error(
-          serverError(await response.json().catch(() => undefined)) ?? t("会话保存失败"),
-        );
-      const result = (await response.json()) as { id: string; sessions: RoomSession[] };
       if (!alive.current) return;
-      update(result.sessions);
-      if (!item || item.archived) directory.select(result.id);
+      if (!item || item.archived) directory.select(id);
       else input.current?.focus({ preventScroll: true });
     } catch (reason) {
       if (alive.current) setError(reason instanceof Error ? reason.message : t("会话保存失败"));
@@ -369,7 +585,7 @@ export function SessionDialog({
                 variant="primary"
                 type="submit"
                 form="session-create"
-                disabled={!name.trim() || !token}
+                disabled={!name.trim() || !directory.canCreate}
                 loading={busy === "create"}
               >
                 {t("创建")}
@@ -408,32 +624,13 @@ export function SessionDialog({
         </form>
       ) : matches.length ? (
         matches.map((item) => (
-          <div key={item.id} className="session-entry">
-            <SessionRow directory={directory} item={item} />
-            {item.id !== "main" && (
-              <>
-                {!archived && (
-                  <IconButton
-                    label={pins.has(item.id) ? t("取消置顶") : t("置顶")}
-                    aria-pressed={pins.has(item.id)}
-                    onClick={() => pin(item.id)}
-                  >
-                    <PinGlyph />
-                  </IconButton>
-                )}
-                {canArchive && (
-                  <Button
-                    variant="ghost"
-                    disabled={!!busy}
-                    loading={busy === item.id}
-                    onClick={() => void write(item)}
-                  >
-                    {archived ? t("恢复") : t("归档")}
-                  </Button>
-                )}
-              </>
-            )}
-          </div>
+          <SessionRow
+            key={item.id}
+            directory={directory}
+            item={item}
+            duplicate={duplicates.has(item.title)}
+            panel={{ busy, toggle: () => void write(item) }}
+          />
         ))
       ) : (
         <p className="session-note">{query ? t("没有匹配的会话") : t("没有已归档的会话")}</p>

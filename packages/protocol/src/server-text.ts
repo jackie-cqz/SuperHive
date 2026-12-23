@@ -2488,6 +2488,22 @@ export const serverTexts = {
     zh: "正在删除这个房间的旧消息，等这一批删完再试。",
     en: "Old messages in this room are being deleted. Try again when this batch is done.",
   },
+  "error.session.missing": {
+    zh: "这个子话题已不存在。",
+    en: "This session no longer exists.",
+  },
+  "error.session.changed": {
+    zh: "子话题的消息有变化，请查看后再删除。",
+    en: "Messages have changed. Review the session before deleting it.",
+  },
+  "error.session.busy": {
+    zh: "请先处理子话题中未完成的任务、提问或申请。",
+    en: "Finish pending tasks, questions or approvals in this session first.",
+  },
+  "error.session.linked": {
+    zh: "请先处理关联的定时任务、待办或进行中的白板事项。",
+    en: "Resolve linked schedules, to-dos or active whiteboard items first.",
+  },
   "error.storage.compactSpace": {
     zh: "磁盘空余空间不够整理数据库，先腾出一些空间再试。",
     en: "Not enough free disk space to compact the database. Free up some space and try again.",

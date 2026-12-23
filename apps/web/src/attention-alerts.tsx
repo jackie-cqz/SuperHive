@@ -424,23 +424,31 @@ export function useAttention({
     if (seen) forgetSeen(seen);
   }, [seen, forgetSeen]);
 
-  /** 房间被删了：那里的「完成未看」和对应的提示一起收起（停下来等人的留给快照核对） */
-  const markRoomsSeen = useCallback((roomIds: readonly string[]) => {
-    if (roomIds.length === 0) return;
-    const rooms = new Set(roomIds);
-    setUnseen((current) =>
-      [...current.values()].some((item) => rooms.has(item.roomId))
-        ? new Map([...current].filter(([, item]) => !rooms.has(item.roomId)))
-        : current,
-    );
-    setToasts((current) =>
-      current.some((toast) => rooms.has(toast.invocation.roomId) && !waitsForHuman(toast.kind))
-        ? current.filter(
-            (toast) => !rooms.has(toast.invocation.roomId) || waitsForHuman(toast.kind),
-          )
-        : current,
-    );
-  }, []);
+  /** 房间或子话题被删了：只收起对应的「完成未看」和提示（等人的留给快照核对） */
+  const markRoomsSeen = useCallback(
+    (roomIds: readonly string[], sessionIds?: ReadonlySet<string>) => {
+      if (!roomIds.length && !sessionIds?.size) return;
+      const rooms = new Set(roomIds);
+      const removed = (item: Invocation) =>
+        rooms.has(item.roomId) || !!(item.sessionId && sessionIds?.has(item.sessionId));
+      setUnseen((current) =>
+        [...current.values()].some(removed)
+          ? new Map([...current].filter(([, item]) => !removed(item)))
+          : current,
+      );
+      const hide = (toast: AttentionToast) =>
+        removed(toast.invocation) && !waitsForHuman(toast.kind);
+      setToasts((current) =>
+        current.some(hide) ? current.filter((toast) => !hide(toast)) : current,
+      );
+      for (const [id, invocation] of knownRef.current) {
+        if (!removed(invocation)) continue;
+        closeNotification(id);
+        knownRef.current.delete(id);
+      }
+    },
+    [closeNotification],
+  );
 
   const toastsRef = useRef(toasts);
   toastsRef.current = toasts;

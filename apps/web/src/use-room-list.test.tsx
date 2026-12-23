@@ -93,6 +93,37 @@ afterEach(() => {
   setError.mockClear();
 });
 
+it("拉列表期间新建或删除子话题，迟到的响应不覆盖新目录，其他房间仍正常加载", async () => {
+  const empty = room("general", 1);
+  const full = {
+    ...empty,
+    sessions: [{ id: "one", title: "A", archived: false, firstSeq: 1, latestSeq: 1, unreadSeq: 1 }],
+  };
+  installRooms([empty]);
+  const { result } = renderList({});
+  await waitFor(() => expect(result.current.rooms).toEqual([empty]));
+  for (const [old, next] of [
+    [empty, full],
+    [full, empty],
+  ] as const) {
+    let finish!: (rooms: RoomSummary[]) => void;
+    installRooms(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = result.current.refreshRooms();
+    act(() => result.current.upsertRoom(next));
+    const other = room("other", 3);
+    await act(async () => {
+      finish([old, other]);
+      await pending;
+    });
+    expect(result.current.rooms).toContainEqual(next);
+    expect(result.current.rooms).toContainEqual(other);
+  }
+});
+
 describe("useRoomList 冻结顺序：数据没到齐时鼠标已经在列表里", () => {
   it("本机房间还没到、别人的房间先到了：不把别人的那一半记成冻结顺序；本机房间到了再冻，先后是合在一起按活跃排的", async () => {
     let arrive: (rooms: RoomSummary[]) => void = () => undefined;

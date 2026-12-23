@@ -154,6 +154,147 @@ function setup(
   };
 }
 
+describe("单独删除子话题", () => {
+  it("清理调用、已读、索引和独占附件，保留共用文件、原消息和从这里继续的子话题", async () => {
+    const t = setup();
+    const source = t.say(t.rd, "主对话");
+    const a = t.database.createSession("lab", "同名", source.id);
+    const shared = await t.upload("共享文件");
+    const own = await t.upload("独占文件");
+    const { message } = t.database.createMessage(t.rd, {
+      content: "猕猴桃",
+      clientMessageId: "target",
+      sessionId: a,
+      onInsert: (id) => t.attachments.bind([shared.id, own.id], id),
+    });
+    const run = t.database.createInvocation({
+      message,
+      agent: t.helper,
+      status: "queued",
+    }).invocation;
+    t.database.updateInvocation(run.id, { status: "completed" });
+    const b = t.database.createSession("lab", "同名", message.id);
+    const again = await t.upload("共享文件");
+    const sibling = t.database.createMessage(t.rd, {
+      content: "继续讨论",
+      clientMessageId: "sibling",
+      sessionId: b,
+      onInsert: (id) => t.attachments.bind([again.id], id),
+    }).message;
+    t.database.createInvocation({ message: sibling, agent: t.helper, status: "queued" });
+    const sharedPath = t.attachments.get(shared.id)!.filePath;
+    const ownPath = t.attachments.get(own.id)!.filePath;
+    t.database.setInboxCursor(t.helper.id, message.seq, a);
+    t.database.setInboxCursor(t.helper.id, sibling.seq, b);
+    const kept = { lab: source.seq, ["lab/" + b]: sibling.seq };
+    t.database.advanceReadPositions("rd", { ...kept, ["lab/" + a]: message.seq }, source.createdAt);
+    expect(() => t.pruner.deleteSession("general", a, message.seq)).toThrow();
+    expect(() => t.pruner.deleteSession("lab", "main", source.seq)).toThrow();
+    t.pruner.deleteSession("lab", a, message.seq);
+    expect(t.ids()).toEqual([source.id, sibling.id]);
+    expect(t.database.sessions("lab")).toMatchObject([{ id: "main" }, { id: b }]);
+    expect(t.database.sessions("lab")[1]).not.toHaveProperty("source");
+    expect(t.database.getInvocation(run.id)).toBeUndefined();
+    expect(t.database.readPositions("rd")).toEqual(kept);
+    expect(t.database.getInboxCursor(t.helper.id, a)).toBeUndefined();
+    expect(t.database.getInboxCursor(t.helper.id, b)).toBe(sibling.seq);
+    expect(
+      t.db
+        .prepare("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH '猕猴桃'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(t.attachments.get(shared.id)).toBeUndefined();
+    expect(t.attachments.get(again.id)).toBeDefined();
+    expect(existsSync(sharedPath)).toBe(true);
+    expect(existsSync(ownPath)).toBe(false);
+  });
+
+  it("未完成调用、待回执、关联事项和权限申请都拦截，处理后才可删除", () => {
+    const approvals: string[] = [];
+    const { database, pruner, rd, helper, db } = setup({ protectedIds: approvals });
+    const id = database.createSession("lab", "联调");
+    const { message } = database.createMessage(rd, {
+      content: "test",
+      clientMessageId: "test",
+      sessionId: id,
+    });
+    const remove = () => pruner.deleteSession("lab", id, message.seq);
+    const run = database.createInvocation({ message, agent: helper, status: "queued" }).invocation;
+    for (const status of [
+      "queued",
+      "running",
+      "cancelling",
+      "waiting_human",
+      "blocked",
+      "timed_out",
+    ] as const) {
+      database.updateInvocation(run.id, { status });
+      expect(remove).toThrow(/未完成/);
+    }
+    database.updateInvocation(run.id, { status: "failed", detail: "上游模型服务出错，等待确认" });
+    expect(remove).toThrow(/未完成/);
+    database.updateInvocation(run.id, { status: "completed", continuation: "pending" });
+    expect(remove).toThrow(/未完成/);
+    database.claimContinuation(run.id, "delivered");
+    approvals.push(message.id);
+    expect(remove).toThrow(/申请/);
+    approvals.pop();
+    const todo = database.addTodo(rd, {
+      title: "检查",
+      notes: "",
+      assigneeId: null,
+      sourceMessageId: message.id,
+    });
+    expect(remove).toThrow(/待办/);
+    database.updateTodo("lab", todo.id, { completed: true });
+    const board = (slot: "in_progress" | "ready") =>
+      database.upsertWhiteboardEntry(helper, {
+        key: "check",
+        slot,
+        summary: "检查",
+        source: { id: message.id, seq: message.seq },
+      });
+    board("in_progress");
+    expect(remove).toThrow(/白板/);
+    board("ready");
+    database.createSchedule({
+      roomId: "lab",
+      agent: helper,
+      requester: rd,
+      origin: message,
+      clientId: "s1",
+      task: "提醒",
+      runAt: new Date(Date.now() + DAY).toISOString(),
+      timeZone: "Asia/Shanghai",
+    });
+    expect(remove).toThrow(/定时任务/);
+    db.prepare("UPDATE schedules SET status='cancelled'").run();
+    expect(database.getMessage(message.id)).toBeDefined();
+    remove();
+    expect(database.sessions("lab")).toEqual([]);
+    expect(database.listWhiteboard("lab")).toHaveLength(1);
+  });
+
+  it("跨批删除失败时完整回滚，空话题也可独立删除", () => {
+    const { database, pruner, rd, db, ids } = setup();
+    const id = database.createSession("lab", "讨论");
+    const empty = database.createSession("lab", "空话题");
+    pruner.deleteSession("lab", empty, 0);
+    for (let i = 0; i < 510; i++)
+      database.createMessage(rd, { content: "test", clientMessageId: String(i), sessionId: id });
+    const remove = () => pruner.deleteSession("lab", id, 510);
+    db.exec(
+      "CREATE TRIGGER fail_remove BEFORE DELETE ON room_sessions BEGIN SELECT RAISE(ABORT, 'rollback'); END",
+    );
+    expect(remove).toThrow("rollback");
+    expect(ids()).toHaveLength(510);
+    db.exec("DROP TRIGGER fail_remove");
+    remove();
+    expect(ids()).toHaveLength(0);
+  });
+});
+
 describe("按保留设置删旧消息", () => {
   it("删超过期限的，连同全文索引、调用、IM 记录；最近一段和当前话题留着；用量账本不删", async () => {
     const t = setup();

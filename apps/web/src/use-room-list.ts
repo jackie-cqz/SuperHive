@@ -56,6 +56,9 @@ export function useRoomList({
   remoteReady?: boolean | undefined;
 }) {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const roomsRef = useRef(rooms);
+  roomsRef.current = rooms;
+  const refreshId = useRef(0);
   /** 本机房间到过一次（拉取回来、或重连后服务端推来整份；有没有房间都算，空列表也是到了） */
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   /**
@@ -196,12 +199,30 @@ export function useRoomList({
 
   const refreshRooms = useCallback(async () => {
     if (!meta || !authToken) return;
+    const id = ++refreshId.current;
+    const before = roomsRef.current;
     const response = await fetch(`${base}/api/rooms?includeArchived=true`, {
       headers: { Authorization: `Bearer ${authToken}` },
     });
     if (!response.ok) throw new Error(t("房间列表拉取失败 ({0})", { 0: response.status }));
     const payload = (await response.json()) as RoomsResponse;
-    setRooms(sortRooms(payload.rooms));
+    if (id !== refreshId.current) return;
+    setRooms((current) => {
+      if (before === current) return sortRooms(payload.rooms);
+      // 拉取期间可能收到新建或删除通知。旧列表不能覆盖已更新的会话目录，
+      // 否则新话题会被误判为删除、刚删的又会重新出现。
+      const initial = new Map(before.map((item) => [item.id, item]));
+      const latest = new Map(current.map((item) => [item.id, item]));
+      return sortRooms(
+        payload.rooms.map((room) => {
+          const live = latest.get(room.id);
+          const previous = initial.get(room.id);
+          return live && (live.sessions !== previous?.sessions || (!previous && room.sessions))
+            ? live
+            : room;
+        }),
+      );
+    });
     setRoomsLoaded(true);
     // 已读位置和 Server 对齐（打开页面、重连时）；对不上只影响未读标记，不报错
     void syncReadState(

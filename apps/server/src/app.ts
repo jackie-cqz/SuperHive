@@ -3514,7 +3514,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 发给房间里房主的页面（本机或已登录的房主设备），以及邀请时允许看执行过程、仍在有效期内的访客；
    * Agent、IM 都收不到。
    */
-  const traces = new Map<string, { roomId: string; steps: Map<string, TraceStep> }>();
+  const traces = new Map<
+    string,
+    { roomId: string; sessionId: string | undefined; steps: Map<string, TraceStep> }
+  >();
   const TRACE_LIVE_STATUSES: readonly Invocation["status"][] = ["running", "cancelling"];
 
   function visibleInvocation(invocation: Invocation, recalled?: boolean): Invocation {
@@ -3619,7 +3622,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return;
     let trace = traces.get(invocation.id);
     if (!trace) {
-      trace = { roomId: invocation.roomId, steps: new Map() };
+      trace = { roomId: invocation.roomId, sessionId: invocation.sessionId, steps: new Map() };
       traces.set(invocation.id, trace);
     }
     for (const step of steps) {
@@ -11194,6 +11197,41 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           return reply.code(400).send(errorText(serverText("error.request.invalid")));
         throw error;
       }
+    },
+  );
+
+  app.delete<{ Params: { roomId: string; sessionId: string } }>(
+    "/api/rooms/:roomId/sessions/:sessionId",
+    async (request, reply) => {
+      if (!adminOnly(request, reply)) return reply;
+      const params = roomParamsSchema
+        .extend({ sessionId: z.string().uuid() })
+        .safeParse(request.params);
+      const body = z
+        .object({ confirm: z.literal(true), latestSeq: z.number().int().nonnegative() })
+        .strict()
+        .safeParse(request.body);
+      if (!params.success || !body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      const { roomId, sessionId } = params.data;
+      const room = database.getRoom(roomId);
+      if (!room || room.archivedAt)
+        return reply.code(404).send(errorText(serverText("error.room.notFoundOrArchived")));
+      try {
+        roomPruner.deleteSession(roomId, sessionId, body.data.latestSeq);
+      } catch (error) {
+        if (error instanceof HiveError)
+          return reply
+            .code(error.code === "SESSION_NOT_FOUND" ? 404 : 409)
+            .send(hiveErrorBody(error));
+        throw error;
+      }
+      for (const [invocationId, trace] of traces)
+        if (trace.roomId === roomId && trace.sessionId === sessionId) traces.delete(invocationId);
+      // 删除的可能正是全房间最新一条消息或最后一个子话题，重读摘要再通知所有窗口。
+      const summary = withBranch(database.getRoom(roomId)!);
+      broadcastAll({ type: "rooms.changed", room: summary });
+      return { id: sessionId, room: summary };
     },
   );
 
