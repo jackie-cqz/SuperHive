@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7651,27 +7653,34 @@ describe("App mention autocomplete", () => {
     });
   });
 
-  it("等你决定的提醒在工作区网格内，收起侧栏不重建提醒或清空草稿", async () => {
+  it("两条等你决定的提醒保持悬浮，收起侧栏或关闭提醒不清空草稿", async () => {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.attention-delivery", "page");
     const at = new Date().toISOString();
-    crossRoom.invocations = [
-      {
-        id: "00000000-0000-4000-8000-000000000301",
-        roomId: "frontend",
-        messageId: "00000000-0000-4000-8000-000000000201",
-        agentId: "00000000-0000-4000-8000-000000000105",
-        agentName: "helper",
-        requesterName: "Alice",
-        requesterType: "human",
-        status: "timed_out",
-        detailText: { key: "bridge.crashedMidTurn" },
-        attempts: 1,
-        createdAt: at,
-        updatedAt: at,
-      },
-    ];
-    render(<App />);
+    crossRoom.invocations = ["frontend", "general"].map((roomId, index) => ({
+      id: `00000000-0000-4000-8000-00000000030${index}`,
+      roomId,
+      messageId: `00000000-0000-4000-8000-00000000020${index}`,
+      agentId: "00000000-0000-4000-8000-000000000105",
+      agentName: "helper",
+      requesterName: "Alice",
+      requesterType: "human",
+      status: "timed_out",
+      detailText: { key: "bridge.crashedMidTurn" },
+      attempts: 1,
+      createdAt: at,
+      updatedAt: at,
+    }));
+    // jsdom 不计算像素尺寸，加载实际样式，确认提醒脱离文档流。
+    const styles = ["update-corner.css", "attention.css"]
+      .map((file) => readFileSync(path.join(import.meta.dirname, "styles", file), "utf8"))
+      .join("\n");
+    render(
+      <>
+        <style>{styles}</style>
+        <App />
+      </>,
+    );
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
     const socket = FakeWebSocket.instances[0]!;
     act(() => socket.open());
@@ -7685,14 +7694,19 @@ describe("App mention autocomplete", () => {
       }),
     );
     const toast = await screen.findByRole("button", { name: /helper.*等你决定.*frontend/ });
-    // 挂在 app-shell 下会让所有栏一起向上挪。提醒要和侧栏共用网格，又不能藏进某个侧栏。
-    expect(toast.closest(".workspace > .corner-dock-anchor > .corner-dock")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /helper.*等你决定/ })).toHaveLength(2);
+    const dock = toast.closest(".corner-dock")!;
+    expect(getComputedStyle(dock).position).toBe("fixed");
     fireEvent.change(screen.getByRole("textbox", { name: "消息" }), { target: { value: "草稿" } });
     for (const name of ["隐藏成员与白板", "隐藏房间列表"]) {
       fireEvent.click(screen.getByRole("button", { name }));
       expect(screen.getByRole("button", { name: /helper.*等你决定.*frontend/ })).toBe(toast);
+      expect(getComputedStyle(dock).position).toBe("fixed");
       expect(screen.getByDisplayValue("草稿")).toBeTruthy();
     }
+    fireEvent.click(screen.getByRole("button", { name: "全部关闭" }));
+    expect(screen.queryByRole("button", { name: /helper.*等你决定/ })).toBeNull();
+    expect(screen.getByDisplayValue("草稿")).toBeTruthy();
   });
 
   it("窄屏进展抽屉里收到待答提醒，收起抽屉和调整窗口都保留同一条提醒", async () => {
@@ -7737,17 +7751,15 @@ describe("App mention autocomplete", () => {
       }),
     );
     const toast = await screen.findByText("helper 在等你回答");
-    // jsdom 不算媒体查询。检查抽屉避让规则和工作区网格实际匹配的节点。
-    expect(
-      toast.closest(".members-panel.mobile-open ~ .corner-dock-anchor .attention-toasts.docked"),
-    ).toBeTruthy();
+    // jsdom 不算媒体查询。检查抽屉避让规则实际匹配的节点。
+    expect(toast.closest(".members-panel.mobile-open ~ .corner-dock-anchor")).toBeTruthy();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(document.activeElement).toBe(trigger));
     for (const width of [1100, 1101, 320]) {
       vi.stubGlobal("innerWidth", width);
       fireEvent(window, new Event("resize"));
       expect(screen.getByText("helper 在等你回答")).toBe(toast);
-      expect(Boolean(toast.closest(".attention-toasts.docked"))).toBe(width <= 1100);
+      expect(toast.closest(".mobile-open ~ .corner-dock-anchor")).toBeNull();
     }
     await user.click(screen.getByRole("button", { name: "关闭提醒" }));
     await user.click(trigger);

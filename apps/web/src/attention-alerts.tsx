@@ -810,7 +810,7 @@ const toastIcons: Record<AttentionKind, string> = {
 };
 
 /**
- * 页面内提示：右下角，点整条提示跳到对应任务。不会自己消失——不点就一直留着。
+ * 页面内悬浮提示，点整条提示跳到对应任务。不会自己消失——不点就一直留着。
  * 完成、失败这类点开这一条、点 ×、点「全部关闭」，或在对话流里真看到了它的结果（停够时间）时收起，
  * 只是切到那个房间不算；停下来等人的（等你回答、放行、决定）
  * 只有答完（状态变了）或人点 ×、「全部关闭」才收起。同时摆三条：停下来等人的排最前、不会被顶掉，
@@ -818,14 +818,12 @@ const toastIcons: Record<AttentionKind, string> = {
  */
 export function AttentionToasts({
   toasts,
-  dockQuestions = false,
   roomName,
   onOpen,
   onDismiss,
   onDismissAll,
 }: {
   toasts: readonly AttentionToast[];
-  dockQuestions?: boolean;
   roomName: (roomId: string) => string;
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
@@ -839,17 +837,8 @@ export function AttentionToasts({
   const room = visibleToasts - shownWaiting.length;
   const shown = [...shownWaiting, ...(room > 0 ? rest.slice(-room) : [])];
   const hidden = toasts.length - shown.length;
-  // 窄屏没有常显的右栏，待答提醒也要在工作区里排版，避免盖住抽屉和输入框。
-  const docked = shown.some(
-    ({ kind }) => kind === "decide" || (dockQuestions && kind === "question"),
-  );
   return (
-    <div
-      className={docked ? "attention-toasts docked" : "attention-toasts"}
-      role="region"
-      aria-label={t("任务提醒")}
-      aria-live="polite"
-    >
+    <div className="attention-toasts" role="region" aria-label={t("任务提醒")} aria-live="polite">
       {toasts.length > 1 && (
         <div className="attention-toasts-bar">
           <span>{hidden > 0 ? t("还有 {0} 条", { 0: hidden }) : ""}</span>
