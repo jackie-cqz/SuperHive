@@ -206,6 +206,45 @@ describe("附件上传队列", () => {
 });
 
 describe("待发附件", () => {
+  it("两个文件超额时保留文件名和各自的操作，队列旁只显示一次房间提示", () => {
+    const items: QueuedAttachment[] = ["A.txt", "乙-周报-修订版.txt"].map((name) => ({
+      localId: name,
+      file: new File(["x"], name),
+      name,
+      size: 1,
+      status: "error",
+      progress: 0,
+      error: "房间附件空间不足",
+      quota: { used: 1024, limit: 1024 },
+    }));
+    const onRetry = vi.fn();
+    const onRemove = vi.fn();
+    render(
+      <>
+        <AttachmentQuotaNotice
+          roomId="general"
+          local={undefined}
+          items={items}
+          updateQuota={vi.fn()}
+        />
+        <ComposerAttachments items={items} onRemove={onRemove} onRetry={onRetry} />
+      </>,
+    );
+    expect(screen.getByText("房间附件空间不足").closest('[role="alert"]')).toBeTruthy();
+    const cards = screen.getAllByRole("listitem");
+    for (const [index, item] of items.entries()) {
+      const card = within(cards[index]!);
+      expect(card.getByText(item.name)).toBeTruthy();
+      expect(card.getByText("上传失败")).toBeTruthy();
+      fireEvent.click(card.getByRole("button", { name: `重试上传 ${item.name}` }));
+      expect(onRetry).toHaveBeenLastCalledWith(item.localId);
+    }
+    expect(onRemove).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "移除 A.txt" }));
+    expect(onRemove).toHaveBeenCalledWith("A.txt");
+    expect(onRetry).toHaveBeenCalledTimes(2);
+  });
+
   it("点击待发缩略图可预览本地原图、切换图片并关闭，保留附件", () => {
     const items: QueuedAttachment[] = ["a.png", "b.png"].map((name) => ({
       localId: name,

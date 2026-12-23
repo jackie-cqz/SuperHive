@@ -349,6 +349,13 @@ export function PaperclipIcon() {
   );
 }
 
+function queuedFileStatus(item: QueuedAttachment) {
+  // 房间额度说明已在队列旁显示，文件卡保留短状态，悬停可核对完整文件名。
+  if (item.status === "error") return item.quota ? t("上传失败") : item.error;
+  if (item.status === "uploading") return t("上传中 {0}%", { 0: Math.round(item.progress * 100) });
+  return formatBytes(item.size);
+}
+
 /** 输入框上方的待发附件：缩略图或文件卡片、上传进度、移除与重试 */
 export function ComposerAttachments({
   items,
@@ -368,7 +375,10 @@ export function ComposerAttachments({
   return (
     <ul className="composer-attachments" aria-label={t("待发送的附件")}>
       {items.map((item) => (
-        <Tooltip key={item.localId} content={item.error ?? item.name}>
+        <Tooltip
+          key={item.localId}
+          content={item.quota && !item.previewUrl ? item.name : (item.error ?? item.name)}
+        >
           <li className={`composer-attachment ${item.status}${item.previewUrl ? " image" : ""}`}>
             {item.previewUrl ? (
               <Pressable
@@ -386,13 +396,7 @@ export function ComposerAttachments({
             {!item.previewUrl && (
               <span className="composer-attachment-copy">
                 <strong>{item.name}</strong>
-                <small>
-                  {item.status === "error"
-                    ? item.error
-                    : item.status === "uploading"
-                      ? t("上传中 {0}%", { 0: Math.round(item.progress * 100) })
-                      : formatBytes(item.size)}
-                </small>
+                <small>{queuedFileStatus(item)}</small>
               </span>
             )}
             {item.status === "uploading" && (
