@@ -787,6 +787,45 @@ describe("按保留设置删旧消息", () => {
     expect(t.attachments.get(files[0]!.id)?.revokedAt).toBeUndefined();
   });
 
+  it("单独清理附件跳过挂起权限申请，删除子话题同步释放房间附件额度", async () => {
+    const approvals: string[] = [];
+    const t = setup({ protectedIds: approvals });
+    const guarded = await t.upload("待批附件");
+    const childFile = await t.upload("子话题独占附件");
+    const mainMsg = t.database.createMessage(t.rd, {
+      content: "等放行",
+      clientMessageId: guarded.id,
+      attachments: t.attachments.claim([guarded.id], { roomId: "lab", uploader: "rd" }),
+      onInsert: (id) => t.attachments.bind([guarded.id], id),
+    }).message;
+    t.age(mainMsg.id, 20);
+    approvals.push(mainMsg.id);
+    const child = t.database.createSession("lab", "临时话题", mainMsg.id);
+    const childMsg = t.database.createMessage(t.rd, {
+      content: "话题附件",
+      clientMessageId: childFile.id,
+      sessionId: child,
+      attachments: t.attachments.claim([childFile.id], { roomId: "lab", uploader: "rd" }),
+      onInsert: (id) => t.attachments.bind([childFile.id], id),
+    }).message;
+    t.age(childMsg.id, 20);
+
+    expect(t.attachments.roomStats("lab").count).toBe(2);
+    expect(t.pruner.previewAttachments("lab", 7)).toMatchObject({ attachments: 1, skipped: 1 });
+    t.pruner.deleteSession("lab", child, childMsg.seq);
+    expect(t.attachments.roomStats("lab")).toEqual({
+      count: 1,
+      bytes: Buffer.byteLength("待批附件"),
+    });
+    expect(t.pruner.previewAttachments("lab", 7)).toMatchObject({ attachments: 0, skipped: 1 });
+
+    approvals.length = 0;
+    const ready = t.pruner.previewAttachments("lab", 7);
+    expect(ready).toMatchObject({ attachments: 1, skipped: 0 });
+    expect(t.pruner.pruneAttachments("lab", ready).count).toBe(1);
+    expect(t.attachments.roomStats("lab")).toEqual({ count: 0, bytes: 0 });
+  });
+
   it("附件记录和没人引用的文件一起删；别的消息还用着的同一个文件留着", async () => {
     const t = setup();
     const shared = await t.upload("同一个文件");
