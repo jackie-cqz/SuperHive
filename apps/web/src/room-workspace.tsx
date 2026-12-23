@@ -640,6 +640,8 @@ export function useRoomWorkspace({
     if (!tasks) return undefined;
     const first = tasks[0]!;
     const attention = agentTaskAttention(first, { username, isOwner });
+    const awaits =
+      attention === "question" ? answerAwaits(first, { username, isOwner }) : undefined;
     const trigger =
       messages.find((message) => message.id === first.messageId) ??
       invocationMessages.get(first.messageId);
@@ -669,10 +671,14 @@ export function useRoomWorkspace({
       // 停下在等人：悬停提示写明是等你回答、等你放行还是等你决定（访客看别人的提问写「等 Bob 回答」）
       ...(attention
         ? {
-            attention:
-              attention === "question"
-                ? awaitingAnswerLabel(answerAwaits(first, { username, isOwner }))
-                : attentionLabels[attention],
+            attention: awaits ? awaitingAnswerLabel(awaits) : attentionLabels[attention],
+            shortAttention: awaits
+              ? awaits.me
+                ? t("待回答")
+                : t("等待回复")
+              : attention === "approval"
+                ? t("待放行")
+                : t("等你决定"),
           }
         : {}),
       // 名字旁的计时：正在执行的那一轮从开始算起
@@ -1405,6 +1411,7 @@ export function RoomWorkspace({
 
       <SidePanel
         readOnly={readOnly}
+        viewerId={todoProps.viewerId}
         openProgressOverview={openProgressOverview}
         todoCount={todoProps.todos.filter((todo) => !todo.completed).length}
         todoPanel={
