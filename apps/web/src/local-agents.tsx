@@ -1,6 +1,6 @@
 import type { AgentRoomScope } from "@superhive/protocol";
 import type { MobileAccess, MobilePair, MobilePairCode } from "@superhive/protocol/mobile";
-import { agentJoinsRoom, PLUGIN_ACCEPT } from "@superhive/protocol";
+import { PLUGIN_ACCEPT } from "@superhive/protocol";
 import type { PluginApproval, PluginRoomOption } from "./plugin-access";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeServerPayload, serverError } from "./server-text";
@@ -225,8 +225,9 @@ export type LocalAgentsState = {
   revealWorkspaceFile(roomId: string, source: string, path: string): Promise<void>;
   /** 产物 / 聊天附件：按原文件名放一份副本，用本机应用打开或在访达里选中（只限本机） */
   openAttachment(roomId: string, attachmentId: string, mode: "open" | "reveal"): Promise<void>;
-  /** 成员菜单确认后，核对名字、所在房间和是否同意下线。 */
-  remove(id: string, expected?: { name: string; roomId: string; stop: boolean }): Promise<void>;
+  /** 变更成员范围前拉取最新配置，不使用上次轮询的状态。 */
+  refreshAgent(id: string): Promise<LocalAgent | undefined>;
+  remove(id: string): Promise<void>;
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
@@ -731,7 +732,7 @@ export function useLocalAgents(
     const response = await request("/api/local/agents");
     const body = (await response.json()) as LocalAgentsResponse;
     // 删除前发出的轮询可能最后才返回，不能把已删除的成员放回可操作名单。
-    if (version !== removalVersion.current) return body.agents;
+    if (version !== removalVersion.current) return [];
     setAgents(body.agents);
     setAgentsLoaded(true);
     setRemovedAgents(body.removedAgents ?? []);
@@ -742,6 +743,10 @@ export function useLocalAgents(
   const refreshAgents = useCallback(async () => {
     await reloadAgents();
   }, [reloadAgents]);
+  const refreshAgent = useCallback(
+    async (id: string) => (await reloadAgents()).find((agent) => agent.id === id),
+    [reloadAgents],
+  );
   const setAutoUpdate = useCallback(
     async (next: boolean) => {
       const response = await request("/api/local/agents/auto-update", {
@@ -880,18 +885,8 @@ export function useLocalAgents(
   );
 
   const remove = useCallback<LocalAgentsState["remove"]>(
-    async (id, expected) => {
-      // 成员列表平时每 15 秒刷新一次。尤其不能拿离线时的「删除」确认去停刚启动的 Agent。
-      const agent = expected ? (await reloadAgents()).find((item) => item.id === id) : undefined;
-      if (
-        expected &&
-        (!agent ||
-          agent.name !== expected.name ||
-          !agentJoinsRoom(agent.roomScope, expected.roomId) ||
-          (!expected.stop && agent.status !== "stopped" && agent.status !== "crashed"))
-      ) {
-        throw new Error(t("Agent 状态已变化，请重新打开成员菜单确认。"));
-      }
+    async (id) => {
+      const agent = agents.find((item) => item.id === id);
       await request(`/api/local/agents/${id}`, { method: "DELETE" });
       removalVersion.current++;
       setAgents((current) => current.filter((item) => item.id !== id));
@@ -904,7 +899,7 @@ export function useLocalAgents(
       ]);
       void refreshAgents().catch(() => undefined);
     },
-    [request, reloadAgents, refreshAgents],
+    [agents, request, refreshAgents],
   );
 
   const hideMember = useCallback(
@@ -1968,6 +1963,7 @@ export function useLocalAgents(
     removedAgents,
     hideMember,
     refreshAgents,
+    refreshAgent,
     autoUpdate,
     setAutoUpdate,
     currentVersion,

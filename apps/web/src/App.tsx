@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { confirmAction } from "./confirm-dialog";
+import { confirmAction, confirmChoice } from "./confirm-dialog";
 import { useDesktopTerminal } from "./terminal-dock";
 import { useSlowOps } from "./slow-ops";
 import { incidentAttentionForAgent, incidentsAvailable, useIncidents } from "./incidents-panel";
@@ -229,6 +229,31 @@ import {
 
 /** 房主页面核对「可清理任务目录」提醒数量的间隔，见下面的 useEffect */
 const WORKTREE_NOTICE_POLL_MS = 60_000;
+
+// 手动接入的成员也可能和另一房间的本机配置同名。在线成员不能指向已停的同名进程。
+function matchesLocalMember(member: Participant | undefined, agent: LocalAgent, roomId: string) {
+  return (
+    member?.roomId === roomId &&
+    member.type === "agent" &&
+    !member.access &&
+    !member.hidden &&
+    !member.roomBlocked &&
+    member.provider === agent.provider &&
+    member.username.toLocaleLowerCase() === agent.name.toLocaleLowerCase() &&
+    agentJoinsRoom(agent.roomScope, roomId) &&
+    (member.status === "offline" || agent.status === "running")
+  );
+}
+
+// 在线、离线两组切换会重建成员行。按成员 ID 找回同一个入口，已移出时回到「成员」。
+function focusMember(id: string, trigger: HTMLElement) {
+  const row = document.getElementById(`side-member-${id}`);
+  const selector = trigger.classList.contains("member-more") ? ".member-more" : ".member";
+  const target = row?.querySelector<HTMLElement>(selector);
+  target?.focus({ preventScroll: true });
+  if (!target || document.activeElement !== target)
+    returnFocus(document.getElementById("side-tab-members"));
+}
 
 export function App({
   guest,
@@ -759,7 +784,9 @@ export function App({
     [roomLocalAgents],
   );
   const [settingsAgentId, setSettingsAgentId] = useState<string | undefined>();
-  const removingAgents = useRef(new Set<string>());
+  const removingAgents = useRef(new Map<string, string>());
+  const membersRef = useRef(participants);
+  membersRef.current = participants;
   /** 从报错的「查看日志」打开设置：日志先展开 */
   const [settingsLogsOpen, setSettingsLogsOpen] = useState(false);
   /** 「换个模型重试」正在选模型的那条调用 */
@@ -3249,44 +3276,100 @@ export function App({
 
   async function removeMemberAgent(
     agent: LocalAgent,
-    live: boolean,
+    member: Participant,
     trigger: HTMLElement,
     click?: ReactMouseEvent<HTMLButtonElement>,
   ) {
-    const confirmed = await confirmAction({
-      title: t("删除 {0}？", { 0: agent.name }),
-      message: live
-        ? t("会中断正在执行的任务，退出所有房间并删除接入配置。历史消息和白板会保留。")
-        : t("会退出所有房间并删除接入配置。历史消息和白板会保留。"),
-      confirmLabel: live ? t("下线并删除") : t("删除"),
-      danger: true,
+    const live = agent.status !== "stopped" && agent.status !== "crashed";
+    // 本房间有未结束的任务时，Server 会拒绝移出。别的房间在忙不影响这里。
+    const busyHere =
+      member.status === "busy" ||
+      [...activeInvocations.values(), ...room.invocations.values()].some(
+        (invocation) =>
+          invocation.roomId === currentRoomId &&
+          invocation.agentName.toLocaleLowerCase() === member.username.toLocaleLowerCase() &&
+          isInFlight(room.invocations.get(invocation.id) ?? invocation),
+      );
+    const scope = await confirmChoice({
+      title: t("移出或删除 {0}？", { 0: agent.name }),
+      message: t("历史消息和白板都会保留。"),
+      choices: [
+        {
+          value: "room",
+          label: t("仅移出当前房间"),
+          description: busyHere
+            ? t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId })
+            : t("退出 #{0}，保留配置和其他房间。", { 0: currentRoomId }),
+          disabled: busyHere,
+          confirmLabel: t("移出本房间"),
+        },
+        {
+          value: "all",
+          label: t("从所有房间删除"),
+          description: live
+            ? t("中断正在执行的任务，删除本机接入配置。")
+            : t("删除本机接入配置，之后需重新接入。"),
+          confirmLabel: live ? t("下线并删除") : t("删除"),
+          danger: true,
+        },
+      ],
       ...(click && (click.clientX || click.clientY) ? { openingClick: click } : {}),
     });
-    trigger.focus({ preventScroll: true });
-    if (
-      !confirmed ||
-      currentRoomIdRef.current !== currentRoomId ||
-      removingAgents.current.has(agent.id)
-    )
-      return;
-    removingAgents.current.add(agent.id);
-    setGotoNotice(t("正在删除…"));
+    if (currentRoomIdRef.current !== currentRoomId) return;
+    focusMember(member.id, trigger);
+    if (!scope || removingAgents.current.has(agent.id)) return;
+    const roomOnly = scope === "room";
+    const progress = roomOnly ? t("正在移出…") : t("正在删除…");
+    removingAgents.current.set(agent.id, progress);
+    setGotoNotice(progress);
     try {
-      // 删除接口会先下线，不另外发停止请求。
-      await local.remove(agent.id, { name: agent.name, roomId: currentRoomId, stop: live });
-      // 成员转到「已移除」会卸载原来的行。期间用户没去别处时，焦点留在成员栏。
+      // 操作前重新读取两份名单，按各自的 ID 核对。弹窗期间换人、重新上线或移出均需重选。
+      const [current, roster] = await Promise.all([
+        local.refreshAgent(agent.id),
+        loadRoomAgents(currentRoomId),
+      ]);
+      const sameMember = (item: Participant) =>
+        item.id === member.id &&
+        item.status === member.status &&
+        matchesLocalMember(item, agent, currentRoomId);
+      if (
+        currentRoomIdRef.current !== currentRoomId ||
+        !current ||
+        current.name !== agent.name ||
+        current.provider !== agent.provider ||
+        current.status !== agent.status ||
+        current.pid !== agent.pid ||
+        current.startedAt !== agent.startedAt ||
+        !matchesLocalMember(member, current, currentRoomId) ||
+        !roster.some(sameMember) ||
+        !membersRef.current.some(sameMember)
+      ) {
+        throw new Error(t("Agent 状态已变化，请重新打开成员菜单确认。"));
+      }
+      if (roomOnly) {
+        // 只提交当前房间的一条变更，保留其他房间及是否跟随新房间的设置。
+        await roomRequest(`/api/rooms/${encodeURIComponent(currentRoomId)}`, "PATCH", {
+          agentChanges: [{ id: agent.id, join: false }],
+        });
+      } else {
+        // 删除接口会先下线，不另外发停止请求。
+        await local.remove(agent.id);
+      }
       if (document.activeElement === trigger || document.activeElement === document.body)
         returnFocus(document.getElementById("side-tab-members"));
-      setGotoNotice(t("Agent 已删除。"));
+      setGotoNotice(roomOnly ? t("已移出当前房间。") : t("Agent 已删除。"));
     } catch (reason) {
       setGotoNotice(undefined);
       // 窄屏上成员抽屉盖着聊天区的错误条。
       await confirmAction({
-        title: t("没能删除 {0}", { 0: agent.name }),
+        title: roomOnly
+          ? t("没能移出 {0}", { 0: agent.name })
+          : t("没能删除 {0}", { 0: agent.name }),
         message: reason instanceof Error ? reason.message : String(reason),
         confirmLabel: t("关闭"),
         acknowledge: true,
       });
+      if (currentRoomIdRef.current === currentRoomId) focusMember(member.id, trigger);
     } finally {
       removingAgents.current.delete(agent.id);
     }
@@ -3316,16 +3399,12 @@ export function App({
       isOwner && !guest && local.canManage && participant.type === "agent" && !participant.access
         ? localAgentFor(participant.username)
         : undefined;
-    if (trigger && agent && agentJoinsRoom(agent.roomScope, currentRoomId)) {
-      const live =
-        participant.status !== "offline" ||
-        (agent.status !== "stopped" && agent.status !== "crashed");
-      const removing = removingAgents.current.has(agent.id);
+    if (trigger && agent && matchesLocalMember(participant, agent, currentRoomId)) {
+      const removing = removingAgents.current.get(agent.id);
       items.push("separator", {
-        label: removing ? t("正在删除…") : t("删除 Agent…"),
-        danger: true,
-        disabled: removing,
-        onSelect: (click) => void removeMemberAgent(agent, live, trigger, click),
+        label: removing ?? t("移出或删除…"),
+        disabled: !!removing,
+        onSelect: (click) => void removeMemberAgent(agent, participant, trigger, click),
       });
     }
     setContextMenu({

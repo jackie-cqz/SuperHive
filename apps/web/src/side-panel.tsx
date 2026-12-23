@@ -443,6 +443,7 @@ export function SidePanel({
                       )}
                       <div
                         className="member-row"
+                        id={`side-member-${participant.id}`}
                         {...longPress}
                         onContextMenu={(event) => openMemberMenu(event, participant)}
                       >
@@ -597,6 +598,7 @@ export function SidePanel({
                           <div
                             key={participant.id}
                             className="member-row"
+                            id={`side-member-${participant.id}`}
                             {...longPress}
                             onContextMenu={(event) => openMemberMenu(event, participant)}
                           >

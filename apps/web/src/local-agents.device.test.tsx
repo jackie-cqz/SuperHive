@@ -144,9 +144,7 @@ describe("房主设备上的本机功能", () => {
       return json({ agents: [agent] });
     });
     const stale = result.current.refreshAgents();
-    await act(() =>
-      result.current.remove(agent.id, { name: agent.name, roomId: "general", stop: false }),
-    );
+    await act(() => result.current.remove(agent.id));
     release();
     await act(() => stale);
     const writes = calls.filter(({ method }) => method === "DELETE");
