@@ -165,7 +165,10 @@ describe("RoomClient", () => {
     1_000,
   );
 
-  it("refuses to run Git tasks when an old server cannot pin the requested commit", async () => {
+  it.each([
+    [{ gitProject: "demo" }, "GIT_HANDOFF_UNSUPPORTED"],
+    [{ requireCompactTools: true }, "COMPACT_TOOLS_UNSUPPORTED"],
+  ] as const)("refuses an old server without a required capability %j", async (options, code) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -186,18 +189,18 @@ describe("RoomClient", () => {
           roomId: "general",
           username: "a",
           token: "t",
-          gitProject: "demo",
+          ...options,
         },
         { onSnapshot, onMention, onError },
       );
       client.start();
     });
-    expect(error).toMatchObject({ code: "GIT_HANDOFF_UNSUPPORTED" });
+    expect(error).toMatchObject({ code });
     expect(onSnapshot).not.toHaveBeenCalled();
     expect(onMention).not.toHaveBeenCalled();
   });
 
-  it("holds delivery until the snapshot is applied, and recognizes a private usage receipt", async () => {
+  it.each([false, true])("waits for sync and acks usage, compact=%s", async (compact) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -222,7 +225,13 @@ describe("RoomClient", () => {
     });
     const syncing = waitFor<void>((resolve) => {
       client = new RoomClient(
-        { serverUrl: `http://127.0.0.1:${port}`, roomId: "general", username: "a", token: "t" },
+        {
+          serverUrl: `http://127.0.0.1:${port}`,
+          roomId: "general",
+          username: "a",
+          token: "t",
+          requireCompactTools: compact,
+        },
         {
           onSnapshot: () => {
             resolve();
@@ -245,7 +254,7 @@ describe("RoomClient", () => {
         participants: [],
         messages: [],
         latestSeq: 0,
-        features: ["usage-ack"],
+        features: compact ? ["usage-ack", "compact-hive-tools"] : ["usage-ack"],
       }),
     );
     await syncing;
@@ -559,6 +568,34 @@ describe("RoomClient reports", () => {
   afterEach(async () => {
     client?.stop();
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+  });
+
+  it("keeps saved terminal reports replayable when an old Bridge stored oversized usage labels", () => {
+    client = new RoomClient(
+      { serverUrl: "http://hive.test", roomId: "general", username: "agent", token: "test" },
+      { onSnapshot: vi.fn(), onMention: vi.fn(), onError: vi.fn() },
+    );
+    const counts = {
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const saved = {
+      messageId: "silent",
+      status: "completed" as const,
+      attempt: 2,
+      usageId: "ledger",
+      usage: { ...counts, model: "m".repeat(111) + "[redacted]", effort: "high" },
+    };
+    client.report(saved);
+    expect(client.undeliveredReports()).toEqual([
+      { ...saved, type: "invocation.report", usage: { ...counts, effort: "high" } },
+    ]);
+    expect(saved.usage.model).toHaveLength(121);
   });
 
   it("keeps an OPEN socket's terminal report through usage and stale acknowledgements until its own retry is confirmed", async () => {
@@ -1298,6 +1335,34 @@ describe("RoomClient with an older server", () => {
     room.start();
     return room;
   };
+
+  it("只补发旧用量时也省略超长强度，保留原账目编号、模型和计数", async () => {
+    const { received } = snapshotServer([], ["usage-ack"]);
+    client = await startClient();
+    await vi.waitFor(() => expect(client!.supportsUsageReceipts).toBe(true));
+    const usage = {
+      model: "m".repeat(120),
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const entry = {
+      messageId: "completed",
+      status: "received" as const,
+      usageOnly: true,
+      usageId: "ledger",
+    };
+    client.report({ ...entry, usage: { ...usage, effort: "e".repeat(23) + "[redacted]" } });
+    await vi.waitFor(() =>
+      expect(received.filter((event) => event.type === "invocation.report")).toEqual([
+        { type: "invocation.report", ...entry, usage },
+      ]),
+    );
+  });
 
   it("连着的时候生效、恰好断了：生效通知重连后补发一次，再断一次不重复", async () => {
     const { received, joining, afterJoin } = snapshotServer([]);

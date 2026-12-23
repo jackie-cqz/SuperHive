@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import {
   agentJoinsRoom,
+  isGoogleAgent,
   type AgentRoomScope,
   type RoomSummary,
   supportsReadOnlyAccess,
@@ -36,6 +37,7 @@ import {
   needsClaudeLogin,
   ProfileError,
   ProfilePicker,
+  HiveToolsPicker,
   profileLabel,
   useProfiles,
 } from "./agent-profile";
@@ -65,6 +67,7 @@ type Draft = {
   modelScope?: string;
   modelReset?: boolean;
   profileId: string;
+  hiveTools?: "full" | "compact";
   mcpDisabled: string[];
   open: boolean;
 };
@@ -87,10 +90,11 @@ function modelScope(
 ) {
   const source = draft.profileId === "default" ? (profiles?.hiveDefault ?? "cli") : draft.profileId;
   const project =
-    source === "cli" &&
-    (provider === "claude" || provider === "codex") &&
-    draft.access !== "read-only";
-  return JSON.stringify([source, project ? cwd.trim() : ""]);
+    draft.access !== "read-only" &&
+    ((source === "cli" && (provider === "claude" || provider === "codex")) ||
+      (provider === "gemini" && source !== "cli"));
+  const revision = profiles?.profiles.find((p) => p.id === source)?.revision;
+  return JSON.stringify([provider, source, revision, project ? cwd.trim() : ""]);
 }
 
 function launchModelLabel(model: string) {
@@ -169,7 +173,13 @@ function LaunchModels({
         </small>
       )}
       {data?.error && (
-        <small className="local-agent-error">{t("无法读取列表，可手动输入模型。")}</small>
+        <small className="local-agent-error" role="status">
+          {isGoogleAgent(provider) && profileId && profileId !== "cli"
+            ? profileId === "official"
+              ? t("未能读取模型，请检查当前 Google 登录。")
+              : t("未能读取模型，请检查所选 API 配置。")
+            : t("无法读取列表，可手动输入模型。")}
+        </small>
       )}
     </div>
   );
@@ -334,10 +344,18 @@ function DraftFields({
         {/* 等待配置时就排好这一行，避免数据返回后把正在编辑的身份推到底栏下面。 */}
         {(loading || profiles?.hiveDefault) && (
           <ProfilePicker
+            google={isGoogleAgent(provider)}
             data={profiles}
             value={draft.profileId}
             disabled={loading}
             onChange={(profileId) => edit({ profileId, model: "", modelReset: false })}
+          />
+        )}
+        {isGoogleAgent(provider) && (loading || profiles?.hiveDefault) && (
+          <HiveToolsPicker
+            value={draft.hiveTools ?? "full"}
+            disabled={loading}
+            onChange={(hiveTools) => edit({ hiveTools })}
           />
         )}
         <LaunchModels
@@ -639,7 +657,7 @@ function LaunchForm({
         access: supportsReadOnlyAccess(provider) ? access : "",
         cwd: rejoin?.cwd ?? undefined,
         identity: identity?.value ?? "",
-        profileId: "default",
+        profileId: isGoogleAgent(provider) ? "cli" : "default",
         model: model ?? "",
         mcpDisabled: [],
         open: true,
@@ -816,7 +834,12 @@ function LaunchForm({
     if (d.access !== "read-only" && !cwdOf(d).trim()) return t("请选择工作目录。");
     if (d.model.trim().length > 200) return t("模型 ID 不能超过 200 个字符。");
     const id = d.profileId === "default" ? profiles?.hiveDefault : d.profileId;
-    if (!profileLoading && !profiles?.hiveDefault && id && id !== "cli") return t("配置已失效");
+    if (
+      !profileLoading &&
+      !profiles?.hiveDefault &&
+      ((id && id !== "cli") || d.hiveTools === "compact")
+    )
+      return t("配置已失效");
     if (profiles?.hiveDefault && needsClaudeLogin(profiles, d.profileId))
       return t("请先在设置 → Agent 运行时 → Claude Code → 接入，登录官方订阅。");
     if (
@@ -869,6 +892,9 @@ function LaunchForm({
           ...(row.access === "read-only" ? {} : { cwd: cwdOf(row).trim() }),
           ...(row.model.trim() ? { model: row.model.trim() } : {}),
           ...(profiles?.hiveDefault ? { profileId: row.profileId } : {}),
+          ...(isGoogleAgent(provider) && profiles?.hiveDefault
+            ? { hiveTools: row.hiveTools ?? "full" }
+            : {}),
           ...(row.mcpDisabled.length ? { mcpDisabled: row.mcpDisabled } : {}),
         });
         created.push(agent);
@@ -1001,7 +1027,9 @@ function LaunchForm({
               <div className="launch-comparison-head" aria-hidden="true">
                 <span>{t("名称")}</span>
                 <span className="launch-comparison">
-                  {profiles?.hiveDefault && <span>{t("使用配置")}</span>}
+                  {profiles?.hiveDefault && (
+                    <span>{isGoogleAgent(provider) ? t("认证方式") : t("使用配置")}</span>
+                  )}
                   <span>{t("模型")}</span>
                   <span>{t("权限")}</span>
                 </span>
@@ -1145,6 +1173,7 @@ function LaunchForm({
           !launched.length &&
           !profileLoading &&
           !profileError &&
+          drafts[0]?.hiveTools !== "compact" &&
           (!profiles?.hiveDefault ||
             (drafts[0]?.profileId === "default" ? profiles.hiveDefault : drafts[0]?.profileId) ===
               "cli") && (

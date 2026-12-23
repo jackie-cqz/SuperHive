@@ -247,6 +247,19 @@ describe("buildMentionPrompt", () => {
 });
 
 describe("buildDeveloperInstructions", () => {
+  it("only advertises loaded tools in compact mode and keeps all room rules", () => {
+    const rules = buildDeveloperInstructions({
+      agentName: "worker",
+      persona: "",
+      compactTools: true,
+      serverRules: "room instructions",
+    });
+    expect(rules).toContain("Hive 工具已精简");
+    expect(rules).toContain("hive_ask_human");
+    expect(rules).not.toContain("hive_todo_add");
+    expect(rules).not.toContain("hive_schedule_create");
+    expect(rules).toContain("room instructions");
+  });
   it.each([
     ["codex", "NO_REPLY"],
     ["mcode", "NO_REPLY"],

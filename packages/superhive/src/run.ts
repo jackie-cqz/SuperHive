@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { commandFor } from "./windows-command.js";
+import { googleProfile as resolveGoogleProfile } from "./google-profile.js";
 import {
   existsSync,
   mkdirSync,
@@ -254,6 +255,34 @@ export function parseRoomPersona(option: string): { roomId: string; persona: str
   return { roomId: match[1]!, persona };
 }
 
+export function probeAgentVersion(command: string, label: string, fixedGoogle: boolean): string {
+  const probe = commandFor(command, ["--version"]);
+  // 版本检查不需要网关凭据，失败也不透传可能回显本机配置的 stderr。
+  const check = spawnSync(probe.command, probe.args, {
+    encoding: "utf8",
+    windowsHide: true,
+    ...(fixedGoogle
+      ? { env: { ...process.env, GEMINI_API_KEY: undefined, GOOGLE_GEMINI_BASE_URL: undefined } }
+      : {}),
+  });
+  if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
+    throw Object.assign(
+      new Error(`找不到 ${label} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`),
+      { code: "ENOENT" },
+    );
+  }
+  if (check.status !== 0)
+    throw new Error(
+      fixedGoogle
+        ? "Agent CLI 无法启动，请检查本机安装和所选认证配置。"
+        : `Agent CLI 无法启动：${check.stderr || check.error?.message}`,
+    );
+  const version = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
+  if (fixedGoogle && process.env.GEMINI_API_KEY)
+    return version.replaceAll(process.env.GEMINI_API_KEY, "[redacted]");
+  return version;
+}
+
 export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   const parsed = parseArgs({
     args: process.argv.slice(2),
@@ -299,6 +328,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       picli: { type: "string", default: "pi" },
       model: { type: "string" },
       "agent-settings": { type: "string" },
+      "google-profile": { type: "string" },
       "renamed-from": { type: "string", multiple: true },
       background: { type: "boolean", default: false },
       help: { type: "boolean", short: "h" },
@@ -365,6 +395,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     );
   }
   const provider = providerValue as AgentProvider;
+  const googleProfile = parsed.values["google-profile"];
+  const profileOptions = googleProfile !== undefined ? { googleProfile } : {};
   const accessValue = parsed.values.access;
   const supportedAccessModes: AgentAccessMode[] = ["read-only", "workspace", "full"];
   if (!supportedAccessModes.includes(accessValue as AgentAccessMode)) {
@@ -523,24 +555,15 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     if (!piEntry()) throw new Error(BEE_MISSING);
     adoptLegacyBeeHome();
   } else if (provider !== "echo") {
-    let check;
+    const fixedGoogle =
+      (provider === "agy" || provider === "gemini") &&
+      !!resolveGoogleProfile(provider, googleProfile, cwd).auth;
     try {
-      const probe = commandFor(command, ["--version"]);
-      check = spawnSync(probe.command, probe.args, { encoding: "utf8", windowsHide: true });
+      startupVersion = probeAgentVersion(command, providerLabels[provider], fixedGoogle);
     } catch (error) {
       if (provider === "agy") throw new Error(agyProbeFailure("version", error));
       throw error;
     }
-    if (provider === "agy" && (check.error || check.status !== 0))
-      throw new Error(agyProbeFailure("version", check.error));
-    if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(
-        `找不到 ${providerLabels[provider]} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`,
-      );
-    }
-    if (check.status !== 0)
-      throw new Error(`Agent CLI 无法启动：${check.stderr || check.error?.message}`);
-    startupVersion = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
     // 太旧的照常进房间：每一轮由 CliVersionGate 在房间里说清楚怎么升级，升级后不用重启（启动就退出的话，
     // Server 拉起的会反复重启、最后只在本机 Agent 列表里留一句错误）。终端里先提醒一句
     const gap = agentCliVersionGap(provider, startupVersion);
@@ -643,6 +666,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "gemini":
         return createGeminiResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -652,6 +676,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "agy":
         return createAgyResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -874,6 +899,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         username: username!,
         persona: roomPersona?.roomId === stackRoomId ? roomPersona.persona : persona,
         provider,
+        ...profileOptions,
         token: token!,
         ...(localLaunchId ? { localLaunchId } : {}),
         access,

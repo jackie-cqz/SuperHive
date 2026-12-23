@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   createRemoteJoinRequestSchema,
+  isGoogleAgent,
   supportsReadOnlyAccess,
   serverText,
   type RemoteJoin,
@@ -114,6 +115,18 @@ export function registerRemoteJoinRoutes(
       if (profilePendingRestart || (resolvedProfileId && resolvedProfileId !== "cli"))
         return reply.code(409).send({
           ...errorText(serverText("error.runtimeProfiles.localOnly")),
+          code: "RUNTIME_PROFILE_LOCAL_ONLY",
+        });
+    }
+    if (body.agentId && base && isGoogleAgent(base.provider)) {
+      const agent = supervisor.get(body.agentId);
+      if (
+        agent.profilePendingRestart ||
+        (agent.resolvedProfileId ?? "cli") !== "cli" ||
+        agent.hiveTools === "compact"
+      )
+        return reply.code(409).send({
+          ...errorText(serverText("error.runtimeProfiles.googleLocalOnly")),
           code: "RUNTIME_PROFILE_LOCAL_ONLY",
         });
     }

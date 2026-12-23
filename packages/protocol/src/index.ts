@@ -562,6 +562,9 @@ export const AGENT_FEATURES = {
   mcpToolStats: "mcp-tool-stats",
 } as const;
 
+/** room.snapshot 能力：按成员限制 Hive MCP 工具。 */
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
+
 /**
  * 网页上给「用 hive join 接进来的房主自己的 Agent」设的模型和思考强度（Server 按 Agent 名字存）。
  * null 表示没在网页上设过，用它启动命令里的 --model、CLI 自己的配置
@@ -2675,7 +2678,13 @@ export const localAgentNameSchema = z
   .max(32)
   .regex(/^[\p{L}\p{N}_.-]+$/u);
 
-/** 本机 Claude 的来源。cli 留给旧成员和明确跟随终端的人，default 只跟随 Hive。 */
+export const googleAgentProviderSchema = z.enum(["agy", "gemini"]);
+export type GoogleAgentProvider = z.infer<typeof googleAgentProviderSchema>;
+export function isGoogleAgent(provider: unknown): provider is GoogleAgentProvider {
+  return provider === "agy" || provider === "gemini";
+}
+const hiveToolsSchema = z.enum(["full", "compact"]);
+/** cli 沿用终端，official 使用已有登录，default 仅 Claude 可以跟随 Hive 默认。 */
 export const runtimeProfileIdSchema = z.union([
   z.literal("cli"),
   z.literal("official"),
@@ -2693,6 +2702,7 @@ export const createLocalAgentRequestSchema = z.object({
   roomScope: agentRoomScopeSchema.optional(),
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
+  hiveTools: hiveToolsSchema.optional(),
   profileId: agentProfileIdSchema.optional(),
   access: localAgentAccessSchema,
   /** 只改发起接入的房间。重新接入时省略即保留，显式空串恢复默认。 */
@@ -2706,6 +2716,9 @@ export const createLocalAgentRequestSchema = z.object({
 });
 
 export const localAgentSchema = z.object({
+  hiveTools: hiveToolsSchema.optional(),
+  /** 配置更新后隔离模型列表的版本标记，只有 ID，无凭据。 */
+  profileRevision: z.string().optional(),
   profileId: agentProfileIdSchema.optional(),
   resolvedProfileId: runtimeProfileIdSchema.optional(),
   profilePendingRestart: z.boolean().optional(),
@@ -2786,6 +2799,9 @@ export const localAgentAutoUpdateSchema = z.object({ enabled: z.boolean() });
 
 export const updateLocalAgentSettingsRequestSchema = z
   .object({
+    /** 保存模型时携带选取该模型时的认证版本。 */
+    profileRevision: z.string().min(1).max(128).optional(),
+    hiveTools: hiveToolsSchema.optional(),
     profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
     autoSteer: z.boolean().optional(),
@@ -2806,6 +2822,7 @@ export const updateLocalAgentSettingsRequestSchema = z
   })
   .refine(
     (value) =>
+      value.hiveTools !== undefined ||
       value.profileId !== undefined ||
       value.access !== undefined ||
       value.cwd !== undefined ||
@@ -3232,6 +3249,7 @@ export type UpdateRuntimeCredentialsRequest = z.infer<typeof updateRuntimeCreden
  */
 const claudeAuthSchema = z.enum(["auto", "api-key", "bearer"]);
 export const runtimeProfileSchema = z.object({
+  revision: z.string().optional(),
   claudeAuth: claudeAuthSchema.optional(),
   id: z.string(),
   name: z.string(),
@@ -3257,9 +3275,15 @@ export const ccSwitchProviderSchema = z.object({
   /** 地址和 key 已经存在这里了 */
   imported: z.boolean(),
 });
+// agy、Gemini 只管理 Hive 的 API 配置，绝不进入改写终端配置的路由。
+export const runtimeProfileProviderSchema = z.union([
+  runtimeCredentialProviderSchema,
+  googleAgentProviderSchema,
+]);
+export type RuntimeProfileProvider = z.infer<typeof runtimeProfileProviderSchema>;
 export const runtimeProfilesSchema = z.object({
   hiveDefault: runtimeProfileIdSchema.optional(),
-  provider: runtimeCredentialProviderSchema,
+  provider: runtimeProfileProviderSchema,
   profiles: z.array(runtimeProfileSchema),
   /** 官方订阅（账号登录）：只有 Claude Code、Codex 有 */
   official: z

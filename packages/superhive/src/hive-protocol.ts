@@ -1,7 +1,11 @@
 // Bridge 自带的一份协议类型，不依赖 @superhive/protocol。改 packages/protocol 的消息字段时同步改这里，
 // 再跑 pnpm typecheck（vitest 不查类型，漏改只有 tsc 能发现）。
 /** 与 agentProfileIdSchema 一致。仅本机启动和设置接口使用，不在房间成员消息中广播。 */
+export type GoogleAgentProvider = "agy" | "gemini";
 export type LocalAgentProfile = {
+  hiveTools?: "full" | "compact";
+  /** 保存模型时回传同一版本。 */
+  profileRevision?: string;
   profileId?: string;
   resolvedProfileId?: string;
   profilePendingRestart?: boolean;
@@ -40,6 +44,7 @@ export type AgentQuotaResultEvent = {
   quota?: QuotaWindow[];
 };
 export const QUOTA_REFRESH_FEATURE = "quota-refresh";
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
 export const QUOTA_POOLS_FEATURE = "quota-pools";
 export const MCP_TOOL_STATS_FEATURE = "mcp-tool-stats";
 

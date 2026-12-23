@@ -33,21 +33,22 @@ async function start() {
       roomId: "general",
       token: "test-token",
     });
-    await peer.next((event) => event.type === "room.snapshot");
-    return peer;
+    const snapshot = await peer.next((event) => event.type === "room.snapshot");
+    return { peer, snapshot };
   };
-  const transportFor = (agentHeader: string) =>
+  const transportFor = (agentHeader: string, compact = false) =>
     new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
       requestInit: {
         headers: {
           Authorization: "Bearer test-token",
           "X-Hive-Room": "general",
           "X-Hive-Agent-Name": agentHeader,
+          ...(compact ? { "X-Hive-Tools": "compact" } : {}),
         },
       },
     });
-  const mcp = async (agentHeader: string) => {
-    const transport = transportFor(agentHeader);
+  const mcp = async (agentHeader: string, compact = false) => {
+    const transport = transportFor(agentHeader, compact);
     const client = new Client({ name: "hive-identity-test", version: "0.1.0" });
     await client.connect(transport as unknown as Transport);
     cleanup.push(() => client.close());
@@ -59,7 +60,7 @@ async function start() {
 describe("Hive MCP 身份头", () => {
   it("批量请求按实际送达的每份 tools/list 回报，不计入同批 ping", async () => {
     const { joinAgent, transportFor } = await start();
-    const peer = await joinAgent("batch", "agy", ["mcp-tool-stats"]);
+    const { peer } = await joinAgent("batch", "agy", ["mcp-tool-stats"]);
     const transport = transportFor("batch");
     transport.setProtocolVersion("2025-03-26");
     const expected: { type: string; count: number; bytes: number }[] = [];
@@ -89,10 +90,10 @@ describe("Hive MCP 身份头", () => {
   it("只向声明支持的 agy 原连接返回这一次 tools/list 的实测统计", async () => {
     const { joinAgent, mcp } = await start();
     const feature = ["mcp-tool-stats"];
-    const current = await joinAgent("小助手", "agy", feature);
-    const other = await joinAgent("other", "agy", feature);
-    const old = await joinAgent("old", "agy");
-    const unrelated = await joinAgent("unrelated", "gemini", feature);
+    const { peer: current } = await joinAgent("小助手", "agy", feature);
+    const { peer: other } = await joinAgent("other", "agy", feature);
+    const { peer: old } = await joinAgent("old", "agy");
+    const { peer: unrelated } = await joinAgent("unrelated", "gemini", feature);
     const client = await mcp(encodeURIComponent("小助手"));
     const listed = await client.listTools();
     expect(listed.tools.length).toBeGreaterThan(0);
@@ -122,6 +123,37 @@ describe("Hive MCP 身份头", () => {
     const result = await client.callTool({ name: "hive_members_list", arguments: {} });
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.content)).toContain("菜包-claude");
+  });
+
+  it("同一成员的精简和完整清单按请求隔离", async () => {
+    const { joinAgent, mcp } = await start();
+    const { snapshot } = await joinAgent("helper");
+    expect(snapshot).toMatchObject({ features: expect.arrayContaining(["compact-hive-tools"]) });
+    const small = await mcp("helper", true);
+    const full = await mcp("helper");
+    expect((await small.listTools()).tools).toHaveLength(10);
+    expect((await full.listTools()).tools.length).toBeGreaterThan(10);
+    expect(
+      (await small.callTool({ name: "hive_members_list", arguments: {} })).isError,
+    ).toBeFalsy();
+    expect((await small.listTools()).tools).toHaveLength(10);
+  });
+
+  it("agy 交替读取精简和完整清单时按实际回包报告数量与字节", async () => {
+    const { joinAgent, mcp } = await start();
+    const { peer } = await joinAgent("compact-agy", "agy", ["mcp-tool-stats"]);
+    const small = await mcp("compact-agy", true);
+    const full = await mcp("compact-agy");
+    for (const client of [small, full, small]) {
+      const { tools } = await client.listTools();
+      if (client === small) expect(tools).toHaveLength(10);
+      else expect(tools.length).toBeGreaterThan(10);
+      expect(await peer.next((event) => event.type === "agent.mcp-tool-stats")).toEqual({
+        type: "agent.mcp-tool-stats",
+        count: tools.length,
+        bytes: Buffer.byteLength(JSON.stringify(tools)),
+      });
+    }
   });
 
   it("老客户端原样发的 ASCII 名字照常认", async () => {

@@ -122,6 +122,7 @@ import {
   type PublicUrlState,
   isTaskDirectoryEntry,
   AGENT_FEATURES,
+  COMPACT_TOOLS_FEATURE,
   runtimeReasoningEfforts,
   type RemoteAgentState,
   countsAsUnread,
@@ -10663,6 +10664,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return principal ? uploaderOf(principal) : "admin";
     };
     const mcpServer = createHiveMcpServer({
+      compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
       username: participant.username,
       // 只读当前话题：开启新话题或清空房间后，之前的消息不再作为 Agent 的上下文
@@ -12269,6 +12271,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           "usage-ack",
           "report-ack",
           "git-handoff",
+          COMPACT_TOOLS_FEATURE,
           "session",
           "tools",
           "room.switch",

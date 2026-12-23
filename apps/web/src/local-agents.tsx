@@ -59,6 +59,7 @@ import type {
   RuleProposalDecisionRequest,
   RuntimeCredentialField,
   RuntimeCredentialProvider,
+  RuntimeProfileProvider,
   RuntimeConfig,
   RuntimeCredentials,
   McpCatalog,
@@ -274,6 +275,8 @@ export type LocalAgentsState = {
     id: string,
     settings: {
       profileId?: string;
+      profileRevision?: string;
+      hiveTools?: "full" | "compact";
       mcpDisabled?: string[];
       autoSteer?: boolean;
       model?: string | null;
@@ -423,18 +426,18 @@ export type LocalAgentsState = {
     baseHash: string | null,
   ): Promise<RuntimeConfigResult & { hash: string | null }>;
   /** 本机：运行时的多套供应商与官方订阅 */
-  runtimeProfiles(provider: RuntimeCredentialProvider): Promise<RuntimeProfilesResult>;
+  runtimeProfiles(provider: RuntimeProfileProvider): Promise<RuntimeProfilesResult>;
   createRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     input: CreateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   updateRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
     input: UpdateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   deleteRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
   ): Promise<RuntimeProfilesResult>;
   switchRuntimeProfile(
@@ -529,7 +532,7 @@ export type RuntimeConfigResult = {
   agents: RuntimeCredentialsWithAgents["agents"];
 };
 
-export type RuntimeProfilesResult = RuntimeConfigResult & {
+export type RuntimeProfilesResult = Partial<RuntimeConfigResult> & {
   profiles: RuntimeProfiles;
   /** 切换前自动存下的原配置的名字 */
   saved?: string;
@@ -728,13 +731,16 @@ export function useLocalAgents(
   const [autoUpdate, setAutoUpdateState] = useState<boolean | undefined>();
   const [currentVersion, setCurrentVersion] = useState<AgentCodeVersion | undefined>();
   const [agentsLoaded, setAgentsLoaded] = useState(false);
-  const removalVersion = useRef(0);
+  // 轮询和各项设置都返回完整成员快照。旧请求不能把已确认的认证或模型改回去。
+  const order = useRef({ next: 0, poll: 0, mutations: 0, applied: new Map<string, number>() });
   const reloadAgents = useCallback(async () => {
-    const version = removalVersion.current;
+    const state = order.current;
+    const seq = ++state.next;
+    const mutations = state.mutations;
     const response = await request("/api/local/agents");
     const body = (await response.json()) as LocalAgentsResponse;
-    // 删除前发出的轮询可能最后才返回，不能把已删除的成员放回可操作名单。
-    if (version !== removalVersion.current) return [];
+    if (mutations !== state.mutations || seq < state.poll) return [];
+    state.poll = seq;
     setAgents(body.agents);
     setAgentsLoaded(true);
     setRemovedAgents(body.removedAgents ?? []);
@@ -749,6 +755,22 @@ export function useLocalAgents(
     async (id: string) => (await reloadAgents()).find((agent) => agent.id === id),
     [reloadAgents],
   );
+  const applyAgent = useCallback(
+    (agent: LocalAgent, seq: number) => {
+      const state = order.current;
+      if (seq < (state.applied.get(agent.id) ?? 0)) return;
+      state.applied.set(agent.id, seq);
+      state.mutations++;
+      if (seq < state.poll) {
+        // 保存和较新的轮询交错，重新取服务端已提交的结果。
+        void refreshAgents().catch(() => undefined);
+        return;
+      }
+      setAgents((current) => current.map((item) => (item.id === agent.id ? agent : item)));
+    },
+    [refreshAgents],
+  );
+
   const setAutoUpdate = useCallback(
     async (next: boolean) => {
       const response = await request("/api/local/agents/auto-update", {
@@ -793,6 +815,7 @@ export function useLocalAgents(
         body: JSON.stringify(input),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
+      order.current.mutations++;
       setAgents((current) => [...current.filter((item) => item.id !== agent.id), agent]);
       setRemovedAgents((current) =>
         current.filter((item) => item.name.toLocaleLowerCase() !== agent.name.toLocaleLowerCase()),
@@ -816,6 +839,7 @@ export function useLocalAgents(
 
   const act = useCallback(
     async (id: string, action: AgentAction, options: { now?: boolean } = {}) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/${action}`, {
         method: "POST",
         ...(action === "restart"
@@ -823,13 +847,14 @@ export function useLocalAgents(
           : {}),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
     },
-    [request],
+    [request, applyAgent],
   );
 
   const newSession = useCallback(
     async (id: string, roomId: string) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/new-session`, {
         method: "POST",
         body: JSON.stringify({ roomId }),
@@ -838,10 +863,10 @@ export function useLocalAgents(
         agent: LocalAgent;
         queued: boolean;
       };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
       return queued;
     },
-    [request],
+    [request, applyAgent],
   );
 
   const openTerminal = useCallback(
@@ -897,11 +922,12 @@ export function useLocalAgents(
       } else {
         await request(`/api/local/agents/${id}`, { method: "DELETE" });
       }
-      removalVersion.current++;
+      order.current.mutations++;
       if (expected?.scope === "room") {
         void refreshAgents().catch(() => undefined);
         return;
       }
+      order.current.applied.delete(id);
       setAgents((current) => current.filter((item) => item.id !== id));
       if (!agent) return refreshAgents();
       // 已经删成功，名单刷新失败也不提示删除失败。先按 Server 保留的三项信息显示「重新接入」。
@@ -1092,14 +1118,15 @@ export function useLocalAgents(
 
   const updateRoomScope = useCallback(
     async (id: string, scope: AgentRoomScope) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/rooms`, {
         method: "PUT",
         body: JSON.stringify(scope),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
     },
-    [request],
+    [request, applyAgent],
   );
 
   const updateSettings = useCallback(
@@ -1107,6 +1134,8 @@ export function useLocalAgents(
       id: string,
       settings: {
         profileId?: string;
+        profileRevision?: string;
+        hiveTools?: "full" | "compact";
         mcpDisabled?: string[];
         autoSteer?: boolean;
         model?: string | null;
@@ -1118,28 +1147,30 @@ export function useLocalAgents(
         avatar?: AgentAvatar | null;
       },
     ) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/settings`, {
         method: "PUT",
         body: JSON.stringify(settings),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
       return agent;
     },
-    [request],
+    [request, applyAgent],
   );
 
   const rename = useCallback(
     async (id: string, name: string) => {
+      const seq = ++order.current.next;
       const response = await request(`/api/local/agents/${id}/rename`, {
         method: "POST",
         body: JSON.stringify({ name }),
       });
       const { agent } = (await response.json()) as { agent: LocalAgent };
-      setAgents((current) => current.map((item) => (item.id === id ? agent : item)));
+      applyAgent(agent, seq);
       return agent;
     },
-    [request],
+    [request, applyAgent],
   );
 
   const [keepAwake, setKeepAwake] = useState<KeepAwakeState | undefined>();
@@ -1624,16 +1655,16 @@ export function useLocalAgents(
     [request],
   );
   const runtimeProfiles = useCallback(
-    (provider: RuntimeCredentialProvider) => profilesRequest(`${provider}/profiles`),
+    (provider: RuntimeProfileProvider) => profilesRequest(`${provider}/profiles`),
     [profilesRequest],
   );
   const createRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, input: CreateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, input: CreateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles`, { method: "POST", body: JSON.stringify(input) }),
     [profilesRequest],
   );
   const updateRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string, input: UpdateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, id: string, input: UpdateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, {
         method: "PUT",
         body: JSON.stringify(input),
@@ -1641,7 +1672,7 @@ export function useLocalAgents(
     [profilesRequest],
   );
   const deleteRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string) =>
+    (provider: RuntimeProfileProvider, id: string) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
     [profilesRequest],
   );

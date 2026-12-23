@@ -1,5 +1,6 @@
 import { AcpRpcError, type AcpResponderOptions } from "./acp-responder.js";
 import { classifyAcp, FAILURE_KINDS, type FailureKind } from "./failure.js";
+import { isGoogleAuthHint } from "./google-profile.js";
 import {
   AgentCancelledError,
   AgentNonRetryableError,
@@ -48,8 +49,24 @@ function category(error: unknown) {
   if (error === "permission_denied") return "permission_denied";
   if (error instanceof AgentCancelledError) return "cancelled";
   if (error instanceof AgentSessionInvalidError) return "session_invalid";
-  if (error instanceof AgentNonRetryableError && error.message.startsWith("agy 还没有登录"))
+  if (
+    error instanceof AgentNonRetryableError &&
+    (error.message.startsWith("agy 还没有登录") || isGoogleAuthHint(error.message))
+  )
     return "auth";
+  if (error instanceof AcpRpcError) {
+    const status = (error.data as { http_status?: unknown } | undefined)?.http_status;
+    if (
+      error.code === -32000 ||
+      error.code === 401 ||
+      error.code === 403 ||
+      status === 401 ||
+      status === 403 ||
+      status === "401" ||
+      status === "403"
+    )
+      return "auth";
+  }
   if (!(error instanceof Error)) return "unknown";
   if (error.name === "RequestTimeoutError") return "timeout";
   if ((error as NodeJS.ErrnoException).code === "ENOENT") return "cli_missing";
@@ -83,6 +100,7 @@ function httpStatus(stage: string, error: unknown) {
   if (error instanceof AcpRpcError) {
     const status = (error.data as { http_status?: unknown } | undefined)?.http_status;
     for (const value of [error.code, status]) {
+      if (value === "401" || value === "403") return Number(value);
       if (typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599)
         return value;
     }
@@ -98,6 +116,7 @@ function httpStatus(stage: string, error: unknown) {
 export function agyProbeFailure(stage: "version" | "models", error: unknown): string {
   if (category(error) === "cli_missing") return MISSING_CLI;
   if (stage === "version") return "agy 启动版本检查失败，请检查安装。";
+  if (error instanceof Error && isGoogleAuthHint(error.message)) return error.message;
   // 保留 ACP 标准的未登录提示，不带运行时附加的账号或命令行。
   if (
     (error instanceof AcpRpcError && error.code === -32000) ||
@@ -135,9 +154,15 @@ export function agyDiagnostics(
       if (error instanceof AgentCancelledError) return new AgentCancelledError();
       if (
         error instanceof AgentNonRetryableError &&
-        error.message === `agy 还没有登录：${authHint}`
+        (error.message === `agy 还没有登录：${authHint}` || isGoogleAuthHint(error.message))
       )
-        return new AgentNonRetryableError(`agy 还没有登录：${authHint}`);
+        return new AgentNonRetryableError(error.message);
+      if (
+        error instanceof AgentUpstreamError &&
+        error.kind === "auth" &&
+        isGoogleAuthHint(error.reason)
+      )
+        return new AgentUpstreamError(error.reason, error.threadId, error.kind, error.executed);
       const kind = category(error);
       if (kind === "cli_missing") return Object.assign(new Error(MISSING_CLI), { code: "ENOENT" });
       if (kind === "timeout") return new Error("agy 请求超时。");

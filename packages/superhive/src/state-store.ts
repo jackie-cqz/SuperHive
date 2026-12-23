@@ -30,6 +30,8 @@ export type ToolHistory = {
 export type AgentState = {
   /** 本机 Claude 的接入来源版本，绝不含凭据。 */
   claudeProfile?: string;
+  /** 运行时、来源版本和工具档位，不含网关地址和密钥。 */
+  googleProfile?: string;
   serverUrl: string;
   roomId: string;
   username: string;

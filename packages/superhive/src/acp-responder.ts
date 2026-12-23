@@ -4,6 +4,7 @@ import path from "node:path";
 import { acpHiveMcpServer, type HiveMcpConnection } from "./hive-mcp-config.js";
 import type { AgentUsage, QuotaWindow, TraceStep } from "./hive-protocol.js";
 import { ThinkingTrace } from "./trace.js";
+import { omitOversizedUsageLabels } from "./usage.js";
 import { classifyAcp, classifyText } from "./failure.js";
 import {
   AgentCancelledError,
@@ -22,6 +23,7 @@ import {
   type StdioTransport,
   type StdioTransportFactory,
 } from "./stdio-transport.js";
+import { verifyFixedAuth, type FixedAuth } from "./google-profile.js";
 import { stderrHeadline } from "./runtime-stderr.js";
 
 const { lstatSync, readlinkSync } = userFs;
@@ -103,6 +105,7 @@ export type AcpResponderOptions = {
    * authenticate 后重试；否则以 hint 提示人去终端登录，不自动重试
    */
   auth?: { hint: string; apiKeyMethod?: string; hasApiKey?: boolean };
+  fixedAuth?: FixedAuth;
   /** 没指定模型的回合用的模型：启动参数里没法指定模型的 Agent（agy）用它，按会话切换 */
   defaultModel?: string;
   /**
@@ -242,6 +245,10 @@ class RequestTimeoutError extends Error {
 /** ACP 规定 -32000 是 auth_required；各家的文案不同（agy：Authentication required；Gemini CLI：API key is missing） */
 function isAuthRequired(error: AcpRpcError): boolean {
   return error.code === -32000 && classifyText(error.reason) === "auth";
+}
+
+function isAuthStatus(value: unknown): boolean {
+  return value === 401 || value === 403 || value === "401" || value === "403";
 }
 
 /** Windows 上 path.relative 不分大小写，盘符不同时返回绝对路径，都按目录外处理 */
@@ -695,7 +702,8 @@ export class AcpResponder implements AgentResponder {
     private readonly options: AcpResponderOptions,
     dependencies: AcpResponderDependencies = {},
   ) {
-    this.log = options.diagnostics ? () => {} : (options.log ?? console.warn);
+    const log = options.diagnostics ? () => {} : (options.log ?? console.warn);
+    this.log = options.fixedAuth ? (message) => log(this.redact(message)) : log;
     this.createTransport = dependencies.createTransport ?? spawnStdioTransport;
     this.requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.cancelGraceMs = dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
@@ -810,7 +818,10 @@ export class AcpResponder implements AgentResponder {
       const stage = placeholder.preparing ?? "unknown";
       const source = placeholder.preparingRpcError;
       this.observe(stage, this.agent, preparedSession, source ?? error);
-      throw this.options.diagnostics?.redact(error, stage, source) ?? error;
+      throw (
+        this.options.diagnostics?.redact(error, stage, source) ??
+        (error instanceof Error ? this.redactFailure(error) : error)
+      );
     }
 
     // ACP 没有系统提示词字段：新会话或需要刷新时把规则拼进本轮消息；
@@ -980,7 +991,10 @@ export class AcpResponder implements AgentResponder {
       const source = turn.cancelled ? undefined : rpcError;
       const failedStage = turn.cancelled ? "session/cancel" : stage;
       this.observe(failedStage, agent, turn.sessionId, source ?? outcome);
-      turn.reject(this.options.diagnostics?.redact(outcome, failedStage, source) ?? outcome);
+      turn.reject(
+        this.options.diagnostics?.redact(outcome, failedStage, source) ??
+          this.redactFailure(outcome),
+      );
     } else {
       this.observe(stage, agent, turn.sessionId);
       turn.resolve(outcome);
@@ -996,11 +1010,12 @@ export class AcpResponder implements AgentResponder {
       this.finishTurn(turn, this.cancelledError(turn));
       return;
     }
-    const text =
+    const text = this.redact(
       turn.segments
         .filter((segment) => segment.trim())
         .at(-1)
-        ?.trim() ?? "";
+        ?.trim() ?? "",
+    );
     if (stopReason === "cancelled") {
       // grok 在权限请求被拒后直接结束整轮，原因写在 _meta.cancellationContext；
       // CodeBuddy 被拒后也直接结束整轮、不给原因，就说明是 Hive 拒绝了哪一步
@@ -1061,8 +1076,8 @@ export class AcpResponder implements AgentResponder {
     const effort = agent?.sessionEfforts.get(sessionId)?.current;
     const requests = count(raw.modelCalls) || turn.toolRounds + 1;
     const usage: AgentUsage = {
-      ...(model ? { model } : {}),
-      ...(effort ? { effort } : {}),
+      ...(model ? { model: this.redact(model) } : {}),
+      ...(effort ? { effort: this.redact(effort) } : {}),
       inputTokens: Math.max(0, input - cacheRead - cacheWrite),
       cacheReadTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
@@ -1075,22 +1090,43 @@ export class AcpResponder implements AgentResponder {
       lastRequestAt: new Date().toISOString(),
     };
     try {
-      turn.onUsage(usage);
+      turn.onUsage(omitOversizedUsageLabels(usage));
     } catch {
       // 用量回调异常不影响回合
+    }
+  }
+
+  /** 固定来源下，结构化认证拒绝优先于“会话失效”等可能触发重试的文案。 */
+  private rpcFailureKind(error: AcpRpcError) {
+    const status = (error.data as { http_status?: unknown } | null)?.http_status;
+    if (
+      this.options.fixedAuth &&
+      (error.code === -32000 || isAuthStatus(error.code) || isAuthStatus(status))
+    ) {
+      return "auth";
+    }
+    return classifyAcp({ code: error.code, message: error.reason, data: error.data });
+  }
+
+  /** 准备会话时，认证拒绝不能当作可忽略的换模错误或恢复失败。 */
+  private checkAuthFailure(error: unknown) {
+    const fixed = this.options.fixedAuth;
+    if (fixed && error instanceof AcpRpcError && this.rpcFailureKind(error) === "auth") {
+      if (this.active?.preparing) this.active.preparingRpcError = error;
+      throw new AgentNonRetryableError(fixed.hint);
     }
   }
 
   /** session/prompt 被拒：按 HTTP 状态码、错误类别和原文分类，会话坏了开新会话，上游出错按分类等待或交给人 */
   private classifyPromptError(turn: ActiveTurn, error: Error): Error {
     const kind =
-      error instanceof AcpRpcError
-        ? classifyAcp({ code: error.code, message: error.reason, data: error.data })
-        : classifyText(error.message);
+      error instanceof AcpRpcError ? this.rpcFailureKind(error) : classifyText(error.message);
     return (
       classifiedFailure(
         kind,
-        error.message.slice(0, 240),
+        this.options.fixedAuth && kind === "auth"
+          ? this.options.fixedAuth.hint
+          : error.message.slice(0, 240),
         turn.sessionId,
         turn.toolTitles.size > 0,
       ) ?? error
@@ -1100,7 +1136,7 @@ export class AcpResponder implements AgentResponder {
   /**
    * 按轮切模型：ACP 的会话在 configOptions 里列出能选的模型（opencode、omp、agy 都有），
    * 用 session/set_config_option 切换当前会话；只给 models 的（Gemini CLI）用 session/set_model。
-   * 没列出、或不在候选里的就不切，照原模型跑。
+   * 人指定的模型不在候选里时明确报错。固定认证的候选标识可能包含接口回显，不发到房间。
    */
   private async useModel(
     agent: AgentProcess,
@@ -1114,7 +1150,9 @@ export class AcpResponder implements AgentResponder {
       // 人指定的模型这个运行时没有：明说，别悄悄用原模型跑
       if (requested) {
         throw new AgentUpstreamError(
-          `${this.options.label} 没有模型 ${model}（可选：${known.options.slice(0, 8).join("、")}）`,
+          this.options.fixedAuth
+            ? `${this.options.label} 当前配置不支持所选模型`
+            : `${this.options.label} 没有模型 ${model}（可选：${known.options.slice(0, 8).join("、")}）`,
           sessionId,
           "model_unavailable",
         );
@@ -1148,6 +1186,7 @@ export class AcpResponder implements AgentResponder {
         this.observeSettings(agent, sessionId, result);
       }
     } catch (error) {
+      this.checkAuthFailure(error);
       if (requested) throw error;
       this.observe("model", agent, sessionId, error);
       // 只是切回会话原来的模型：切不回去不影响这一轮，记一笔照常跑
@@ -1169,9 +1208,11 @@ export class AcpResponder implements AgentResponder {
     onIgnored: ((effort: string, options: string[]) => void) | undefined,
   ): Promise<void> {
     const known = agent.sessionEfforts.get(sessionId);
+    const reportIgnored = (value: string) =>
+      onIgnored?.(this.redact(value), known?.options.map((option) => this.redact(option)) ?? []);
     let effort = requested ?? known?.initial;
     if (requested && (!known || !known.options.includes(requested))) {
-      onIgnored?.(requested, known?.options ?? []);
+      reportIgnored(requested);
       effort = known?.initial;
     }
     if (!known || !effort || known.current === effort || !known.options.includes(effort)) return;
@@ -1186,12 +1227,13 @@ export class AcpResponder implements AgentResponder {
       );
       this.observeSettings(agent, sessionId, result);
     } catch (error) {
+      this.checkAuthFailure(error);
       // 切不了强度不影响这一轮：记一笔照常跑
       this.observe("effort", agent, sessionId, error);
       this.log(
         `[hive] ${this.options.label} 切换思考强度 ${effort} 失败：${(error as Error).message}`,
       );
-      if (requested === effort) onIgnored?.(requested, known.options);
+      if (requested === effort) reportIgnored(requested);
       return;
     }
     agent.sessionEfforts.set(sessionId, { ...known, current: effort });
@@ -1375,9 +1417,12 @@ export class AcpResponder implements AgentResponder {
 
   /** 打开会话的请求：Agent 说要先登录时，能用 API key 就 authenticate 后重试一次，否则提示人去登录 */
   private async sessionRequest(agent: AgentProcess, method: string, params: unknown): Promise<any> {
+    const fixed = this.options.fixedAuth;
+    fixed?.check?.();
     try {
       return await this.request(agent, method, params, true);
     } catch (error) {
+      this.checkAuthFailure(error);
       const auth = this.options.auth;
       if (!auth || !(error instanceof AcpRpcError) || !isAuthRequired(error)) throw error;
       const methodId = auth.apiKeyMethod;
@@ -1406,7 +1451,9 @@ export class AcpResponder implements AgentResponder {
     const existing = this.agent;
     if (existing && !existing.dead) return existing.ready.then(() => existing);
 
+    this.options.fixedAuth?.check?.();
     const transport = this.createTransport(this.options.command, this.options.args, {
+      ...(this.options.fixedAuth ? { silentStderr: true } : {}),
       cwd: this.options.cwd,
       ...(this.options.diagnostics ? { forwardStderr: false } : {}),
       ...(this.options.env ? { env: this.options.env } : {}),
@@ -1479,6 +1526,24 @@ export class AcpResponder implements AgentResponder {
       this.observe("initialize", agent);
       agent.authMethods = Array.isArray(result.authMethods) ? result.authMethods : [];
       agent.steering = result._meta?.steering?.supported === true;
+      if (this.options.fixedAuth) {
+        try {
+          await verifyFixedAuth(this.options.fixedAuth, agent.authMethods, async (methodId) => {
+            try {
+              await this.authenticate(agent, methodId);
+            } catch (error) {
+              if (this.active?.preparing && error instanceof AcpRpcError)
+                this.active.preparingRpcError = error;
+              throw error;
+            }
+          });
+          agent.authenticated = true;
+        } catch (error) {
+          this.teardown(agent, error as Error);
+          transport.kill();
+          throw error;
+        }
+      }
       const methodId = this.options.auth?.apiKeyMethod;
       if (this.useApiKeyAuth && methodId && offersAuth(agent, methodId)) {
         try {
@@ -1535,7 +1600,18 @@ export class AcpResponder implements AgentResponder {
     if (!trimmed.startsWith("{")) return;
     let message: any;
     try {
-      message = JSON.parse(trimmed);
+      const key = this.options.fixedAuth && this.options.env?.GEMINI_API_KEY;
+      // 一些本机接口使用很短的占位 key，不能改写 ACP 的方法、ID 或权限类型。
+      message = key
+        ? JSON.parse(trimmed, (field, value) =>
+            typeof value === "string" &&
+            !/^(id|method|sessionId|sessionUpdate|type|kind|optionId|toolCallId)$/.test(field) &&
+            (key.length >= 8 || /^(text|message|data|details|description|title)$/.test(field)) &&
+            value.includes(key)
+              ? value.replaceAll(key, "[redacted]")
+              : value,
+          )
+        : JSON.parse(trimmed);
     } catch {
       return;
     }
@@ -1558,10 +1634,15 @@ export class AcpResponder implements AgentResponder {
         // 非字符串（比如自带 toString 字段的对象）不能安全转成错误说明。
         const reason =
           typeof message.error.message === "string" ? message.error.message : "未知错误";
+        const code = message.error.code;
         pending.reject(
           new AcpRpcError(
             `${this.options.label} ${pending.method}`,
-            typeof message.error.code === "number" ? message.error.code : undefined,
+            typeof code === "number"
+              ? code
+              : this.options.fixedAuth && isAuthStatus(code)
+                ? Number(code)
+                : undefined,
             `${reason}${typeof detail === "string" && detail ? `：${detail}` : ""}`,
             message.error.data,
           ),
@@ -1893,8 +1974,48 @@ export class AcpResponder implements AgentResponder {
     }
   }
 
+  /** Bridge 会将 reason 和 message 分别用于房间、重试上下文和日志。保留错误分类，不转发原始 RPC 数据。 */
+  private redactFailure(error: Error): Error {
+    if (!this.options.fixedAuth || !this.options.env?.GEMINI_API_KEY) return error;
+    if (error instanceof AcpRpcError)
+      return new AcpRpcError(error.method, error.code, this.redact(error.reason));
+    const message = this.redact(error.message);
+    if (message === error.message) return error;
+    if (error instanceof AgentUpstreamError)
+      return new AgentUpstreamError(
+        this.redact(error.reason),
+        error.threadId,
+        error.kind,
+        error.executed,
+      );
+    if (error instanceof AgentSessionInvalidError)
+      return new AgentSessionInvalidError(this.redact(error.reason), error.executed);
+    if (error instanceof AgentNonRetryableError) return new AgentNonRetryableError(message);
+    if (error instanceof AgentCancelledError) return new AgentCancelledError(message);
+    return new Error(message);
+  }
+
+  // ACP 可以把同一段文字分成任意多个事件。输出时再检查拼好的正文和过程快照。
+  private redact(value: string, streaming = false): string {
+    const key = this.options.fixedAuth && this.options.env?.GEMINI_API_KEY;
+    if (!key) return value;
+    const text = value.replaceAll(key, "[redacted]");
+    if (streaming) {
+      // 后续快照会带完整正文。暂缓发出末尾可能尚未收齐的密钥。
+      for (let n = Math.min(text.length, key.length - 1); n > 0; n--)
+        if (text.endsWith(key.slice(0, n))) return text.slice(0, -n);
+    }
+    return text;
+  }
+
   private traceStep(turn: ActiveTurn, step: TraceStep) {
     try {
+      if (this.options.fixedAuth) {
+        step = { ...step };
+        if (step.text) step.text = this.redact(step.text, step.status === "running");
+        if (step.summary) step.summary = this.redact(step.summary);
+        if (step.name) step.name = this.redact(step.name);
+      }
       turn.onTrace?.(step);
     } catch {
       // 进度回调异常不影响回合
@@ -1910,7 +2031,7 @@ export class AcpResponder implements AgentResponder {
   private reportProgress(turn: ActiveTurn, progress: string | undefined) {
     if (!progress || !turn.onProgress) return;
     try {
-      turn.onProgress(progress);
+      turn.onProgress(this.redact(progress));
     } catch {
       // 进度回调异常不影响回合
     }
@@ -1929,11 +2050,12 @@ export class AcpResponder implements AgentResponder {
       );
     } else {
       const detail = exit.error
-        ? exit.error.message
+        ? this.redact(exit.error.message)
         : `code=${exit.code ?? "null"}${exit.signal ? `, signal=${exit.signal}` : ""}`;
       // 最能说明原因的那行放在最前（调用详情只显示开头几百字），后面再附 stderr 末尾；日志里有完整的 stderr
-      const headline = stderrHeadline(exit.stderr);
-      const tail = exit.stderr.trim().slice(-1_000);
+      const stderr = this.options.fixedAuth ? "" : exit.stderr;
+      const headline = stderrHeadline(stderr);
+      const tail = stderr.trim().slice(-1_000);
       const rest = tail && tail !== headline ? `\n${tail}` : "";
       error = new Error(
         `${this.options.label} 意外退出（${detail}）${headline ? `：${headline}` : "。"}${rest}`,

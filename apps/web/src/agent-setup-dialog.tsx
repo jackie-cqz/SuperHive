@@ -45,12 +45,8 @@ import { Popover } from "./popover";
 import { returnFocus } from "./focus-return";
 
 /** 第 1 步选中的第三方 CLI 要先登录（或配好 key）的说明；不用的返回 undefined */
-function cliLoginNote(provider: SelectableAgentProvider): string | undefined {
+function cliLoginNote(provider: SelectableAgentProvider, local: boolean): string | undefined {
   switch (provider) {
-    case "agy":
-      return t(
-        "agy 要先登录：在这台电脑的终端运行一次 agy，用 Google 账号登录。不想用 Google 账号的，可以在 ~/.gemini/.env 里配置 GEMINI_API_KEY（自建接口再加 GOOGLE_GEMINI_BASE_URL），Hive 会改用 API key。没登录时它会在房间里说明原因，不会卡住。",
-      );
     case "grok":
       return t(
         "Grok Build 要先登录：在这台电脑的终端运行一次 grok login。用 xAI API key 的，在启动 Hive 的环境里设好 XAI_API_KEY。没登录时它会在房间里说明原因，不会卡住。",
@@ -95,10 +91,11 @@ function cliLoginNote(provider: SelectableAgentProvider): string | undefined {
       return t(
         "这里跑的是你自己装的 pi（终端里的 pi 命令），不是内置的 Bee：模型、key、设置、扩展、skills、AGENTS.md 都用你 ~/.pi 里的，Hive 不改。先在终端运行一次 pi，用 /login 登录或配好 API key、选好模型。Hive 每次启动它时临时挂上房间的工具，不往 ~/.pi 里写东西。",
       );
+    case "agy":
     case "gemini":
-      return t(
-        "Gemini CLI 用 ~/.gemini/.env 里的 GEMINI_API_KEY（自建接口再加 GOOGLE_GEMINI_BASE_URL），Hive 启动它时会自动带上；也可以先在终端运行一次 gemini 完成登录。",
-      );
+      return local
+        ? t("可沿用 CLI 或当前 Google 登录。要单独使用 API，先点齿轮添加接口，再在下一步选择。")
+        : t("在运行 Agent 的电脑上接入时，沿用那台电脑的 CLI 认证。");
     default:
       return undefined;
   }
@@ -226,6 +223,7 @@ export function AgentSetupDialog({
     providerSelectable(local, agentProvider);
   // Claude Code 会按环境里的 API key 计费（不走订阅）：选中它时说一声
   const apiKeyEnv = providerInfo(local, agentProvider)?.apiKeyEnv;
+  const loginNote = cliLoginNote(agentProvider, local.enabled === true);
   const billingNote = apiKeyEnv ? apiKeyBillingNote(apiKeyEnv) : undefined;
   // 内置的 Bee 不用装，但要先有服务商、key 和模型：在这台电脑上能就地配的，配齐了才能下一步
   const [beeReady, setBeeReady] = useState(false);
@@ -390,11 +388,9 @@ export function AgentSetupDialog({
               openRuntimeSettings={openRuntimeSettings}
               labelledBy="agent-step-title"
               cliNote={
-                chosen && (cliLoginNote(agentProvider) || billingNote) ? (
+                chosen && (loginNote || billingNote) ? (
                   <>
-                    {cliLoginNote(agentProvider) && (
-                      <p className="agent-setup-hint">{cliLoginNote(agentProvider)}</p>
-                    )}
+                    {loginNote && <p className="agent-setup-hint">{loginNote}</p>}
                     {billingNote && <p className="agent-setup-hint warning">{billingNote}</p>}
                   </>
                 ) : undefined

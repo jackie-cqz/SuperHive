@@ -402,6 +402,7 @@ export class AgentBridge {
       username: string;
       persona: string;
       provider: string;
+      googleProfile?: string;
       token: string;
       localLaunchId?: string;
       access?: AgentAccessMode;
@@ -522,6 +523,7 @@ export class AgentBridge {
             }
           : {}),
         ...(options.gitProject ? { gitProject: options.gitProject.project } : {}),
+        requireCompactTools: options.googleProfile?.endsWith(":compact") === true,
         features: [
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,
@@ -754,7 +756,9 @@ export class AgentBridge {
     }
     const profile =
       this.options.provider === "claude" ? process.env.HIVE_CLAUDE_PROFILE : undefined;
-    const changed = this.state.claudeProfile !== profile;
+    const changed =
+      this.state.claudeProfile !== profile ||
+      this.state.googleProfile !== this.options.googleProfile;
     if (changed) {
       // 继续使用消息游标和工具副作用记录，但不能跨账户恢复中断会话。
       if (this.state.inflight) delete this.state.inflight.threadId;
@@ -764,6 +768,8 @@ export class AgentBridge {
       delete this.state.sessionCost;
       if (profile) this.state.claudeProfile = profile;
       else delete this.state.claudeProfile;
+      if (this.options.googleProfile) this.state.googleProfile = this.options.googleProfile;
+      else delete this.state.googleProfile;
       await this.store.save(this.state);
     }
     await this.recoverInterruptedExecution();
@@ -3365,6 +3371,7 @@ export class AgentBridge {
   /** 按当前的服务器规则、工作目录和角色描述拼出系统规则 */
   private rebuildInstructions(): void {
     this.instructions = buildDeveloperInstructions({
+      compactTools: this.options.googleProfile?.endsWith(":compact") === true,
       provider: this.options.provider,
       agentName: this.options.username,
       persona: this.persona,

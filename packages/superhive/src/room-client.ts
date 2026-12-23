@@ -1,4 +1,5 @@
 import {
+  COMPACT_TOOLS_FEATURE,
   MCP_TOOL_STATS_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
@@ -23,6 +24,7 @@ import type {
 } from "./hive-protocol.js";
 import WebSocket from "ws";
 import { runningCodeVersion, type AgentCodeVersion } from "./code-version.js";
+import { omitOversizedUsageLabels } from "./usage.js";
 
 /**
  * 读房间数据（消息、白板、成员）的 HTTP 请求最多等多久：和按序号、按 ID 读一条消息用的是同一个接口、同一个时限。
@@ -76,6 +78,7 @@ export type RoomClientOptions = LocalJoinFields & {
   workspace?: { cwd: string; roomWorkspace?: string; note?: string; noSandbox?: boolean };
   /** 这个 Bridge 认得的可选能力（settings、models、new-session）：加入时上报，Server 只给声明了的推对应消息 */
   gitProject?: string;
+  requireCompactTools?: boolean;
   features?: string[];
   /** 被房主暂停（SESSION_PAUSED）后隔多久再试着重连；默认 45 秒 */
   pausedRetryMs?: number;
@@ -241,6 +244,8 @@ export class RoomClient {
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
   report(report: Omit<InvocationReport, "type">): void {
     if (this.joined && !this.serverTracksInvocations) return;
+    // 旧 Bridge 落盘的终态和单独补报的用量都会走这里，补发前也要校验标签。
+    if (report.usage) report = { ...report, usage: omitOversizedUsageLabels(report.usage) };
     const event: InvocationReport = { type: "invocation.report", ...report };
     const online = this.joined && this.socket?.readyState === WebSocket.OPEN;
     if (event.usageOnly) {
@@ -561,6 +566,20 @@ export class RoomClient {
   }
 
   private handleEvent(event: ServerEvent): void {
+    if (
+      this.options.requireCompactTools &&
+      event.type === "room.snapshot" &&
+      !event.features?.includes(COMPACT_TOOLS_FEATURE)
+    ) {
+      this.handlers.onError(
+        new RoomClientError(
+          "服务端不支持精简 Hive 工具，请升级服务端或在成员设置中选择完整加载。",
+          "COMPACT_TOOLS_UNSUPPORTED",
+        ),
+      );
+      this.stop();
+      return;
+    }
     // 旧服务端的 hive_invoke 会忽略 gitProject，不能让这种委派退化成在旧目录执行。
     if (
       this.options.gitProject &&
@@ -670,7 +689,11 @@ export class RoomClient {
       return;
     }
     if (event.type === "agent.mentioned") {
-      if (this.options.gitProject && (!this.joined || this.stopped)) return;
+      if (
+        (this.options.gitProject || this.options.requireCompactTools) &&
+        (!this.joined || this.stopped)
+      )
+        return;
       const attempt = event.attempt ?? this.legacyQueuedAttempts.get(event.message.id);
       this.legacyQueuedAttempts.delete(event.message.id);
       this.handlers.onMention(

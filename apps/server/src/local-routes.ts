@@ -2,6 +2,7 @@ import { registerPluginLocalRoutes, type PluginRegistry } from "./plugins.js";
 import {
   CLAUDE_COMPACT_WINDOW_DEFAULT,
   canOpenWithDefaultApp,
+  isGoogleAgent,
   serverText,
   zhText,
   type ServerText,
@@ -1843,9 +1844,23 @@ export function registerLocalAgentRoutes(
     if (!parsed.success)
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
     try {
-      if (parsed.data.profileId && requiresClaudeLogin(parsed.data.profileId))
-        await rooms.runtimeProfiles?.requireClaudeLogin();
       const before = supervisor!.get(request.params.id);
+      // 老网页不带版本，只允许为沿用 CLI 的成员写模型。检查与实际写入之间不能 await。
+      if (
+        isGoogleAgent(before.provider) &&
+        parsed.data.model !== undefined &&
+        (parsed.data.profileRevision ?? "cli") !== (before.profileRevision ?? "cli")
+      )
+        return reply.code(409).send({
+          ...errorText(serverText("error.runtimeProfiles.changed")),
+          code: "RUNTIME_PROFILE_CHANGED",
+        });
+      if (
+        before.provider === "claude" &&
+        parsed.data.profileId &&
+        requiresClaudeLogin(parsed.data.profileId)
+      )
+        await rooms.runtimeProfiles?.requireClaudeLogin();
       const agent = supervisor!.updateSettings(request.params.id, parsed.data);
       if (parsed.data.profileId !== undefined && before.profileId !== agent.profileId)
         request.log.info(

@@ -328,10 +328,22 @@ describe("agent setup step 1: providers", () => {
   it("puts a config button on each CLI card that has settings, opening that CLI's config without choosing it", async () => {
     const { chosenLog, openRuntimeSettings } = setup();
     const clis = screen.getByRole("group", { name: "第三方 CLI" });
-    // 网页上能配置的才有：Claude Code、Codex 有，Gemini CLI 没有
+    // 只有提供配置面板的运行时才有入口，Google 两种 CLI 只管理独立 API 配置。
     const claude = within(clis).getByRole("button", { name: "配置 Claude Code" });
     expect(within(clis).getByRole("button", { name: "配置 Codex CLI" })).toBeTruthy();
-    expect(within(clis).queryByRole("button", { name: "配置 Gemini CLI" })).toBeNull();
+    expect(within(clis).queryByRole("button", { name: "配置 Grok Build" })).toBeNull();
+    for (const [provider, name] of [
+      ["gemini", "Gemini CLI"],
+      ["agy", "Antigravity"],
+    ]) {
+      const button = within(clis).getByRole("button", { name: "配置 " + name });
+      expect(await hoverTooltip(button)).toBe("管理 " + name + " 的 API 配置");
+      fireEvent.click(button);
+      expect(openRuntimeSettings).toHaveBeenCalledWith(
+        provider,
+        '[data-config-for="' + provider + '"]',
+      );
+    }
     // 不套在单选项里（按钮里不能有按钮），单选项照样是 18 个
     expect(claude.closest('[role="radio"]')).toBeNull();
     expect(within(clis).getAllByRole("radio")).toHaveLength(18);

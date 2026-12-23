@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { AcpResponder, type AcpResponderDependencies, type AcpToolCall } from "./acp-responder.js";
 import { defaultCommandRunner, type CommandRunner } from "./command-runner.js";
+import { classifyText } from "./failure.js";
 import { agyQuota } from "./quota.js";
 import { compareVersions } from "./update.js";
+import { googleProfile } from "./google-profile.js";
 import { geminiHomeEnv, hasGeminiApiKey } from "./gemini-client.js";
 import type { HiveMcpConnection } from "./hive-mcp-config.js";
 import { AgentUpstreamError, type AgentAccessMode } from "./responder.js";
@@ -89,6 +91,7 @@ export function createAgyResponder(
   options: {
     command: string;
     startupVersion?: string;
+    googleProfile?: string;
     cwd: string;
     hive: HiveMcpConnection;
     access?: AgentAccessMode;
@@ -100,8 +103,9 @@ export function createAgyResponder(
 ): AcpResponder {
   const access = options.access ?? "read-only";
   // 关掉自更新是兜底：agy acp 本身不更新（见 cli-self-update.ts）
-  const env = { ...geminiHomeEnv(), ...noSelfUpdateEnv("agy") };
-  const hasApiKey = hasGeminiApiKey(env);
+  const profile = googleProfile("agy", options.googleProfile, options.cwd);
+  const env = { ...(profile.env ?? geminiHomeEnv()), ...noSelfUpdateEnv("agy") };
+  const hasApiKey = profile.auth ? profile.auth.method === "gemini-api-key" : hasGeminiApiKey(env);
   return new AcpResponder(
     {
       label: "agy",
@@ -116,12 +120,14 @@ export function createAgyResponder(
       args: ["acp", ...agyAccessArgs(access)],
       ...(Object.keys(env).length ? { env } : {}),
       cwd: options.cwd,
-      hive: options.hive,
+      hive: profile.compact ? { ...options.hive, compactTools: true } : options.hive,
       access,
       isHiveTool: isAgyHiveTool,
       // agy 1.5.30 把执行失败写进 agent_message_chunk，随后仍返回 end_turn。
       replyError(text, sessionId) {
         if (!text.startsWith("⚠ agent executor error:")) return;
+        if (profile.auth && classifyText(text) === "auth")
+          return new AgentUpstreamError(profile.auth.hint, sessionId, "auth");
         const overflow =
           /maxMessageTokens must be positive|no messages fit within the context token budget/.test(
             text,
@@ -129,11 +135,15 @@ export function createAgyResponder(
         return new AgentUpstreamError(text, sessionId, overflow ? "context_overflow" : undefined);
       },
       // 没登录 Google 账号时，环境里有 GEMINI_API_KEY 就用它登录（会连 GOOGLE_GEMINI_BASE_URL 指的接口）
-      auth: {
-        hint: AGY_AUTH_HINT,
-        apiKeyMethod: "gemini-api-key",
-        hasApiKey,
-      },
+      ...(profile.auth
+        ? { fixedAuth: profile.auth }
+        : {
+            auth: {
+              hint: AGY_AUTH_HINT,
+              apiKeyMethod: "gemini-api-key",
+              hasApiKey,
+            },
+          }),
       ...(options.model ? { defaultModel: options.model } : {}),
       systemPromptMeta: agySystemPromptMeta,
       sessionMeta: agyEagerHiveMcpMeta(),

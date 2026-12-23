@@ -294,6 +294,7 @@ describe("AgentBridge", () => {
   let taskWorkspace: ConstructorParameters<typeof AgentBridge>[0]["taskWorkspace"];
   /** startBridge 用的运行时，默认 codex */
   let bridgeProvider: string | undefined;
+  let googleProfile: string | undefined;
   let bridgeLead: string | undefined;
   let extraTuning: ConstructorParameters<typeof AgentBridge>[0]["tuning"];
 
@@ -311,6 +312,7 @@ describe("AgentBridge", () => {
         ...identity,
         persona: "p",
         provider: bridgeProvider ?? "codex",
+        ...(googleProfile ? { googleProfile } : {}),
         ...(bridgeLead ? { roomLeadAgent: bridgeLead } : {}),
         token: "t",
         ...(settingsFile ? { settingsFile } : {}),
@@ -392,6 +394,7 @@ describe("AgentBridge", () => {
     gitProject = undefined;
     taskWorkspace = undefined;
     bridgeProvider = undefined;
+    googleProfile = undefined;
     bridgeLead = undefined;
     extraTuning = undefined;
   });
@@ -1117,6 +1120,40 @@ describe("AgentBridge", () => {
       }
     },
   );
+
+  it.each([
+    ["agy:official", "agy:official", true],
+    ["agy:official", "agy:official:compact", false],
+    ["agy:official", undefined, false],
+    [undefined, "gemini:official", false],
+    ["gemini:api.v1", "gemini:api.v2", false],
+  ] as const)("isolates Google sessions from %s to %s", async (from, to, reuse) => {
+    googleProfile = to;
+    bridgeProvider = to?.startsWith("gemini:") ? "gemini" : "agy";
+    const message = chat();
+    room.messages.push(message);
+    await startBridge({
+      ...baseState(),
+      ...(from ? { googleProfile: from } : {}),
+      threadId: "old",
+      lastProcessedSeq: message.seq,
+      processedMessageIds: [message.id],
+      parkedSessions: [
+        {
+          workspace: directory,
+          threadId: "parked",
+          seenSeq: 1,
+          parkedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const saved = await store.load();
+    expect(roomOptions?.requireCompactTools).toBe(to?.endsWith(":compact") === true);
+    expect(saved?.googleProfile).toBe(to);
+    expect(saved?.threadId).toBe(reuse ? "old" : undefined);
+    expect(saved?.parkedSessions?.[0]?.threadId).toBe(reuse ? "parked" : undefined);
+    expect(saved?.processedMessageIds).toEqual([message.id]);
+  });
 
   it("房主换新会话（空闲时）：马上丢掉当前和收起来的会话，下一轮带完整上下文从新会话开始，只说明一次", async () => {
     const NEW_SESSION = "00000000-0000-4000-8000-000000000011";

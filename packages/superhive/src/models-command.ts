@@ -29,6 +29,7 @@ import {
   type CodexConfig,
   type CodexConfigOptions,
 } from "./codex-models.js";
+import { googleProfile, verifyFixedAuth } from "./google-profile.js";
 import { geminiHomeEnv, hasGeminiApiKey } from "./gemini-client.js";
 import { PI_EFFORTS } from "./pi-client.js";
 import { listPiCliModels } from "./pi-cli-client.js";
@@ -123,7 +124,12 @@ export type ModelRunner = (command: string, args: string[]) => Promise<string>;
 /** 和 Codex app-server 说一次 model/list（测试注入） */
 export type CodexModelLister = (command: string) => Promise<unknown>;
 /** 起 ACP Agent 开一个空会话，返回 session/new 的结果（测试注入） */
-export type AcpModelLister = (provider: AcpListedProvider, command: string) => Promise<unknown>;
+export type AcpModelLister = (
+  provider: AcpListedProvider,
+  command: string,
+  stamp?: string,
+  workspace?: string,
+) => Promise<unknown>;
 
 /** 从 ACP 会话里读模型的运行时 */
 export type AcpListedProvider =
@@ -269,18 +275,22 @@ const defaultCodexLister: CodexModelLister = (command) =>
  * grok 的 initialize 就在 _meta.modelState 里列出模型和各自的思考强度，只握手、不开会话（开会话会在
  * ~/.grok/sessions 里留一条）
  */
-const defaultAcpLister: AcpModelLister = (provider, command) =>
+const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =>
   new Promise((resolve, reject) => {
+    const cwd = path.join(superhiveHome(), "models-probe");
+    const profile =
+      provider === "agy" || provider === "gemini"
+        ? googleProfile(provider, stamp, workspace ?? cwd)
+        : undefined;
     const env = {
       ...(provider === "gemini" || provider === "agy"
-        ? geminiHomeEnv()
+        ? (profile?.env ?? geminiHomeEnv())
         : provider === "dsh"
           ? dshEnv("read-only")
           : {}),
       // 问模型也会起 kimi acp、grok agent stdio：一样不让它借机换掉自己
       ...noSelfUpdateEnv(provider),
     };
-    const cwd = path.join(superhiveHome(), "models-probe");
     mkdirSync(cwd, { recursive: true });
     const args =
       provider === "gemini"
@@ -296,7 +306,9 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
                 : provider === "qwen"
                   ? qwenArgs("read-only")
                   : ["acp"];
+    profile?.auth?.check?.();
     const transport = spawnStdioTransport(command, args, {
+      ...(profile?.auth ? { silentStderr: true } : {}),
       cwd,
       ...(provider === "agy" ? { forwardStderr: false } : {}),
       ...(Object.keys(env).length ? { env } : {}),
@@ -344,7 +356,11 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
         transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
       });
     transport.onExit((exit) =>
-      finish(exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      finish(
+        profile?.auth
+          ? new Error(profile.auth.hint)
+          : (exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      ),
     );
     transport.onLine((line) => {
       let message: any;
@@ -377,9 +393,25 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
         clientInfo: { name: "superhive", title: "SuperHive", version: "0" },
       });
       if (provider === "grok") return init;
+      if (profile?.auth) {
+        profile.auth.check?.();
+        await verifyFixedAuth(profile.auth, init?.authMethods, (methodId) =>
+          call("authenticate", { methodId }),
+        );
+      }
       const params = { cwd, mcpServers: [] };
       try {
         const session = await call("session/new", params);
+        // 仅检查实际展示和保存的值。即使是短密钥也不能漏掉，也不能误匹配协议字段名。
+        const key = profile?.env?.GEMINI_API_KEY;
+        if (
+          profile?.auth &&
+          key &&
+          parseAcpSession(session).some(({ id, label, description }) =>
+            [id, label, description].some((value) => value?.includes(key)),
+          )
+        )
+          throw new Error(profile.auth.hint);
         if (provider === "copilot" && typeof session?.sessionId === "string") {
           const efforts = await probeCopilotEfforts(session, (method, params) =>
             Promise.race([
@@ -412,6 +444,7 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
           : [];
         const canUseKey =
           provider === "agy" &&
+          !profile?.auth &&
           (error as { code?: unknown }).code === -32000 &&
           hasGeminiApiKey(env) &&
           methods.some((method) => method?.id === "gemini-api-key");
@@ -421,7 +454,7 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
       }
     })().then(
       (result) => finish(undefined, result),
-      (error: Error) => finish(error),
+      (error: Error) => finish(profile?.auth ? new Error(profile.auth.hint) : error),
     );
   });
 
@@ -873,6 +906,7 @@ function withDefault(models: ModelEntry[], id: string | undefined): ModelEntry[]
 
 export async function listModels(options: {
   provider: ModelProvider;
+  googleProfile?: string;
   command?: string;
   run?: ModelRunner;
   listCodex?: CodexModelLister;
@@ -924,7 +958,16 @@ export async function listModels(options: {
     if (provider === "opencode") models = parseLines(await run(command, ["models"]));
     else if (provider === "omp") models = parseOmp(await run(command, ["models", "--json"]));
     else if (provider === "gemini" || provider === "agy")
-      models = parseAcpSession(await (options.listAcp ?? defaultAcpLister)(provider, command));
+      models = parseAcpSession(
+        await (options.googleProfile === undefined
+          ? (options.listAcp ?? defaultAcpLister)(provider, command)
+          : (options.listAcp ?? defaultAcpLister)(
+              provider,
+              command,
+              options.googleProfile,
+              ...(provider === "gemini" && options.cwd ? [options.cwd] : []),
+            )),
+      );
     else if (
       provider === "qoder" ||
       provider === "qodercn" ||
@@ -944,7 +987,8 @@ export async function listModels(options: {
     else models = parseOpenClaw(await run(command, ["models", "list", "--json"]));
     models = unique(models);
     // 运行时列表里没标默认的，按它自己的配置文件标上
-    if (!models.some((model) => model.isDefault)) models = withDefault(models, fallback());
+    if (!options.googleProfile && !models.some((model) => model.isDefault))
+      models = withDefault(models, fallback());
     return { provider, source: "runtime", models, efforts };
   } catch (error) {
     return {
@@ -1242,6 +1286,7 @@ export async function modelsCommand(argv: string[]): Promise<void> {
       command: { type: "string" },
       cwd: { type: "string" },
       json: { type: "boolean" },
+      "google-profile": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -1257,6 +1302,9 @@ export async function modelsCommand(argv: string[]): Promise<void> {
   if (provider === "bee") adoptLegacyBeeHome();
   const result = await listModels({
     provider,
+    ...(parsed.values["google-profile"] !== undefined
+      ? { googleProfile: parsed.values["google-profile"] }
+      : {}),
     ...(parsed.values.command ? { command: parsed.values.command } : {}),
     ...(parsed.values.cwd ? { cwd: parsed.values.cwd } : {}),
   });

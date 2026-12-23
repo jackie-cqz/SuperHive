@@ -105,6 +105,51 @@ const confirm = (name: string) =>
   });
 
 describe("ProfilesSection", () => {
+  it.each(["agy", "gemini"] as const)(
+    "manages %s API profiles without a terminal switch",
+    async (provider) => {
+      const data = profiles({
+        provider,
+        hiveDefault: "cli",
+        official: null,
+        ccSwitch: null,
+        unsaved: false,
+        profiles: Array.from({ length: 16 }, (_, i) => ({
+          ...profiles().profiles[0]!,
+          id: String(i),
+          active: false,
+          name: "Profile " + i,
+        })),
+      });
+      const client = api(data);
+      render(<ProfilesSection api={client} provider={provider} label={provider} />);
+      const add = await screen.findByRole("button", { name: "添加" });
+      expect(screen.queryByRole("button", { name: "切换" })).toBeNull();
+      expect(screen.queryByRole("combobox", { name: "Hive 默认配置" })).toBeNull();
+      const filter = screen.getByLabelText("过滤配置");
+      fireEvent.change(filter, { target: { value: "Profile 10" } });
+      expect(screen.queryByText("Profile 9")).toBeNull();
+      expect(screen.getByText("Profile 10")).toBeTruthy();
+      fireEvent.click(add);
+      fireEvent.change(screen.getByLabelText("名称"), { target: { value: "custom" } });
+      fireEvent.change(screen.getByLabelText("接口地址（base URL）"), {
+        target: { value: "https://test.example" },
+      });
+      const key = screen.getByLabelText("API key");
+      expect(key.getAttribute("type")).toBe("password");
+      fireEvent.change(key, { target: { value: "fake-key" } });
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await screen.findByRole("button", { name: "添加" });
+      expect(client.createRuntimeProfile).toHaveBeenCalledWith(provider, {
+        name: "custom",
+        baseUrl: "https://test.example",
+        apiKey: "fake-key",
+      });
+      expect(client.switchRuntimeProfile).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "添加" }));
+    },
+  );
+
   it("saves the Hive gateway header without touching the CLI", async () => {
     const { client } = renderSection(api(profiles({ hiveDefault: "cli" })));
     fireEvent.click(await screen.findByRole("button", { name: "添加" }));

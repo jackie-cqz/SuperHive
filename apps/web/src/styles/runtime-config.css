@@ -397,12 +397,26 @@
   list-style: none;
 }
 
+.google-profiles:empty {
+  display: none;
+}
+
+.google-profiles {
+  max-height: min(38dvh, 360px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .runtime-provider {
   display: grid;
   grid-template-columns: 10px minmax(0, 1fr) auto;
   gap: 4px 14px;
   align-items: start;
   padding: 14px 16px;
+}
+
+.google-profiles .runtime-provider {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .runtime-provider + .runtime-provider {

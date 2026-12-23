@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import type { LocalAgent, LocalAgentModelsResponse, Participant } from "@superhive/protocol";
+import {
+  type LocalAgent,
+  type LocalAgentModelsResponse,
+  type Participant,
+} from "@superhive/protocol";
 
-type ModelSource = Pick<LocalAgent, "provider" | "resolvedProfileId" | "cwd">;
+type ModelSource = Pick<LocalAgent, "provider" | "resolvedProfileId" | "profileRevision"> &
+  Partial<Pick<LocalAgent, "cwd">>;
 
-/** 和 Server 的 modelsKey 一致：独立接入按配置，Claude / Codex CLI 还会读项目配置。 */
-function modelSource({ provider, resolvedProfileId, cwd }: ModelSource) {
-  if (resolvedProfileId && resolvedProfileId !== "cli") return provider + ":" + resolvedProfileId;
+/** 和 Server 的 modelsKey 一致：固定来源按配置版本，Gemini 认证和 Claude / Codex CLI 还受项目影响。 */
+function modelSource({ provider, resolvedProfileId, profileRevision, cwd }: ModelSource) {
+  if (resolvedProfileId && resolvedProfileId !== "cli") {
+    const source = provider + ":" + (profileRevision ?? resolvedProfileId);
+    return provider === "gemini" && cwd ? source + ":" + cwd : source;
+  }
   return cwd && (provider === "claude" || provider === "codex") ? provider + "\0" + cwd : provider;
 }
 
@@ -93,7 +101,9 @@ export function shortMemberModel({ id, name }: { id: string; name: string }): st
  */
 export function memberModel(
   participant: Pick<Participant, "username" | "provider" | "lastModel">,
-  localAgents: ReadonlyArray<ModelSource & Pick<LocalAgent, "name" | "model">>,
+  localAgents: ReadonlyArray<
+    ModelSource & Pick<LocalAgent, "name" | "model" | "profilePendingRestart">
+  >,
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {
   const name = participant.username.toLocaleLowerCase();
@@ -101,7 +111,7 @@ export function memberModel(
     (agent) => agent.name.toLocaleLowerCase() === name && participant.provider === agent.provider,
   );
   // 远程、待重启或未上报运行时的成员没有可确认的配置，不能借用其他 CLI 的别名。
-  const list = local && lists.get(modelSource(local));
+  const list = local && !local.profilePendingRestart ? lists.get(modelSource(local)) : undefined;
   const id =
     participant.lastModel?.id || local?.model || list?.models.find((model) => model.isDefault)?.id;
   return id ? { id, name: modelDisplayName(id, list) } : undefined;

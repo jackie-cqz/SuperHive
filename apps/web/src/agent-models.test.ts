@@ -55,6 +55,53 @@ describe("agent models", () => {
     ).toBe("Opus 4.6");
   });
 
+  it.each(["agy", "gemini"] as const)(
+    "uses the exact %s API revision for aliases only after restart",
+    (provider) => {
+      const models = new Map(
+        ["old", "new"].map((revision) => [
+          provider + ":gateway." + revision,
+          { source: "runtime" as const, efforts: [], models: [{ id: "same", label: revision }] },
+        ]),
+      );
+      const agent = {
+        username: "worker",
+        provider,
+        lastModel: { id: "same", at: "2026-11-26T00:00:00.000Z" },
+      };
+      const local = {
+        provider,
+        name: "worker",
+        model: null,
+        resolvedProfileId: "gateway",
+        profileRevision: "gateway.new",
+      };
+      expect(memberModel(agent, [local], models)?.name).toBe("new");
+      expect(memberModel(agent, [{ ...local, profilePendingRestart: true }], models)?.name).toBe(
+        "same",
+      );
+      expect(memberModel({ ...agent, provider: "codex" }, [local], models)?.name).toBe("same");
+    },
+  );
+  it("keeps Gemini project model names separate on the same profile", () => {
+    const models = new Map(
+      ["a", "b"].map((name) => [
+        "gemini:official:/" + name,
+        { source: "runtime" as const, efforts: [], models: [{ id: "same", label: name }] },
+      ]),
+    );
+    const agent = { username: "worker", provider: "gemini" as const };
+    for (const name of ["a", "b", "c"]) {
+      const local = {
+        name: "worker",
+        provider: "gemini" as const,
+        model: "same",
+        resolvedProfileId: "official",
+        cwd: "/" + name,
+      };
+      expect(memberModel(agent, [local], models)?.name).toBe(name === "c" ? "same" : name);
+    }
+  });
   it("uses the selected Claude profile for both aliases and defaults", () => {
     const profiles = new Map(lists).set("claude:work", {
       source: "runtime",
