@@ -32,7 +32,10 @@ function fake(
   echo = false,
   scenario?: {
     chunks?: string[];
-    denial?: { code: number; data?: { http_status: number } };
+    denial?: { code: number | string; data?: { http_status: number | string }; message?: string };
+    loadOnly?: boolean;
+    session?: Record<string, unknown>;
+    promptResult?: Record<string, unknown>;
     label?: string;
   },
 ) {
@@ -56,7 +59,9 @@ function fake(
             error: scenario?.denial
               ? {
                   ...scenario.denial,
-                  message: scenario.denial.data ? "Session not found" : "Request denied",
+                  message:
+                    scenario.denial.message ??
+                    (scenario.denial.data ? "Session not found" : "Request denied"),
                 }
               : { code: -32000, message: "Authentication required " + key },
           });
@@ -70,7 +75,8 @@ function fake(
               authMethods: methods.map((id) => ({ id })),
               agentCapabilities: {
                 loadSession: true,
-                sessionCapabilities: fail === "session/load" ? {} : { resume: {} },
+                sessionCapabilities:
+                  scenario?.loadOnly || fail === "session/load" ? {} : { resume: {} },
               },
             },
           });
@@ -115,7 +121,7 @@ function fake(
               },
             },
           });
-          send({ id, result: { stopReason: "end_turn" } });
+          send({ id, result: { stopReason: "end_turn", ...scenario?.promptResult } });
         } else
           send({
             id,
@@ -127,6 +133,7 @@ function fake(
                 ],
                 currentModelId: "m",
               },
+              ...scenario?.session,
             },
           });
       },
@@ -134,6 +141,13 @@ function fake(
   });
   return { sent, kill };
 }
+const settings = (home: string, selectedType: string) => {
+  const folder = path.join(home, ".gemini");
+  mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, "settings.json");
+  writeFileSync(file, JSON.stringify({ security: { auth: { selectedType } } }));
+  return file;
+};
 function setup() {
   vi.stubEnv("GEMINI_API_KEY", key);
   vi.stubEnv("GOOGLE_GEMINI_BASE_URL", baseUrl);
@@ -145,12 +159,12 @@ afterEach(() => {
 const agy = (googleProfile: string) =>
   createAgyResponder({ command: "mock-agy", cwd: import.meta.dirname, hive, googleProfile });
 describe.each(["agy", "gemini"] as const)("%s fixed authentication boundaries", (provider) => {
-  const create = () =>
+  const create = (source = gateway) =>
     (provider === "agy" ? createAgyResponder : createGeminiResponder)({
       command: "mock-cli",
       cwd: root,
       hive,
-      googleProfile: provider + ":" + gateway,
+      googleProfile: provider + ":" + source,
     });
   it.each([1, 5, 14])("redacts the reply and traces split every %i characters", async (n) => {
     setup();
@@ -187,16 +201,191 @@ describe.each(["agy", "gemini"] as const)("%s fixed authentication boundaries", 
       expect(JSON.stringify(result)).not.toContain(short);
     },
   );
+  it.each(["abcdef", "abcdefg"])(
+    "keeps candidate IDs out of model failure details (%s)",
+    async (marker) => {
+      setup();
+      vi.stubEnv("GEMINI_API_KEY", marker);
+      const id = "private-candidate-" + marker;
+      for (const session of [
+        { models: { currentModelId: "m", availableModels: [{ modelId: id, name: "Other" }] } },
+        {
+          configOptions: [
+            { id: "model", currentValue: "m", options: [{ value: id, name: "Other" }] },
+          ],
+        },
+      ]) {
+        const { sent } = fake("session/prompt", undefined, false, {
+          session,
+          denial: { code: 401 },
+        });
+        const responder = create();
+        try {
+          await expect(responder.reply(turn)).rejects.toMatchObject({ kind: "auth" });
+          await expect(
+            responder.reply({ ...turn, threadId: "s", model: "unlisted" }),
+          ).rejects.toMatchObject({
+            kind: "model_unavailable",
+            threadId: "s",
+            reason: expect.not.stringContaining("private-candidate-"),
+            message: expect.not.stringContaining(marker),
+          });
+          expect(sent.filter((m) => m.method === "session/prompt")).toHaveLength(1);
+        } finally {
+          responder.close();
+        }
+      }
+    },
+  );
+  it("redacts short markers in usage and effort hints without rewriting the option sent to ACP", async () => {
+    setup();
+    const marker = "abcdef";
+    vi.stubEnv("GEMINI_API_KEY", marker);
+    const model = "model-" + marker;
+    const { sent } = fake(undefined, undefined, false, {
+      session: {
+        models: { currentModelId: "m", availableModels: [{ modelId: model }] },
+        configOptions: [
+          {
+            id: "effort",
+            category: "thought_level",
+            currentValue: marker,
+            options: [{ value: marker }],
+          },
+        ],
+      },
+      promptResult: { usage: { inputTokens: 42 } },
+    });
+    const onEffortIgnored = vi.fn();
+    const onUsage = vi.fn();
+    const responder = create();
+    try {
+      await responder.reply({ ...turn, model, effort: "other", onEffortIgnored, onUsage });
+      expect(sent.find((m) => m.method === "session/set_model")?.params.modelId).toBe(model);
+      expect(onEffortIgnored).toHaveBeenCalledWith("other", ["[redacted]"]);
+      expect(onUsage).toHaveBeenCalledWith(
+        expect.objectContaining({ model: "model-[redacted]", effort: "[redacted]" }),
+      );
+    } finally {
+      responder.close();
+    }
+  });
+  it("redacts short markers from terminal errors outside RPC message fields", async () => {
+    setup();
+    const marker = "abcdef";
+    vi.stubEnv("GEMINI_API_KEY", marker);
+    fake(undefined, undefined, false, {
+      promptResult: {
+        stopReason: "cancelled",
+        _meta: { cancellationContext: { reason: "stopped " + marker } },
+      },
+    });
+    const responder = create();
+    try {
+      await expect(responder.reply(turn)).rejects.toThrow("stopped [redacted]");
+    } finally {
+      responder.close();
+    }
+  });
+  it("stops a rejected model switch before sending any prompt", async () => {
+    setup();
+    const { sent } = fake("session/set_model", undefined, false, {
+      session: { models: { currentModelId: "m", availableModels: [{ modelId: "other" }] } },
+      denial: { code: 403, message: "Session not found" },
+    });
+    const responder = create();
+    try {
+      await expect(responder.reply({ ...turn, model: "other" })).rejects.toMatchObject({
+        name: "AgentNonRetryableError",
+      });
+      expect(sent.at(-1)?.method).toBe("session/set_model");
+    } finally {
+      responder.close();
+    }
+  });
+  it("does not prompt after authentication fails when setting effort", async () => {
+    setup();
+    const { sent } = fake("session/set_config_option", undefined, false, {
+      session: {
+        configOptions: [
+          {
+            id: "effort",
+            category: "thought_level",
+            currentValue: "low",
+            options: [{ value: "low" }, { value: "high" }],
+          },
+        ],
+      },
+      denial: { code: -32603, data: { http_status: "403" } },
+    });
+    const responder = create();
+    try {
+      await expect(responder.reply({ ...turn, effort: "high" })).rejects.toMatchObject({
+        name: "AgentNonRetryableError",
+      });
+      expect(sent.at(-1)?.method).toBe("session/set_config_option");
+    } finally {
+      responder.close();
+    }
+  });
+  it("keeps genuine session expiry recoverable after a successful restore", async () => {
+    setup();
+    fake("session/prompt", undefined, false, {
+      denial: { code: -32603, data: { http_status: 404 } },
+    });
+    const responder = create();
+    try {
+      await expect(responder.reply({ ...turn, threadId: "saved" })).rejects.toMatchObject({
+        name: "AgentSessionInvalidError",
+        executed: false,
+      });
+    } finally {
+      responder.close();
+    }
+  });
   for (const method of ["session/resume", "session/load"]) {
     for (const status of [401, 403]) {
+      const denials = [
+        { code: status },
+        { code: String(status) },
+        { code: -32603, data: { http_status: status } },
+        { code: -32603, data: { http_status: String(status) } },
+      ];
+      it.each(["API", "Google"])(
+        "prioritizes " +
+          status +
+          " over stale-session text on the prompt after " +
+          method +
+          " (%s)",
+        async (source) => {
+          setup();
+          if (source === "Google") settings(path.join(root, "terminal"), "oauth-personal");
+          for (const denial of denials) {
+            const { sent } = fake("session/prompt", undefined, false, {
+              loadOnly: method === "session/load",
+              denial: { ...denial, message: "Session not found" },
+            });
+            const responder = create(source === "Google" ? "official" : gateway);
+            try {
+              await expect(responder.reply({ ...turn, threadId: "saved" })).rejects.toMatchObject({
+                kind: "auth",
+                threadId: "saved",
+                reason: expect.stringContaining(
+                  source === "Google" ? "当前 Google 登录" : "指定的 API 配置",
+                ),
+              });
+              expect(sent.map((m) => m.method).slice(-2)).toEqual([method, "session/prompt"]);
+            } finally {
+              responder.close();
+            }
+          }
+        },
+      );
       it.each([true, false])(
         "stops on " + method + " " + status + " with full context %s",
         async (refreshInstructions) => {
           setup();
-          for (const denial of [
-            { code: status },
-            { code: -32603, data: { http_status: status } },
-          ]) {
+          for (const denial of denials) {
             const { sent } = fake(method, undefined, false, { denial });
             const responder = create();
             try {
@@ -350,13 +539,6 @@ describe("agy fixed profiles", () => {
 describe("Gemini CLI fixed profiles", () => {
   const gemini = (googleProfile: string) =>
     createGeminiResponder({ command: "mock-gemini", cwd: root, hive, googleProfile });
-  const settings = (home: string, selectedType: string) => {
-    const folder = path.join(home, ".gemini");
-    mkdirSync(folder, { recursive: true });
-    const file = path.join(folder, "settings.json");
-    writeFileSync(file, JSON.stringify({ security: { auth: { selectedType } } }));
-    return file;
-  };
   it("isolates each API revision and models without changing shared Google login or approvals", async () => {
     setup();
     const { sent } = fake();
