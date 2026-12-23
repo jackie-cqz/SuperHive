@@ -307,6 +307,12 @@ export type AgentReplyEvent = {
   parentAttempt?: number;
 };
 
+export type AgentTypingEvent = {
+  type: "agent.typing";
+  active: boolean;
+  turn?: Array<{ messageId: string; attempt: number }>;
+};
+
 export type InvocationReport = {
   gitHead?: string;
   type: "invocation.report";
@@ -450,6 +456,7 @@ export type ServerEvent =
  */
 export const NEW_SESSION_FEATURE = "new-session";
 export const ROOM_SESSIONS_FEATURE = "room-sessions";
+export const ACTIVE_TURN_FEATURE = "active-turn";
 
 /* 与 @superhive/protocol 的 maskMarkdownCode / maskQuotePairs / maskQuotedText / parseMentions 保持一致 */
 /**

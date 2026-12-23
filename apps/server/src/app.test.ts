@@ -1027,6 +1027,140 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
     return { client, connect: () => client.connect(transport as unknown as Transport) };
   }
 
+  it.each(["main", "B", "A"])(
+    "binds MCP to the active %s batch while a deeper delegation waits for retry",
+    async (target) => {
+      const { join, port, app } = await startRoom();
+      const { peer: alice } = await join("Alice", "human");
+      const { peer: lead } = await join("lead", "agent", undefined, ["room-sessions"]);
+      const { peer: worker } = await join("worker", "agent", undefined, [
+        "room-sessions",
+        "active-turn",
+      ]);
+      const session = async (title: string): Promise<string> =>
+        (
+          await app.inject({
+            method: "POST",
+            url: "/api/rooms/general/sessions",
+            headers: { authorization: "Bearer test-token" },
+            payload: { title },
+          })
+        ).json().id;
+      const a = await session("A");
+      const targetId = target === "main" ? undefined : target === "A" ? a : await session("B");
+      const mention = async (peer: TestPeer) => {
+        const event = await peer.next((e) => e.type === "agent.mentioned");
+        if (event.type !== "agent.mentioned") throw new Error("missing work");
+        return event.message;
+      };
+      const running = async (message: ChatMessage, progress: string) => {
+        worker.send({
+          type: "invocation.report",
+          messageId: message.id,
+          status: "running",
+          progress,
+        });
+        return invocationOf(
+          await alice.next(
+            (e) =>
+              e.type === "invocation.updated" &&
+              e.invocation.messageId === message.id &&
+              e.invocation.progress === progress,
+          ),
+        );
+      };
+      const bind = (...messages: ChatMessage[]) =>
+        worker.send({
+          type: "agent.typing",
+          active: true,
+          turn: messages.map((message) => ({ messageId: message.id, attempt: 1 })),
+        });
+      alice.send({
+        type: "message.send",
+        clientMessageId: randomUUID(),
+        content: "@lead start",
+        sessionId: a,
+      });
+      const source = await mention(lead);
+      lead.send({
+        type: "message.send",
+        clientMessageId: randomUUID(),
+        parentMessageId: source.id,
+        content: "@worker delegated-A",
+      });
+      const waiting = await mention(worker);
+      expect(waiting.hopCount).toBeGreaterThan(0);
+      bind(waiting);
+      const retry = await running(waiting, "original");
+      const api = mcpClient(port, "worker");
+      await api.connect();
+      try {
+        const read = () =>
+          api.client.callTool({ name: "hive_room_read", arguments: { afterSeq: 0 } });
+        const send = (args: Record<string, unknown>) =>
+          api.client.callTool({
+            name: "hive_message_send",
+            arguments: { content: "result", ...args },
+          });
+        expect(JSON.stringify(await read())).toContain("delegated-A");
+        bind();
+        await running(waiting, "waiting");
+        expect((await read()).isError).toBe(true);
+
+        alice.send({
+          type: "message.send",
+          clientMessageId: randomUUID(),
+          content: "@worker direct-task",
+          sessionId: targetId,
+        });
+        const current = await mention(worker);
+        bind(waiting, current);
+        await running(current, "mixed");
+        if (targetId === a) {
+          // 同批次仍按最高传递深度选父消息，不能被序号更大的普通消息重置。
+          expect((await send({ progress: true })).isError).not.toBe(true);
+          expect(
+            await alice.next((e) => e.type === "message.created" && e.message.kind === "progress"),
+          ).toMatchObject({ message: { parentMessageId: waiting.id } });
+        } else {
+          expect((await read()).isError).toBe(true);
+        }
+        worker.send({
+          type: "agent.typing",
+          active: true,
+          turn: [{ messageId: current.id, attempt: 2 }],
+        });
+        await running(current, "stale dispatch");
+        expect((await read()).isError).toBe(true);
+        bind(current);
+        await running(waiting, "queued again");
+        const history = JSON.stringify(await read());
+        expect(history).toContain("direct-task");
+        if (targetId !== a) expect(history).not.toContain("delegated-A");
+        expect((await send({ parentMessageId: waiting.id })).isError).toBe(true);
+        expect((await send({ progress: true })).isError).not.toBe(true);
+        const progress = await alice.next(
+          (e) => e.type === "message.created" && e.message.kind === "progress",
+        );
+        if (progress.type !== "message.created") throw new Error("missing progress");
+        expect(progress.message.parentMessageId).toBe(current.id);
+        expect(progress.message.sessionId).toBe(targetId);
+        alice.send({ type: "invocation.cancel", invocationId: retry.id });
+        await alice.next(
+          (e) =>
+            e.type === "invocation.updated" &&
+            e.invocation.id === retry.id &&
+            e.invocation.status === "cancelling",
+        );
+        expect((await send({ parentMessageId: current.id, progress: true })).isError).not.toBe(
+          true,
+        );
+      } finally {
+        await api.client.close();
+      }
+    },
+  );
+
   it("keeps session history, MCP tools, pending questions, receipts and read positions scoped", async () => {
     const { join, port, app } = await startRoom();
     const { peer: alice } = await join("Alice", "human");

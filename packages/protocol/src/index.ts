@@ -555,6 +555,7 @@ export const AGENT_FEATURES = {
   models: "models",
   newSession: "new-session",
   roomSessions: "room-sessions",
+  activeTurn: "active-turn",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
 } as const;
@@ -644,6 +645,11 @@ export const heartbeatEventSchema = z.object({ type: z.literal("presence.heartbe
 export const typingEventSchema = z.object({
   type: z.literal("agent.typing"),
   active: z.boolean(),
+  /** 当前实际执行的批次。等待自动重试时仍显示忙，但 turn 为空。 */
+  turn: z
+    .array(z.object({ messageId: z.string().uuid(), attempt: z.number().int().positive() }))
+    .max(500)
+    .optional(),
 });
 export const messageAckEventSchema = z.object({
   type: z.literal("message.ack"),

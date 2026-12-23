@@ -517,6 +517,10 @@ export function useRoomWorkspace({
       visibleLimit,
     });
   function switchSession(id?: string, nextRoom = currentRoomId) {
+    beginNavigation(nextRoom);
+    selectSession(id, nextRoom);
+  }
+  function selectSession(id?: string, nextRoom = currentRoomId) {
     if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
     if (nextRoom === currentRoomId) rememberScroll();
     const saved = positions.current.get(sessionReadKey(nextRoom, id));
@@ -526,7 +530,6 @@ export function useRoomWorkspace({
     sessionNav.select(id);
     setMentionContext(undefined);
     setHighlightedMessageId(undefined);
-    setPendingJumpId(undefined);
     setGotoNotice(undefined);
   }
   const jump = useMessageJump({
@@ -535,7 +538,7 @@ export function useRoomWorkspace({
     (currentRoom?.sessions?.length ||
       sessionId ||
       room.messages.some((message) => !!message.sessionId))
-      ? { switchSession }
+      ? { switchSession: selectSession }
       : {}),
     messages: room.messages,
     messagesLoaded: room.messagesLoaded,
@@ -560,7 +563,8 @@ export function useRoomWorkspace({
   });
   const {
     setHighlightedMessageId,
-    setPendingJumpId,
+    beginNavigation,
+    enteringRoom,
     jumpToMessage,
     locateAttention,
     locateMessage,
@@ -803,7 +807,7 @@ export function useRoomWorkspace({
       scroll.restoreRoomScroll(mainScroll);
       setProgressPage("summary");
       setHighlightedMessageId(undefined);
-      setPendingJumpId(undefined);
+      enteringRoom(roomId);
       setPendingNewMessages(0);
       setMentionContext(undefined);
       setVisibleLimit(mainScroll?.visibleLimit ?? 25);
@@ -811,6 +815,7 @@ export function useRoomWorkspace({
     },
     [
       room.activateRoom,
+      enteringRoom,
       scroll.restoreRoomScroll,
       visibleLimit,
       sourceRoomKey,

@@ -124,6 +124,7 @@ export function SessionSummary({
   jump: (target: { messageId: string; messageSeq: number }) => void;
 }) {
   const source = current?.source;
+  const sourceLabel = source && t("原消息 #{0}", { 0: source.seq });
   if (current?.id !== "main")
     return (
       <div className="session-summary">
@@ -133,11 +134,14 @@ export function SessionSummary({
         </Button>
         {source && (
           <Button
+            className="session-link"
             size="sm"
-            variant="link"
+            variant="ghost"
             onClick={() => jump({ messageId: source.messageId, messageSeq: source.seq })}
           >
-            {t("原消息 #{0}", { 0: source.seq })}
+            <Tooltip content={sourceLabel} overflowOnly>
+              <span className="session-name">{sourceLabel}</span>
+            </Tooltip>
           </Button>
         )}
         {current?.archived && <span>{t("已归档")}</span>}
@@ -152,10 +156,15 @@ export function SessionSummary({
         {t("{0} 个子会话", { 0: live.length })}
       </Button>
       <Tooltip content={recent.title}>
-        <Pressable className="session-link" onClick={() => select(recent.id)}>
+        <Button
+          className="session-link"
+          variant="ghost"
+          size="sm"
+          onClick={() => select(recent.id)}
+        >
           <span className="session-name">{recent.title}</span>
           <Icon name="arrow-right" size={14} />
-        </Pressable>
+        </Button>
       </Tooltip>
     </div>
   );
@@ -405,7 +414,6 @@ export function SessionDialog({
               <>
                 {!archived && (
                   <IconButton
-                    size="sm"
                     label={pins.has(item.id) ? t("取消置顶") : t("置顶")}
                     aria-pressed={pins.has(item.id)}
                     onClick={() => pin(item.id)}
@@ -415,7 +423,6 @@ export function SessionDialog({
                 )}
                 {canArchive && (
                   <Button
-                    size="sm"
                     variant="ghost"
                     disabled={!!busy}
                     loading={busy === item.id}

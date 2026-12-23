@@ -4,6 +4,7 @@ import type {
   AgentQuotaEvent,
   AgentQuotaResultEvent,
   AgentReplyEvent,
+  AgentTypingEvent,
   ApprovalRequestEvent,
   ChatMessage,
   Invocation,
@@ -200,7 +201,7 @@ export class RoomClient {
   /** 这个房间当前的 Provider 会话：重连后再报一次 */
   private session?: { sessionId: string; cwd: string };
   /** 正在干活：重连后服务端会把状态重置成在线，要再报一次，否则成员列表显示空闲、对话流里却还在执行 */
-  private typing = false;
+  private typing: AgentTypingEvent = { type: "agent.typing", active: false };
   /** 房主暂停了这个访客 Agent：重连拉长间隔，直到重新加入成功 */
   private paused = false;
 
@@ -227,9 +228,9 @@ export class RoomClient {
     this.pending.clear();
   }
 
-  setTyping(active: boolean): void {
-    this.typing = active;
-    this.sendRaw({ type: "agent.typing", active });
+  setTyping(active: boolean, turn?: AgentTypingEvent["turn"]): void {
+    this.typing = { type: "agent.typing", active, ...(turn ? { turn } : {}) };
+    this.sendRaw(this.typing);
   }
 
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
@@ -612,7 +613,7 @@ export class RoomClient {
       if (this.serverAcceptsTools && this.hiveTools?.hive === "unavailable") {
         this.sendRaw({ type: "agent.tools", ...this.hiveTools });
       }
-      if (this.typing) this.sendRaw({ type: "agent.typing", active: true });
+      if (this.typing.active) this.sendRaw(this.typing);
       const own = new Map(
         event.invocations?.filter((i) => i.agentId === event.self.id).map((i) => [i.messageId, i]),
       );

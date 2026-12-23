@@ -341,6 +341,8 @@ type Connection = {
   quotaRefresh?: Participant["quotaRefresh"];
   /** Bridge 加入时声明的可选能力（AGENT_FEATURES）；旧版 Bridge 没有 */
   features?: string[] | undefined;
+  /** 当前连接实际在执行的消息及派发轮次。空表表示没有执行批次，旧 Bridge 不上报。 */
+  turn?: Map<string, number>;
   /** 还在加入队列里排着的消息数：加入完成前收到的消息跟在后面按顺序处理 */
   queued?: number;
   /** 经「接入远端 Agent」的长连接进来的：只能用 Hive 交给这个远端的那份凭证加入（tunnelSession 是它的会话） */
@@ -4010,13 +4012,25 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
-  /** 这个 Agent 在这个房间里正在执行的调用（引导、停下改做都要有它） */
-  function runningInvocations(agent: Participant, except?: string): Invocation[] {
-    return database
+  /** 重试倒计时和重新排队也会上报 running。由 Bridge 指出当前批次，房间、状态、轮次和会话由服务端核对。 */
+  function executingBatch(agent: Participant): Invocation[] | undefined {
+    const turn = onlineAgent(agent.roomId, agent.username)?.turn;
+    const batch = database
       .listExecutingInvocations(agent.id)
       .filter(
-        (item) => item.roomId === agent.roomId && item.status === "running" && item.id !== except,
+        (item) =>
+          item.roomId === agent.roomId && (!turn || turn.get(item.messageId) === item.attempts),
       );
+    // 不能把两个会话当成同一批，更不能在归属不明时回退到主对话。
+    if (batch.some((item) => item.sessionId !== batch[0]!.sessionId)) return undefined;
+    return batch;
+  }
+
+  /** 这个 Agent 在这个房间里正在执行的调用（引导、停下改做都要有它） */
+  function runningInvocations(agent: Participant, except?: string): Invocation[] {
+    return (executingBatch(agent) ?? []).filter(
+      (item) => item.status === "running" && item.id !== except,
+    );
   }
 
   /**
@@ -4143,9 +4157,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 否则执行中省略 parent 就能从 hop 0 另起一条链，绕过防循环上限。
    * 合批时取传递深度最大的触发消息（同深度取最新），与 bridge 的 pickReplyParent 一致。
    */
-  function inferExecutingParent(agent: Participant): ChatMessage | undefined {
+  function inferExecutingParent(
+    agent: Participant,
+    batch = executingBatch(agent),
+  ): ChatMessage | undefined {
     let best: ChatMessage | undefined;
-    for (const invocation of database.listExecutingInvocations(agent.id)) {
+    for (const invocation of batch ?? []) {
       const trigger = database.getMessage(invocation.messageId);
       if (!trigger || trigger.roomId !== agent.roomId) continue;
       if (
@@ -6704,9 +6721,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const forOwner =
       invocation.requesterType === "human" || Boolean(database.getRoomRelay(invocation.messageId));
     const limit = forOwner ? LIMITS.maxProgressPerTask : 1;
-    const batch = database
-      .listExecutingInvocations(agent.id)
-      .filter((item) => item.roomId === agent.roomId);
+    const batch = executingBatch(agent) ?? [];
+    if (!batch.some((item) => item.id === invocation.id))
+      throw new HiveError("NOT_EXECUTING", serverText("error.progress.outsideTask"));
     const used = batch.reduce((sum, item) => sum + database.progressCount(item.id), 0);
     if (used >= limit) {
       throw new HiveError("PROGRESS_LIMIT", serverText("error.progress.limit", { limit }));
@@ -7338,16 +7355,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /**
-   * 和这条在同一轮里一起处理的调用（含它自己）。Agent 在一个房间里同一时间只跑一轮，
-   * 把排队的几条合在一轮里做时每条各有一条调用，所以这个 Agent 在这个房间里正在跑的就是这一轮。
-   * 不在跑的（排队中等）只有它自己。
+   * 只停同轮的调用。正在等重试的调用独立停止，不能捎带正在运行的另一轮。
    */
   function turnOf(invocation: Invocation): Invocation[] {
     if (!inRunningTurn(invocation)) return [invocation];
-    const turn = database
-      .listExecutingInvocations(invocation.agentId)
-      .filter((item) => item.roomId === invocation.roomId);
-    return turn.some((item) => item.id === invocation.id) ? turn : [invocation, ...turn];
+    const agent = database.getParticipant(invocation.agentId);
+    const turn = agent && executingBatch(agent);
+    return turn?.some((item) => item.id === invocation.id) ? turn : [invocation];
   }
 
   /**
@@ -10664,12 +10678,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return principal ? uploaderOf(principal) : "admin";
     };
     // 本次工具调用（包括等待后附上的新消息）固定使用发起那一轮的会话。
-    const trigger = inferExecutingParent(participant);
+    const connection = onlineAgent(participant.roomId, participant.username);
+    const turn = connection?.turn;
+    const batch = executingBatch(participant);
+    const trigger = batch && inferExecutingParent(participant, batch);
+    const isCurrentTurn = () =>
+      !!batch &&
+      (!turn || !!trigger) &&
+      onlineAgent(participant.roomId, participant.username) === connection &&
+      connection?.turn === turn;
     const sessionId = trigger?.sessionId;
     const scope = sessionId ?? "main";
     const mcpServer = createHiveMcpServer({
       roomId: participant.roomId,
       username: participant.username,
+      isCurrentTurn,
       // 只读当前话题：开启新话题或清空房间后，之前的消息不再作为 Agent 的上下文
       readMessages: (afterSeq, limit) => ({
         messages: database
@@ -10758,7 +10781,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (
           trigger &&
           input.parentMessageId &&
-          database.getMessage(input.parentMessageId)?.sessionId !== sessionId
+          (database.getMessage(input.parentMessageId)?.sessionId !== sessionId ||
+            (turn && !batch?.some((item) => item.messageId === input.parentMessageId)))
         )
           throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         // 发进群：先核对是房主本人发起的任务、房间有现在能发的群，不行就整条都不发（房间里也不出现）
@@ -10772,6 +10796,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           !sent && attachmentIds?.length
             ? await reattachForAgent(participant, mcpUploader(), attachmentIds)
             : {};
+        if (!isCurrentTurn())
+          throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         let message: ChatMessage;
         if (sent) message = sent;
         else if (progress) message = sendProgress(participant, { ...input, ...files });
@@ -10844,7 +10870,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             );
           input.claim = { repo: repository.repo, branch: input.claim.branch };
         }
-        const source = inferExecutingParent(participant);
+        const source = trigger;
         const result = database.upsertWhiteboardEntry(participant, {
           ...input,
           ...(source ? { source: { id: source.id, seq: source.seq } } : {}),
@@ -10876,7 +10902,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             "WORKTREE_RUNTIME_REQUIRED",
             serverText("error.worktree.runtimeRequired"),
           );
-        const ids = database.listExecutingInvocations(participant.id).map((item) => item.id);
+        const ids = (batch ?? []).map((item) => item.id);
         const created = await worktrees.create(
           workspace,
           participant,
@@ -12684,6 +12710,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             connection.version = event.version;
             connection.workspace = event.workspace;
             connection.features = event.features;
+            if (event.features?.includes(AGENT_FEATURES.activeTurn)) connection.turn = new Map();
             if (event.gitProject) connection.gitProject = event.gitProject;
             if (
               connection.principal?.kind === "admin" &&
@@ -12960,7 +12987,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return;
       }
       if (event.type === "agent.typing") {
-        if (participant.type === "agent") setStatus(connection, event.active ? "busy" : "online");
+        if (participant.type === "agent") {
+          if (connection.turn || event.turn) {
+            connection.turn = new Map(
+              event.active ? event.turn?.map(({ messageId, attempt }) => [messageId, attempt]) : [],
+            );
+          }
+          setStatus(connection, event.active ? "busy" : "online");
+        }
         return;
       }
       if (event.type === "message.ack") return;

@@ -29,8 +29,7 @@
   border-left: 1px solid var(--border-heavy);
 }
 .session-row,
-.session-trigger,
-.session-link {
+.session-trigger {
   min-width: 0;
   display: flex;
   align-items: center;
@@ -51,8 +50,7 @@
   border-radius: var(--radius-sm);
 }
 .session-row:hover,
-.session-trigger:hover,
-.session-link:hover {
+.session-trigger:hover {
   background: var(--bg-hover);
 }
 .session-row[aria-current="true"] {
@@ -63,8 +61,7 @@
 .session-row svg,
 .session-status,
 .session-row .room-unread,
-.session-trigger svg,
-.session-link svg {
+.session-trigger svg {
   flex: none;
 }
 .session-name,
@@ -115,9 +112,8 @@
   color: var(--text-secondary);
 }
 .session-link {
-  border-radius: var(--radius-sm);
-  padding: 4px 6px;
-  font-size: var(--text-sm);
+  min-width: 0;
+  flex-shrink: 1;
 }
 .session-entry {
   display: flex;
@@ -126,7 +122,8 @@
   padding-block: 2px;
 }
 .session-entry .session-row {
-  min-height: 32px;
+  height: 32px;
+  padding-block: 0;
   font-size: var(--text-base);
 }
 
@@ -161,11 +158,8 @@
 }
 @media (max-width: 420px) {
   .session-entry .session-row {
-    flex-wrap: wrap;
-    gap: 2px 5px;
-  }
-  .session-entry .session-row .session-name {
-    flex-basis: 60%;
+    gap: 3px;
+    padding-inline: 4px;
   }
 }
 .room-item:has(.session-branch) {

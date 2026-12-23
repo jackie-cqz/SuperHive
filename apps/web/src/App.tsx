@@ -1867,6 +1867,7 @@ export function App({
     switchRoom: switchRoomInPlace,
     showRoom: switchRoom,
     onRoomCleared: () => {
+      workspace.jump.beginNavigation(currentRoomId);
       setSessionId(undefined);
       setSessionPanel(undefined);
     },

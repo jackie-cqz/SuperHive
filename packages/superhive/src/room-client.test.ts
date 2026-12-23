@@ -1564,7 +1564,11 @@ describe("RoomClient with an older server", () => {
     expect(refresh).not.toHaveBeenCalled();
     expect(received.filter((event) => event.type !== "participant.join")).toEqual([]);
   });
-  it("re-announces that it is busy after reconnecting mid-task", async () => {
+  it.each([
+    { turn: undefined },
+    { turn: [] },
+    { turn: [{ messageId: crypto.randomUUID(), attempt: 2 }] },
+  ])("resends busy status and active dispatch on reconnect %#", async ({ turn }) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -1595,11 +1599,15 @@ describe("RoomClient with an older server", () => {
     const snapshot = waitFor<void>((resolve) => (resolveSnapshot = resolve));
     client = new RoomClient(
       { serverUrl: `http://127.0.0.1:${port}`, roomId: "general", username: "a", token: "t" },
-      { onSnapshot: () => resolveSnapshot(), onMention: () => undefined, onError: () => undefined },
+      {
+        onSnapshot: () => resolveSnapshot(),
+        onMention: () => undefined,
+        onError: () => undefined,
+      },
     );
     client.start();
     await snapshot;
-    client.setTyping(true);
+    client.setTyping(true, turn);
     await new Promise((resolve) => setTimeout(resolve, 50));
     // 服务端重启：连接断开，重连后服务端把它当成刚上线（空闲）
     for (const connection of server.clients) connection.terminate();
@@ -1608,7 +1616,11 @@ describe("RoomClient with an older server", () => {
     const afterReconnect = received.slice(
       received.map((event) => event.type).lastIndexOf("participant.join"),
     );
-    expect(afterReconnect).toContainEqual({ type: "agent.typing", active: true });
+    expect(afterReconnect).toContainEqual({
+      type: "agent.typing",
+      active: true,
+      ...(turn ? { turn } : {}),
+    });
   });
 });
 

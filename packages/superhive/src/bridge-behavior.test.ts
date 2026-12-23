@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentBridge, pickReplyParent } from "./bridge.js";
 import type {
+  AgentTypingEvent,
   ChatMessage,
   Invocation,
   InvocationReport,
@@ -121,8 +122,10 @@ class FakeRoom {
     this.newSessionApplied += 1;
   }
   typing: boolean[] = [];
-  setTyping(active: boolean) {
+  turns: NonNullable<AgentTypingEvent["turn"]>[] = [];
+  setTyping(active: boolean, turn: AgentTypingEvent["turn"] = []) {
     this.typing.push(active);
+    this.turns.push(turn);
   }
   async fetchInstructions() {
     return "server rules";
@@ -831,6 +834,53 @@ describe("AgentBridge", () => {
     const state = await store.load();
     expect(state).toMatchObject({ workspace: checkout, threadId: "task-thread" });
     expect(state?.parkedSessions?.map((item) => item.threadId)).toEqual(["room-thread"]);
+  });
+
+  it("keeps the retry busy but binds tools only to the current dispatch and accepted steers", async () => {
+    extraTuning = { upstreamRetryDelaysMs: [60_000] };
+    await startBridge(baseState());
+    const a = chat({ sessionId: "A", hopCount: 3 });
+    room.messages.push(a);
+    room.handlers.onMention(a, a.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    expect(room.turns.at(-1)).toEqual([{ messageId: a.id, attempt: 1 }]);
+    responder.fail(new AgentUpstreamError("429", "thread-a", "rate_limited"));
+    await waitUntil(
+      () =>
+        room.reports.some((r) => r.failure === "rate_limited") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
+
+    const b = chat({ sessionId: "B" });
+    room.messages.push(b);
+    room.handlers.onMention(
+      b,
+      b.seq,
+      true,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      2,
+    );
+    await waitUntil(() => responder.calls.length === 2);
+    expect(room.turns.at(-1)).toEqual([{ messageId: b.id, attempt: 2 }]);
+    const c = chat({ sessionId: "B" });
+    room.messages.push(c);
+    room.handlers.onMention(c, c.seq, false, true);
+    await waitUntil(() => room.turns.at(-1)?.length === 2);
+    expect(room.turns.at(-1)).toEqual([
+      { messageId: b.id, attempt: 2 },
+      { messageId: c.id, attempt: 1 },
+    ]);
+    responder.finish();
+    await waitUntil(
+      () => room.statuses(b.id).includes("completed") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
   });
 
   it("brings only the chosen source message into a fresh child thread once", async () => {
@@ -4609,7 +4659,13 @@ describe("AgentBridge", () => {
   it("hive join 接进来的：声明 settings 能力，网页上推的模型和强度从下一轮起用，清掉后回到启动参数", async () => {
     remote = new RemoteAgentControl({ provider: "codex", log: (line) => bridgeLogs.push(line) });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["settings", "models", "new-session", "room-sessions"]);
+    expect(roomOptions?.features).toEqual([
+      "settings",
+      "models",
+      "new-session",
+      "room-sessions",
+      "active-turn",
+    ]);
     await completePromptTurn();
     expect(responder.calls[0]!.model).toBeUndefined();
     bridgeLogs.length = 0;
@@ -4645,7 +4701,7 @@ describe("AgentBridge", () => {
   it("本机 Server 管着的（有设置文件）不声明 settings 能力，声明换新会话和房间子会话", async () => {
     await writeSettings({ model: "gpt-main" });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["new-session", "room-sessions"]);
+    expect(roomOptions?.features).toEqual(["new-session", "room-sessions", "active-turn"]);
   });
 
   it("never switches models on its own; a retired model fails right away with a hint", async () => {

@@ -93,6 +93,8 @@ export type PostToRoomResult =
     };
 
 export type HiveMcpContext = {
+  /** 只在执行工具时核对，初始化和列出工具不依赖 Agent 是否正在执行任务。 */
+  isCurrentTurn?: () => boolean;
   roomId: string;
   username: string;
   readMessages: (
@@ -385,6 +387,8 @@ export function createHiveMcpServer(context: HiveMcpContext): McpServer {
   ) =>
     register(name, config, (...args: unknown[]) => {
       currentTool = name;
+      if (context.isCurrentTurn && !context.isCurrentTurn())
+        return baseToolError("无法确认当前执行的任务，请在本轮任务开始后再调用。");
       if (untimed(name, args[0])) return handler(...args);
       return slowOps.track(`MCP ${name}`, { roomId: context.roomId, kind: "request" }, async () =>
         handler(...args),

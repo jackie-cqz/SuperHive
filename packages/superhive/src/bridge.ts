@@ -17,6 +17,7 @@ import {
   isMentioned,
   NEW_SESSION_FEATURE,
   ROOM_SESSIONS_FEATURE,
+  ACTIVE_TURN_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
   type AgentUsage,
@@ -529,6 +530,7 @@ export class AgentBridge {
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,
           ROOM_SESSIONS_FEATURE,
+          ACTIVE_TURN_FEATURE,
           // 旧 Server 会拒绝不同池的同名周期，不向它声明这项查询。
           ...(canRefreshQuota
             ? [options.provider === "agy" ? QUOTA_POOLS_FEATURE : QUOTA_REFRESH_FEATURE]
@@ -1849,6 +1851,7 @@ export class AgentBridge {
         status: "running",
         ...said(bridgeText("bridge.steered", { seq: host.seq })),
       });
+      this.syncTyping();
       // 执行过程里标出引导的位置，看得出 Agent 从哪一步开始调整
       const at = new Date().toISOString();
       for (const item of active.messages.filter((entry) => entry.id !== message.id)) {
@@ -1941,7 +1944,12 @@ export class AgentBridge {
 
   /** 成员列表的忙闲：正在跑一轮，或有任务在等上游恢复后自动继续 */
   private syncTyping(): void {
-    this.room.setTyping(Boolean(this.active) || this.waitingResume.size > 0);
+    // 忙闲包括待重试，工具归属只看实际在跑的这一批（含已确认并入的引导）。
+    const turn = (this.active?.messages ?? []).map(({ id }) => ({
+      messageId: id,
+      attempt: this.dispatchAttempts.get(id) ?? 1,
+    }));
+    this.room.setTyping(Boolean(this.active) || this.waitingResume.size > 0, turn);
   }
 
   /**
@@ -2227,7 +2235,7 @@ export class AgentBridge {
         contextSeq: context.latestSeq,
         ...(using ? { ...said(using), progress: bridgeTextZh(using).slice(0, 200) } : {}),
       });
-      this.room.setTyping(true);
+      this.syncTyping();
       // 执行过程里标出这是中断后自动恢复的一轮：重跑不是悄悄发生的
       if (resumedCount > 0) {
         const at = new Date().toISOString();

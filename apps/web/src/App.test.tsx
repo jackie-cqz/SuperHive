@@ -2396,7 +2396,7 @@ describe("App mention autocomplete", () => {
     expect(within(memberMenu).getByRole("menuitem", { name: "查看 Agent 任务" })).toBeTruthy();
   });
 
-  it("keeps messages, unread, pending sends and drafts in their room sessions", async () => {
+  async function renderRoomSessions(loadSource: boolean) {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.send-shortcut", "enter");
     resetHardwareKeyboardForTest();
@@ -2437,7 +2437,11 @@ describe("App mention autocomplete", () => {
         type: "room.snapshot",
         self,
         participants: [self],
-        messages: [message(1, "原始需求"), message(2, "设计正文", a), message(3, "发布正文", b)],
+        messages: [
+          ...(loadSource ? [message(1, "原始需求")] : []),
+          message(2, "设计正文", a),
+          message(3, "发布正文", b),
+        ],
         latestSeq: 3,
       }),
     );
@@ -2456,6 +2460,38 @@ describe("App mention autocomplete", () => {
       )!;
     const composer = () => screen.getByLabelText<HTMLTextAreaElement>("消息");
     const draft = (value: string) => fireEvent.change(composer(), { target: { value } });
+    return { socket, b, row, composer, draft, list, message };
+  }
+
+  it("切到另一会话后，迟到的原消息不能夺走输入焦点或把回车发到主对话", async () => {
+    const { socket, b, row, composer, draft, message } = await renderRoomSessions(false);
+    draft("主对话草稿");
+    fireEvent.click(row("设计稿"));
+    let finish!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原消息 #1" }));
+    expect(String(vi.mocked(fetch).mock.lastCall?.[0])).toContain("/messages?afterSeq=0");
+    fireEvent.click(row("发布包"));
+    composer().focus();
+    draft("发往发布包");
+    await act(async () =>
+      finish(jsonResponse({ messages: [message(1, "原始需求")], latestSeq: 1 })),
+    );
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe("发往发布包");
+    fireEvent.keyDown(composer(), { key: "Enter", code: "Enter" });
+    const sent = socket.sent
+      .map((raw) => JSON.parse(raw))
+      .filter((event) => event.type === "message.send");
+    expect(sent).toEqual([expect.objectContaining({ sessionId: b, content: "发往发布包" })]);
+  });
+
+  it("keeps messages, unread, pending sends and drafts in their room sessions", async () => {
+    const { socket, b, row, composer, draft, list } = await renderRoomSessions(true);
     expect(list().textContent).toContain("原始需求");
     expect(list().textContent).not.toContain("设计正文");
     draft("主对话草稿");
@@ -2485,6 +2521,8 @@ describe("App mention autocomplete", () => {
     const trigger = screen.getByRole("button", { name: "查看全部会话" });
     fireEvent.click(trigger);
     const dialog = screen.getByRole("dialog", { name: "general 的会话" });
+    expect(dialog.querySelectorAll(".session-entry .btn")).toHaveLength(4);
+    expect(dialog.querySelector(".session-entry .btn-sm")).toBeNull();
     fireEvent.change(within(dialog).getByRole("searchbox"), { target: { value: "发布" } });
     expect(within(dialog).queryByText("设计稿")).toBeNull();
     fireEvent.click(within(dialog).getByText("发布包"));

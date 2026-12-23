@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -31,6 +32,8 @@ const EMPTY_FLASH: FlashTargets = { messageIds: new Set(), invocationIds: new Se
 
 type JumpOptions = { focus?: boolean; decisionId?: string };
 type JumpTarget = { id: string; options?: JumpOptions };
+type Navigation = { roomId: string };
+type CrossRoomTarget = { roomId: string; messageId: string; messageSeq?: number };
 
 /** 从详情主动跳出时，焦点跟到消息本身，不能留在屏外入口或选中「允许」等可直接提交的按钮。 */
 function focusMessage(target: HTMLElement) {
@@ -149,22 +152,47 @@ export function useMessageJump({
   const [pendingJump, setPendingJump] = useState<JumpTarget>();
   const [decisionId, setDecisionId] = useState<string>();
   /** 先补拉消息，载入后再跳。等你决定的提醒还要记着是哪条操作行。 */
-  const [pendingLocate, setPendingLocate] = useState<JumpTarget>();
+  const [pendingLocate, setPendingLocate] = useState<JumpTarget & { navigation: Navigation }>();
   // 切换房间后待定位的消息（在新房间快照到达后再滚动过去）；带序号的不在最近记录里时先补拉
-  const [crossRoomJump, setCrossRoomJump] = useState<{
-    roomId: string;
-    messageId: string;
-    messageSeq?: number;
-  }>();
-  const setCrossRoomJumpId = (messageId: string | undefined, roomId = currentRoomId) =>
-    setCrossRoomJump(messageId ? { roomId, messageId } : undefined);
+  const [crossRoomJump, setCrossRoomTarget] = useState<CrossRoomTarget>();
   const [attentionJump, setAttentionJump] = useState<{
+    navigation: Navigation;
     invocation: Invocation;
     triggerSeq?: number;
     options?: JumpOptions;
   }>();
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+
+  // 手动切换或发起另一次定位时，旧请求和已排队的跳转一起失效。即使切回原会话也不能恢复旧请求。
+  const navigationRef = useRef<Navigation>({ roomId: currentRoomId });
+  const beginNavigation = useCallback((roomId: string) => {
+    const navigation = { roomId };
+    navigationRef.current = navigation;
+    setPendingJump(undefined);
+    setPendingLocate(undefined);
+    setAttentionJump(undefined);
+    setCrossRoomTarget(undefined);
+    return navigation;
+  }, []);
+  // 从提醒或搜索结果跨房间跳转时，目标会先于新房间快照登记，保留这一次定位。
+  const enteringRoom = useCallback(
+    (roomId: string) => {
+      if (navigationRef.current.roomId !== roomId) beginNavigation(roomId);
+    },
+    [beginNavigation],
+  );
+  const setCrossRoomJump = useCallback(
+    (target: CrossRoomTarget) => {
+      beginNavigation(target.roomId);
+      setCrossRoomTarget(target);
+    },
+    [beginNavigation],
+  );
+  const setCrossRoomJumpId = (messageId: string | undefined, roomId = currentRoomId) => {
+    if (messageId) setCrossRoomJump({ roomId, messageId });
+    else beginNavigation(roomId);
+  };
 
   // 同一次跳转沿用同一份 options，等快照、补拉、展开历史到目标挂载都不能重置用户的选择。
   const focusRequest = attentionJump?.options ?? pendingLocate?.options ?? pendingJump?.options;
@@ -181,7 +209,9 @@ export function useMessageJump({
 
   function locateAttention(invocation: Invocation, triggerSeq?: number, options?: JumpOptions) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
+    const navigation = beginNavigation(invocation.roomId);
     setAttentionJump({
+      navigation,
       invocation,
       options:
         attentionKind(invocation) === "decide"
@@ -202,7 +232,11 @@ export function useMessageJump({
       return;
     let cancelled = false;
     const { invocation, triggerSeq } = attentionJump;
-    const valid = () => !cancelled && currentRoomIdRef.current === invocation.roomId;
+    const { navigation } = attentionJump;
+    const valid = () =>
+      !cancelled &&
+      navigationRef.current === navigation &&
+      currentRoomIdRef.current === invocation.roomId;
     const request = async (query: string) => {
       const response = await fetch(
         `${base}/api/rooms/${encodeURIComponent(invocation.roomId)}/messages?${query}${invocation.sessionId ? "&sessionId=" + invocation.sessionId : ""}`,
@@ -294,14 +328,14 @@ export function useMessageJump({
         return;
       }
       setMessages(combined);
-      setPendingLocate({ id: target.id, options: attentionJump.options });
+      setPendingLocate({ id: target.id, options: attentionJump.options, navigation });
     };
     void resolve().catch((reason: unknown) => {
       if (!valid()) return;
       setAttentionJump(undefined);
       setError(reason instanceof Error ? reason.message : String(reason));
       const trigger = messagesRef.current.find((message) => message.id === invocation.messageId);
-      if (trigger) setPendingLocate({ id: trigger.id, options: attentionJump.options });
+      if (trigger) setPendingLocate({ id: trigger.id, options: attentionJump.options, navigation });
     });
     return () => {
       cancelled = true;
@@ -389,7 +423,7 @@ export function useMessageJump({
   // 切到目标房间并拿到快照后再定位；不在最近加载的记录里时给出提示
   useEffect(() => {
     if (!crossRoomJump || crossRoomJump.roomId !== currentRoomId || !messagesLoaded) return;
-    setCrossRoomJump(undefined);
+    setCrossRoomTarget(undefined);
     const { messageId, messageSeq } = crossRoomJump;
     if (messages.some((message) => message.id === messageId)) {
       jumpToMessage(messageId);
@@ -404,7 +438,12 @@ export function useMessageJump({
 
   // 补拉的消息合进来之后再跳
   useEffect(() => {
-    if (!pendingLocate || !messages.some((message) => message.id === pendingLocate.id)) return;
+    if (
+      !pendingLocate ||
+      pendingLocate.navigation !== navigationRef.current ||
+      !messages.some((message) => message.id === pendingLocate.id)
+    )
+      return;
     setPendingLocate(undefined);
     jumpToMessage(pendingLocate.id, pendingLocate.options);
   });
@@ -412,19 +451,18 @@ export function useMessageJump({
   function jumpToMessage(messageId: string, options?: JumpOptions) {
     const message = messages.find((item) => item.id === messageId);
     if (!message) {
-      if (switchSession) void locateMessage({ messageId });
+      if (switchSession) void locateMessage({ messageId }, options);
       return;
     }
+    const navigation = beginNavigation(currentRoomId);
     if (switchSession && message.sessionId !== sessionId) {
       switchSession(message.sessionId);
-      setPendingLocate({ id: messageId, options });
+      setPendingLocate({ id: messageId, options, navigation });
       return;
     }
     const visible = messages.filter((item) => item.sessionId === sessionId);
     const index = visible.indexOf(message);
     if (index < 0) return;
-    // 等提问补拉时又选了原消息或回复，以后一次主动跳转为准。
-    if (attentionJump?.options?.focus) setAttentionJump(undefined);
     setOpenMachineIds((current) => new Set(current).add(messageId));
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
     if (isGroupChatter(message))
@@ -447,6 +485,7 @@ export function useMessageJump({
       `.thinking-card[data-invocation-id="${invocationId}"], .thinking-card[data-batch-ids~="${invocationId}"]`,
     );
     if (!card) return false;
+    beginNavigation(currentRoomId);
     cancelAnimationFrame(bottomAnimationRef.current);
     bottomAnimationRef.current = 0;
     detachAnimationCancelRef.current?.();
@@ -478,20 +517,25 @@ export function useMessageJump({
   }
 
   /** messageId 省略时按序号定位 */
-  async function locateMessage(target: {
-    messageId?: string | undefined;
-    messageSeq?: number | undefined;
-  }) {
+  async function locateMessage(
+    target: {
+      messageId?: string | undefined;
+      messageSeq?: number | undefined;
+    },
+    options?: JumpOptions,
+  ) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
     const matches = (message: ChatMessage) =>
       target.messageId ? message.id === target.messageId : message.seq === target.messageSeq;
     const present = messages.find(matches);
     if (present) {
-      jumpToMessage(present.id);
+      jumpToMessage(present.id, options);
       return;
     }
     if (!meta || !authToken) return;
     const roomId = currentRoomId;
+    const navigation = beginNavigation(roomId);
+    const valid = () => navigationRef.current === navigation && roomId === currentRoomIdRef.current;
     let earliest = messages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
     let scope: string | undefined;
     const latest = messages.at(-1)?.seq;
@@ -516,6 +560,7 @@ export function useMessageJump({
         );
         if (!response.ok) throw new Error(t("消息加载失败 ({0})", { 0: response.status }));
         const payload = localizeServerPayload((await response.json()) as MessagesResponse);
+        if (!valid()) return;
         pruned = Math.max(pruned, payload.prunedThrough ?? 0);
         // 各会话的起点不同。旧消息先定位到目标会话，再只给它补齐历史，
         // 否则这一页里别的会话会提前推进翻页游标，留下空档。
@@ -535,13 +580,13 @@ export function useMessageJump({
         );
         afterSeq = next;
         if (next >= payload.latestSeq) break;
-        if (roomId !== currentRoomIdRef.current) return;
       }
     } catch (reason) {
+      if (!valid()) return;
       setError(reason instanceof Error ? reason.message : String(reason));
       return;
     }
-    if (roomId !== currentRoomIdRef.current) return;
+    if (!valid()) return;
     const found = loaded.find(matches);
     if (!found) {
       // 白板、待办、引用、消息链接、产物指着的旧消息被保留设置删掉了：说清是怎么没的
@@ -553,14 +598,15 @@ export function useMessageJump({
       return;
     }
     setMessages((current) => mergeMessages(current, loaded));
-    setPendingLocate({ id: found.id });
+    setPendingLocate({ id: found.id, options, navigation });
   }
 
   return {
     highlightedMessageId,
     setHighlightedMessageId,
     pendingJumpId: pendingJump?.id,
-    setPendingJumpId: (id: string | undefined) => setPendingJump(id ? { id } : undefined),
+    beginNavigation,
+    enteringRoom,
     setCrossRoomJumpId,
     setCrossRoomJump,
     jumpToMessage,
