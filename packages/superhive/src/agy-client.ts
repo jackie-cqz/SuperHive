@@ -120,7 +120,11 @@ export function createAgyResponder(
       args: ["acp", ...agyAccessArgs(access)],
       ...(Object.keys(env).length ? { env } : {}),
       cwd: options.cwd,
-      hive: profile.compact ? { ...options.hive, compactTools: true } : options.hive,
+      hive: {
+        ...options.hive,
+        ...(profile.compact ? { compactTools: true } : {}),
+        toolSchema: "gemini",
+      },
       access,
       isHiveTool: isAgyHiveTool,
       // agy 1.5.30 把执行失败写进 agent_message_chunk，随后仍返回 end_turn。

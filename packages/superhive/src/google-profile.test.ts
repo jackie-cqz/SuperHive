@@ -524,6 +524,10 @@ describe("agy fixed profiles", () => {
         name: "X-Hive-Tools",
         value: "compact",
       });
+      expect(msg.params.mcpServers[0].headers).toContainEqual({
+        name: "X-Hive-Schema",
+        value: "gemini",
+      });
     }
     expect(JSON.stringify(sent)).not.toContain(key);
     expect(spawn.mock.calls[0]?.[2]).toMatchObject({
@@ -678,11 +682,18 @@ describe("Gemini CLI fixed profiles", () => {
     }
     expect(homes.size).toBe(2);
     expect(sent.some((m) => m.method === "authenticate")).toBe(false);
-    for (const msg of sent.filter((m) => m.method === "session/new" && m.params.mcpServers.length))
+    for (const msg of sent.filter(
+      (m) => m.method === "session/new" && m.params.mcpServers.length,
+    )) {
       expect(msg.params.mcpServers[0].headers).toContainEqual({
         name: "X-Hive-Tools",
         value: "compact",
       });
+      expect(msg.params.mcpServers[0].headers).toContainEqual({
+        name: "X-Hive-Schema",
+        value: "gemini",
+      });
+    }
     expect(readFileSync(file, "utf8")).toBe(before);
     expect(JSON.stringify(sent)).not.toContain(key);
   });

@@ -264,6 +264,10 @@ describe("agy ACP profile", () => {
     expect(opened.params.mcpServers.map((server: { name: string }) => server.name)).toEqual([
       "hive",
     ]);
+    expect(opened.params.mcpServers[0].headers).toContainEqual({
+      name: "X-Hive-Schema",
+      value: "gemini",
+    });
   });
 
   it.each(["session/resume", "session/load"] as const)(

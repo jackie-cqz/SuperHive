@@ -36,7 +36,7 @@ async function start() {
     const snapshot = await peer.next((event) => event.type === "room.snapshot");
     return { peer, snapshot };
   };
-  const transportFor = (agentHeader: string, compact = false) =>
+  const transportFor = (agentHeader: string, compact = false, geminiSchema = false) =>
     new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
       requestInit: {
         headers: {
@@ -44,11 +44,12 @@ async function start() {
           "X-Hive-Room": "general",
           "X-Hive-Agent-Name": agentHeader,
           ...(compact ? { "X-Hive-Tools": "compact" } : {}),
+          ...(geminiSchema ? { "X-Hive-Schema": "gemini" } : {}),
         },
       },
     });
-  const mcp = async (agentHeader: string, compact = false) => {
-    const transport = transportFor(agentHeader, compact);
+  const mcp = async (agentHeader: string, compact = false, geminiSchema = false) => {
+    const transport = transportFor(agentHeader, compact, geminiSchema);
     const client = new Client({ name: "hive-identity-test", version: "0.1.0" });
     await client.connect(transport as unknown as Transport);
     cleanup.push(() => client.close());
@@ -154,6 +155,57 @@ describe("Hive MCP 身份头", () => {
         bytes: Buffer.byteLength(JSON.stringify(tools)),
       });
     }
+  });
+
+  it("agy 取清单时去掉 Gemini 不认的字段，调用仍按原定义校验", async () => {
+    const { joinAgent, mcp } = await start();
+    const { peer } = await joinAgent("agy-schema", "agy", ["mcp-tool-stats"]);
+    const client = await mcp("agy-schema", false, true);
+    const plain = await mcp("agy-schema");
+    const { tools } = await client.listTools();
+    const raw = JSON.stringify(tools);
+    const seen = new Set<string>();
+    const walk = (value: unknown) => {
+      if (!value || typeof value !== "object") return;
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      for (const [key, child] of Object.entries(value)) {
+        seen.add(key === "format" && child === "uuid" ? "format:uuid" : key);
+        walk(child);
+      }
+    };
+    walk(tools);
+    for (const key of [
+      "$schema",
+      "additionalProperties",
+      "exclusiveMinimum",
+      "exclusiveMaximum",
+      "default",
+      "$ref",
+      "oneOf",
+      "allOf",
+      "format:uuid",
+    ])
+      expect(seen.has(key), key).toBe(false);
+    const read = tools.find((tool) => tool.name === "hive_room_read");
+    expect(read?.inputSchema).toMatchObject({
+      type: "object",
+      properties: { messageId: { type: "string", description: expect.any(String) } },
+    });
+    expect(await peer.next((event) => event.type === "agent.mcp-tool-stats")).toEqual({
+      type: "agent.mcp-tool-stats",
+      count: tools.length,
+      bytes: Buffer.byteLength(raw),
+    });
+    const full = JSON.stringify((await plain.listTools()).tools);
+    expect(full).toContain('"$schema"');
+    const rejected = await client.callTool({
+      name: "hive_room_read",
+      arguments: { messageId: "not-a-uuid" },
+    });
+    expect(rejected.isError).toBe(true);
   });
 
   it("老客户端原样发的 ASCII 名字照常认", async () => {

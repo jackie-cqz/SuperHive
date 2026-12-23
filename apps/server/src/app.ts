@@ -146,6 +146,7 @@ import {
   type LocalAgentRename,
   type RoomRelay,
 } from "./database.js";
+import { adaptGeminiToolList } from "./gemini-tool-schema.js";
 import {
   createHiveMcpServer,
   observeMcpToolList,
@@ -11091,6 +11092,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           }),
     });
     const transport = new StreamableHTTPServerTransport();
+    if (request.headers["x-hive-schema"] === "gemini") adaptGeminiToolList(transport, request.body);
     if (participant.provider === "agy") {
       const peer = onlineAgent(participant.roomId, participant.username);
       if (peer?.features?.includes(AGENT_FEATURES.mcpToolStats)) {

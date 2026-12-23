@@ -117,7 +117,11 @@ export function createGeminiResponder(
       ],
       ...(Object.keys(env).length ? { env } : {}),
       cwd: options.cwd,
-      hive: profile.compact ? { ...options.hive, compactTools: true } : options.hive,
+      hive: {
+        ...options.hive,
+        ...(profile.compact ? { compactTools: true } : {}),
+        toolSchema: "gemini",
+      },
       access,
       isHiveTool: isGeminiHiveTool,
       ...(profile.auth ? { fixedAuth: profile.auth } : { auth: { hint: GEMINI_AUTH_HINT } }),
