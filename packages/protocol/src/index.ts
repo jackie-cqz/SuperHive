@@ -557,6 +557,9 @@ export const AGENT_FEATURES = {
   quotaPools: "quota-pools",
 } as const;
 
+/** room.snapshot 能力：按成员限制 Hive MCP 工具。 */
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
+
 /**
  * 网页上给「用 hive join 接进来的房主自己的 Agent」设的模型和思考强度（Server 按 Agent 名字存）。
  * null 表示没在网页上设过，用它启动命令里的 --model、CLI 自己的配置
@@ -2768,6 +2771,8 @@ export const localAgentAutoUpdateSchema = z.object({ enabled: z.boolean() });
 
 export const updateLocalAgentSettingsRequestSchema = z
   .object({
+    /** 保存模型时携带选取该模型时的认证版本。 */
+    profileRevision: z.string().min(1).max(128).optional(),
     hiveTools: hiveToolsSchema.optional(),
     profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),

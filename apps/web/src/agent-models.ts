@@ -6,12 +6,13 @@ import {
   type Participant,
 } from "@superhive/protocol";
 
-function modelSource(
-  agent: Pick<LocalAgent, "provider" | "resolvedProfileId" | "profileRevision">,
-) {
-  return agent.resolvedProfileId && agent.resolvedProfileId !== "cli"
-    ? agent.provider + ":" + (agent.profileRevision ?? agent.resolvedProfileId)
-    : agent.provider;
+type ModelSource = Pick<LocalAgent, "provider" | "resolvedProfileId" | "profileRevision"> &
+  Partial<Pick<LocalAgent, "cwd">>;
+
+function modelSource(agent: ModelSource) {
+  if (!agent.resolvedProfileId || agent.resolvedProfileId === "cli") return agent.provider;
+  const source = agent.provider + ":" + (agent.profileRevision ?? agent.resolvedProfileId);
+  return agent.provider === "gemini" && agent.cwd ? source + ":" + agent.cwd : source;
 }
 
 /** 每种运行时能选的模型（服务端按运行时缓存）：用来把模型 id 换成名称、找出运行时自己的默认模型 */
@@ -22,9 +23,7 @@ export type RuntimeModelLists = ReadonlyMap<string, LocalAgentModelsResponse>;
  * 不会每个 Agent 都跑一遍 CLI）。拉不到的就没有，显示时退回模型 id。
  */
 export function useRuntimeModels(
-  agents: ReadonlyArray<
-    Pick<LocalAgent, "id" | "provider" | "resolvedProfileId" | "profileRevision">
-  >,
+  agents: ReadonlyArray<ModelSource & Pick<LocalAgent, "id">>,
   load: ((id: string) => Promise<LocalAgentModelsResponse>) | undefined,
 ): RuntimeModelLists {
   const [lists, setLists] = useState<Map<string, LocalAgentModelsResponse>>(() => new Map());
@@ -34,13 +33,13 @@ export function useRuntimeModels(
     const source = modelSource(agent);
     if (!firstByProvider.has(source)) firstByProvider.set(source, agent.id);
   }
-  const key = [...firstByProvider.keys()].sort().join(",");
+  const key = JSON.stringify([...firstByProvider.keys()].sort());
   // 接口函数每次渲染可能是新的：只在运行时集合变了时重拉
   const loadRef = useRef(load);
   loadRef.current = load;
   useEffect(() => {
     const load = loadRef.current;
-    if (!load || !key) return;
+    if (!load || !firstByProvider.size) return;
     let cancelled = false;
     for (const [provider, id] of firstByProvider) {
       load(id).then(
@@ -84,15 +83,7 @@ export function modelDisplayName(id: string, list?: LocalAgentModelsResponse): s
 export function memberModel(
   participant: Pick<Participant, "username" | "provider" | "lastModel">,
   localAgents: ReadonlyArray<
-    Pick<
-      LocalAgent,
-      | "name"
-      | "model"
-      | "provider"
-      | "resolvedProfileId"
-      | "profileRevision"
-      | "profilePendingRestart"
-    >
+    ModelSource & Pick<LocalAgent, "name" | "model" | "profilePendingRestart">
   >,
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {

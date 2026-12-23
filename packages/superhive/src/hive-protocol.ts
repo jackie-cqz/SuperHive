@@ -4,6 +4,7 @@
 export type GoogleAgentProvider = "agy" | "gemini";
 export type LocalAgentProfile = {
   hiveTools?: "full" | "compact";
+  /** 保存模型时回传同一版本。 */
   profileRevision?: string;
   profileId?: string;
   resolvedProfileId?: string;
@@ -41,6 +42,7 @@ export type AgentQuotaResultEvent = {
   quota?: QuotaWindow[];
 };
 export const QUOTA_REFRESH_FEATURE = "quota-refresh";
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
 export const QUOTA_POOLS_FEATURE = "quota-pools";
 
 /** 与协议 LIMITS.maxAgentIdentityLength 一致，接入向导生成的房间身份上限。 */

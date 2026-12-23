@@ -108,7 +108,10 @@ describe("RoomClient", () => {
     1_000,
   );
 
-  it("refuses to run Git tasks when an old server cannot pin the requested commit", async () => {
+  it.each([
+    [{ gitProject: "demo" }, "GIT_HANDOFF_UNSUPPORTED"],
+    [{ requireCompactTools: true }, "COMPACT_TOOLS_UNSUPPORTED"],
+  ] as const)("refuses an old server without a required capability %j", async (options, code) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -129,18 +132,18 @@ describe("RoomClient", () => {
           roomId: "general",
           username: "a",
           token: "t",
-          gitProject: "demo",
+          ...options,
         },
         { onSnapshot, onMention, onError },
       );
       client.start();
     });
-    expect(error).toMatchObject({ code: "GIT_HANDOFF_UNSUPPORTED" });
+    expect(error).toMatchObject({ code });
     expect(onSnapshot).not.toHaveBeenCalled();
     expect(onMention).not.toHaveBeenCalled();
   });
 
-  it("holds delivery until the snapshot is applied, and recognizes a private usage receipt", async () => {
+  it.each([false, true])("waits for sync and acks usage, compact=%s", async (compact) => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
     const port = (server.address() as AddressInfo).port;
@@ -165,7 +168,13 @@ describe("RoomClient", () => {
     });
     const syncing = waitFor<void>((resolve) => {
       client = new RoomClient(
-        { serverUrl: `http://127.0.0.1:${port}`, roomId: "general", username: "a", token: "t" },
+        {
+          serverUrl: `http://127.0.0.1:${port}`,
+          roomId: "general",
+          username: "a",
+          token: "t",
+          requireCompactTools: compact,
+        },
         {
           onSnapshot: () => {
             resolve();
@@ -188,7 +197,7 @@ describe("RoomClient", () => {
         participants: [],
         messages: [],
         latestSeq: 0,
-        features: ["usage-ack"],
+        features: compact ? ["usage-ack", "compact-hive-tools"] : ["usage-ack"],
       }),
     );
     await syncing;

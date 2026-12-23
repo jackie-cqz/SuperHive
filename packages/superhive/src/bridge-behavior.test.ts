@@ -1105,6 +1105,7 @@ describe("AgentBridge", () => {
       ],
     });
     const saved = await store.load();
+    expect(roomOptions?.requireCompactTools).toBe(to?.endsWith(":compact") === true);
     expect(saved?.googleProfile).toBe(to);
     expect(saved?.threadId).toBe(reuse ? "old" : undefined);
     expect(saved?.parkedSessions?.[0]?.threadId).toBe(reuse ? "parked" : undefined);

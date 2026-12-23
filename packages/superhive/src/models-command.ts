@@ -126,6 +126,7 @@ export type AcpModelLister = (
   provider: AcpListedProvider,
   command: string,
   stamp?: string,
+  workspace?: string,
 ) => Promise<unknown>;
 
 /** 从 ACP 会话里读模型的运行时 */
@@ -272,11 +273,13 @@ const defaultCodexLister: CodexModelLister = (command) =>
  * grok 的 initialize 就在 _meta.modelState 里列出模型和各自的思考强度，只握手、不开会话（开会话会在
  * ~/.grok/sessions 里留一条）
  */
-const defaultAcpLister: AcpModelLister = (provider, command, stamp) =>
+const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =>
   new Promise((resolve, reject) => {
     const cwd = path.join(superhiveHome(), "models-probe");
     const profile =
-      provider === "agy" || provider === "gemini" ? googleProfile(provider, stamp, cwd) : undefined;
+      provider === "agy" || provider === "gemini"
+        ? googleProfile(provider, stamp, workspace ?? cwd)
+        : undefined;
     const env = {
       ...(provider === "gemini" || provider === "agy"
         ? (profile?.env ?? geminiHomeEnv())
@@ -341,7 +344,11 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp) =>
         transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
       });
     transport.onExit((exit) =>
-      finish(exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      finish(
+        profile?.auth
+          ? new Error(profile.auth.hint)
+          : (exit.error ?? new Error(`${command} 提前退出：${exit.stderr.trim().slice(-300)}`)),
+      ),
     );
     transport.onLine((line) => {
       let message: any;
@@ -383,6 +390,16 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp) =>
       const params = { cwd, mcpServers: [] };
       try {
         const session = await call("session/new", params);
+        // 仅检查实际展示和保存的值。即使是短密钥也不能漏掉，也不能误匹配协议字段名。
+        const key = profile?.env?.GEMINI_API_KEY;
+        if (
+          profile?.auth &&
+          key &&
+          parseAcpSession(session).some(({ id, label, description }) =>
+            [id, label, description].some((value) => value?.includes(key)),
+          )
+        )
+          throw new Error(profile.auth.hint);
         if (provider === "copilot" && typeof session?.sessionId === "string") {
           const efforts = await probeCopilotEfforts(session, (method, params) =>
             Promise.race([
@@ -424,18 +441,7 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp) =>
         return await call("session/new", params);
       }
     })().then(
-      (result) => {
-        // 网关可能把请求凭据回显在模型名或说明中，不将它送回网页或保存为默认模型。
-        const key = profile?.env?.GEMINI_API_KEY;
-        if (
-          profile?.auth &&
-          key &&
-          key.length >= 8 &&
-          JSON.stringify(result ?? null).includes(JSON.stringify(key).slice(1, -1))
-        )
-          return finish(new Error(profile.auth.hint));
-        finish(undefined, result);
-      },
+      (result) => finish(undefined, result),
       (error: Error) => finish(profile?.auth ? new Error(profile.auth.hint) : error),
     );
   });
@@ -943,7 +949,12 @@ export async function listModels(options: {
       models = parseAcpSession(
         await (options.googleProfile === undefined
           ? (options.listAcp ?? defaultAcpLister)(provider, command)
-          : (options.listAcp ?? defaultAcpLister)(provider, command, options.googleProfile)),
+          : (options.listAcp ?? defaultAcpLister)(
+              provider,
+              command,
+              options.googleProfile,
+              ...(provider === "gemini" && options.cwd ? [options.cwd] : []),
+            )),
       );
     else if (
       provider === "qoder" ||

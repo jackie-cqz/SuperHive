@@ -13,6 +13,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -863,7 +864,7 @@ export class LocalAgentSupervisor {
   /** 按 provider 缓存；Claude 再按工作目录分（项目配置可能换了接口和密钥） */
   private readonly modelsCache = new Map<
     string,
-    { at: number; result: Promise<LocalAgentModelsResponse> }
+    { at: number; result: Promise<LocalAgentModelsResponse>; project: string }
   >();
   /**
    * 每个模型列表（同上的键）最近一次拉到的运行时默认模型。不随 10 分钟缓存过期、存进库里（Server 换代后
@@ -1066,6 +1067,21 @@ export class LocalAgentSupervisor {
     const entries = configs.map((config) => {
       const runtime = this.track(config);
       if (!config.pid) return { config, runtime, previous: undefined };
+      // 接管查询也可能和设置保存并发，先保护仍在运行的进程使用的模型。
+      if (isGoogleAgent(config.provider)) {
+        const profile = this.runningProfile(config);
+        if (profile !== this.profileStamp(config)) {
+          const file = this.settingsFile(config);
+          let model: string | null = null;
+          try {
+            const saved = file && JSON.parse(readFileSync(file, "utf8")).model;
+            if (typeof saved === "string" && saved) model = saved;
+          } catch {
+            // 文件丢失或损坏时只用运行时默认，绝不从新配置借模型。
+          }
+          runtime.previousModel = { profile, model };
+        }
+      }
       const query = {};
       runtime.pendingQuery = query;
       runtime.waitingStrays = true;
@@ -1178,7 +1194,7 @@ export class LocalAgentSupervisor {
   private writeSettings(config: LocalAgentConfig, launching = false): string | undefined {
     const runtime = this.runtimes.get(config.id);
     const model =
-      !launching && runtime?.child && runtime.previousModel
+      !launching && runtime?.previousModel && (runtime.child || config.pid)
         ? runtime.previousModel.model
         : config.model;
     const file = this.settingsFile(config);
@@ -1437,6 +1453,14 @@ export class LocalAgentSupervisor {
     return config.provider + ":" + stamp + (config.hiveTools === "compact" ? ":compact" : "");
   }
 
+  // 启动标记还带有运行时和工具档，模型只和认证版本相关。
+  private runningProfile(config: LocalAgentConfig): string {
+    const stamp = config.launchedProfile ?? "cli";
+    return stamp.startsWith(config.provider + ":")
+      ? stamp.slice(config.provider.length + 1).replace(/:compact$/, "")
+      : stamp;
+  }
+
   // 停机也按上次启动的真实来源判断，不能把未切换的旧会话交给终端。
   private profilePending(runtime: Runtime) {
     return (runtime.config.launchedProfile ?? "cli") !== this.launchStamp(runtime.config);
@@ -1523,7 +1547,7 @@ export class LocalAgentSupervisor {
       const { config } = runtime;
       if (config.provider !== provider || config.profileId !== id) continue;
       // 旧进程完成手上的任务前仍用原模型。切换 API 地址或密钥后用新配置的默认值。
-      runtime.previousModel ??= { profile: config.launchedProfile ?? "cli", model: config.model };
+      runtime.previousModel ??= { profile: this.runningProfile(config), model: config.model };
       config.model = this.options.database.setLocalAgentModel(config.id, null);
       this.options.onDefaultModelChanged?.([config.name]);
       this.applyProfile(runtime);
@@ -1548,12 +1572,13 @@ export class LocalAgentSupervisor {
     refresh = false,
     workspace?: string,
   ) {
+    const id = this.resolvedProfile(profileId);
     const cwd =
-      workspace && (provider === "claude" || provider === "codex")
+      workspace &&
+      (provider === "claude" || provider === "codex" || (provider === "gemini" && id !== "cli"))
         ? resolveWorkspace(workspace)
         : null;
     this.profileEnv(provider, profileId, cwd);
-    const id = this.resolvedProfile(profileId);
     if (id === "cli") {
       if (!cwd) return this.runtimeModels(provider, refresh);
       const target = { provider, cwd };
@@ -1561,9 +1586,9 @@ export class LocalAgentSupervisor {
       const list = await this.cachedModels(provider, key, resolved, refresh);
       return this.withCliEffort(this.withCatalog(list, provider), target);
     }
-    const key = this.modelsKey({ provider, profileId: id, cwd: null }).key;
+    const target = this.modelsKey({ provider, profileId: id, cwd });
     return this.withCatalog(
-      await this.cachedModels(provider, key, undefined, refresh, id),
+      await this.cachedModels(provider, target.key, target.cwd, refresh, id),
       provider,
     );
   }
@@ -1576,7 +1601,14 @@ export class LocalAgentSupervisor {
     const { config } = this.require(id);
     const { provider } = config;
     if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.launchModels(provider, config.profileId, refresh);
+      return this.launchModels(
+        provider,
+        config.profileId,
+        refresh,
+        provider === "gemini"
+          ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
+          : undefined,
+      );
     const { key, cwd } = this.modelsKey(config);
     // 补资料库信息和 CLI 配置的强度：缓存里存的是 CLI 原样返回的列表
     const list = await this.cachedModels(provider, key, cwd, refresh);
@@ -1616,17 +1648,34 @@ export class LocalAgentSupervisor {
     refresh: boolean,
     profileId?: string,
   ): Promise<LocalAgentModelsResponse> {
+    // Gemini 项目的认证策略也会使预览失效，包括设置文件的创建、替换和删除。
+    let project = "";
+    if (provider === "gemini" && profileId && cwd) {
+      try {
+        const info = statSync(path.join(cwd, ".gemini", "settings.json"), { bigint: true });
+        project = [info.ino, info.mtimeNs, info.ctimeNs, info.size].join(":");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") refresh = true;
+      }
+    }
     const cached = this.modelsCache.get(key);
-    if (cached && !refresh && this.now() - cached.at < MODELS_CACHE_MS) return cached.result;
-    const result = this.listModels(provider, profileId ? { profileId } : cwd ? { cwd } : {}).catch(
-      (error: unknown): LocalAgentModelsResponse => ({
-        source: "preset",
-        models: [],
-        efforts: [...runtimeReasoningEfforts(provider)],
-        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-      }),
-    );
-    this.modelsCache.set(key, { at: this.now(), result });
+    if (
+      cached &&
+      cached.project === project &&
+      !refresh &&
+      this.now() - cached.at < MODELS_CACHE_MS
+    )
+      return cached.result;
+    const result = this.listModels(provider, {
+      ...(profileId ? { profileId } : {}),
+      ...(cwd ? { cwd } : {}),
+    }).catch((error: unknown): LocalAgentModelsResponse => ({
+      source: "preset",
+      models: [],
+      efforts: [...runtimeReasoningEfforts(provider)],
+      error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+    }));
+    this.modelsCache.set(key, { at: this.now(), result, project });
     // 拉取失败的不缓存：下次打开再试
     void result.then((value) => {
       if (value.error && this.modelsCache.get(key)?.result === result) {
@@ -1655,17 +1704,19 @@ export class LocalAgentSupervisor {
     return cliEffort ? { ...list, cliEffort } : list;
   }
 
-  /** 模型列表按什么缓存：provider；Claude、Codex 再按工作目录（读项目级配置，目录用不了就按主目录，和启动时一样） */
+  /** 固定来源按配置版本区分，Gemini 还受项目认证策略约束。终端的 Claude、Codex 按工作目录。 */
   private modelsKey(config: Pick<LocalAgentConfig, "provider" | "cwd" | "profileId">): {
     key: string;
     cwd: string | undefined;
   } {
     const { provider } = config;
-    if (this.resolvedProfile(config.profileId) !== "cli")
+    if (this.resolvedProfile(config.profileId) !== "cli") {
+      const cwd = provider === "gemini" ? (config.cwd ?? undefined) : undefined;
       return {
-        key: config.provider + "\u0000profile:" + this.profileStamp(config),
-        cwd: undefined,
+        key: provider + "\u0000profile:" + this.profileStamp(config) + (cwd ? "\u0000" + cwd : ""),
+        cwd,
       };
+    }
     const cwd =
       provider === "claude" || provider === "codex"
         ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
@@ -1698,7 +1749,7 @@ export class LocalAgentSupervisor {
    */
   private knownDefaultModel(config: LocalAgentConfig): string | undefined {
     if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.defaultModels.get(config.provider + "\u0000profile:" + this.profileStamp(config));
+      return this.defaultModels.get(this.modelsKey(config).key);
     const { provider, cwd } = config;
     if ((provider !== "claude" && provider !== "codex") || !cwd) {
       return this.defaultModels.get(provider);
@@ -2613,7 +2664,8 @@ export class LocalAgentSupervisor {
       access: config.access,
       cwd: config.cwd,
       model: config.model,
-      ...(isGoogleAgent(config.provider) && this.options.runtimeProfiles
+      ...(isGoogleAgent(config.provider) &&
+      (this.options.runtimeProfiles || config.hiveTools || config.profileId)
         ? {
             hiveTools: config.hiveTools ?? "full",
             profileRevision: this.profileStamp(config),

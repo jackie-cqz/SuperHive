@@ -232,6 +232,19 @@ function isAuthRequired(error: AcpRpcError): boolean {
   return error.code === -32000 && classifyText(error.reason) === "auth";
 }
 
+/** 固定来源下，结构化认证拒绝优先于“会话失效”等可能触发重试的文案。 */
+function rejectedAuth(error: AcpRpcError): boolean {
+  const status = (error.data as { http_status?: unknown } | null)?.http_status;
+  return (
+    error.code === -32000 ||
+    error.code === 401 ||
+    error.code === 403 ||
+    status === 401 ||
+    status === 403 ||
+    classifyAcp({ code: error.code, message: error.reason, data: error.data }) === "auth"
+  );
+}
+
 /** Windows 上 path.relative 不分大小写，盘符不同时返回绝对路径，都按目录外处理 */
 export function isInsideDir(
   root: string,
@@ -674,7 +687,8 @@ export class AcpResponder implements AgentResponder {
     private readonly options: AcpResponderOptions,
     dependencies: AcpResponderDependencies = {},
   ) {
-    this.log = options.log ?? console.warn;
+    const log = options.log ?? console.warn;
+    this.log = options.fixedAuth ? (message) => log(this.redact(message)) : log;
     this.createTransport = dependencies.createTransport ?? spawnStdioTransport;
     this.requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.cancelGraceMs = dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
@@ -913,11 +927,12 @@ export class AcpResponder implements AgentResponder {
       this.finishTurn(turn, this.cancelledError(turn));
       return;
     }
-    const text =
+    const text = this.redact(
       turn.segments
         .filter((segment) => segment.trim())
         .at(-1)
-        ?.trim() ?? "";
+        ?.trim() ?? "",
+    );
     if (stopReason === "cancelled") {
       // grok 在权限请求被拒后直接结束整轮，原因写在 _meta.cancellationContext；
       // CodeBuddy 被拒后也直接结束整轮、不给原因，就说明是 Hive 拒绝了哪一步
@@ -1276,11 +1291,7 @@ export class AcpResponder implements AgentResponder {
     try {
       return await this.request(agent, method, params, true);
     } catch (error) {
-      if (
-        fixed &&
-        error instanceof AcpRpcError &&
-        (error.code === -32000 || classifyText(error.reason) === "auth")
-      )
+      if (fixed && error instanceof AcpRpcError && rejectedAuth(error))
         throw new AgentNonRetryableError(fixed.hint);
       const auth = this.options.auth;
       if (!auth || !(error instanceof AcpRpcError) || !isAuthRequired(error)) throw error;
@@ -1802,8 +1813,27 @@ export class AcpResponder implements AgentResponder {
     }
   }
 
+  // ACP 可以把同一段文字分成任意多个事件。输出时再检查拼好的正文和过程快照。
+  private redact(value: string, streaming = false): string {
+    const key = this.options.fixedAuth && this.options.env?.GEMINI_API_KEY;
+    if (!key) return value;
+    const text = value.replaceAll(key, "[redacted]");
+    if (streaming) {
+      // 后续快照会带完整正文。暂缓发出末尾可能尚未收齐的密钥。
+      for (let n = Math.min(text.length, key.length - 1); n > 0; n--)
+        if (text.endsWith(key.slice(0, n))) return text.slice(0, -n);
+    }
+    return text;
+  }
+
   private traceStep(turn: ActiveTurn, step: TraceStep) {
     try {
+      if (this.options.fixedAuth) {
+        step = { ...step };
+        if (step.text) step.text = this.redact(step.text, step.status === "running");
+        if (step.summary) step.summary = this.redact(step.summary);
+        if (step.name) step.name = this.redact(step.name);
+      }
       turn.onTrace?.(step);
     } catch {
       // 进度回调异常不影响回合
@@ -1819,7 +1849,7 @@ export class AcpResponder implements AgentResponder {
   private reportProgress(turn: ActiveTurn, progress: string | undefined) {
     if (!progress || !turn.onProgress) return;
     try {
-      turn.onProgress(progress);
+      turn.onProgress(this.redact(progress));
     } catch {
       // 进度回调异常不影响回合
     }
@@ -1838,11 +1868,12 @@ export class AcpResponder implements AgentResponder {
       );
     } else {
       const detail = exit.error
-        ? exit.error.message
+        ? this.redact(exit.error.message)
         : `code=${exit.code ?? "null"}${exit.signal ? `, signal=${exit.signal}` : ""}`;
       // 最能说明原因的那行放在最前（调用详情只显示开头几百字），后面再附 stderr 末尾；日志里有完整的 stderr
-      const headline = stderrHeadline(exit.stderr);
-      const tail = exit.stderr.trim().slice(-1_000);
+      const stderr = this.options.fixedAuth ? "" : exit.stderr;
+      const headline = stderrHeadline(stderr);
+      const tail = stderr.trim().slice(-1_000);
       const rest = tail && tail !== headline ? `\n${tail}` : "";
       error = new Error(
         `${this.options.label} 意外退出（${detail}）${headline ? `：${headline}` : "。"}${rest}`,

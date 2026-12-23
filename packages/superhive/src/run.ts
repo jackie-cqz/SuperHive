@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { commandFor } from "./windows-command.js";
+import { googleProfile as resolveGoogleProfile } from "./google-profile.js";
 import {
   existsSync,
   mkdirSync,
@@ -251,6 +252,31 @@ export function parseRoomPersona(option: string): { roomId: string; persona: str
   const persona = raw.trim().replace(/\s+/g, " ");
   if (!persona || persona.length > MAX_AGENT_IDENTITY_LENGTH) throw invalid();
   return { roomId: match[1]!, persona };
+}
+
+export function probeAgentVersion(command: string, label: string, fixedGoogle: boolean): string {
+  const probe = commandFor(command, ["--version"]);
+  // 版本检查不需要网关凭据，失败也不透传可能回显本机配置的 stderr。
+  const check = spawnSync(probe.command, probe.args, {
+    encoding: "utf8",
+    windowsHide: true,
+    ...(fixedGoogle
+      ? { env: { ...process.env, GEMINI_API_KEY: undefined, GOOGLE_GEMINI_BASE_URL: undefined } }
+      : {}),
+  });
+  if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
+    throw new Error(`找不到 ${label} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`);
+  }
+  if (check.status !== 0)
+    throw new Error(
+      fixedGoogle
+        ? "Agent CLI 无法启动，请检查本机安装和所选认证配置。"
+        : `Agent CLI 无法启动：${check.stderr || check.error?.message}`,
+    );
+  const version = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
+  if (fixedGoogle && process.env.GEMINI_API_KEY)
+    return version.replaceAll(process.env.GEMINI_API_KEY, "[redacted]");
+  return version;
 }
 
 export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
@@ -520,16 +546,10 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     if (!piEntry()) throw new Error(BEE_MISSING);
     adoptLegacyBeeHome();
   } else if (provider !== "echo") {
-    const probe = commandFor(command, ["--version"]);
-    const check = spawnSync(probe.command, probe.args, { encoding: "utf8", windowsHide: true });
-    if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
-      throw new Error(
-        `找不到 ${providerLabels[provider]} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`,
-      );
-    }
-    if (check.status !== 0)
-      throw new Error(`Agent CLI 无法启动：${check.stderr || check.error?.message}`);
-    startupVersion = `${check.stdout ?? ""}\n${check.stderr ?? ""}`;
+    const fixedGoogle =
+      (provider === "agy" || provider === "gemini") &&
+      !!resolveGoogleProfile(provider, googleProfile, cwd).auth;
+    startupVersion = probeAgentVersion(command, providerLabels[provider], fixedGoogle);
     // 太旧的照常进房间：每一轮由 CliVersionGate 在房间里说清楚怎么升级，升级后不用重启（启动就退出的话，
     // Server 拉起的会反复重启、最后只在本机 Agent 列表里留一句错误）。终端里先提醒一句
     const gap = agentCliVersionGap(provider, startupVersion);

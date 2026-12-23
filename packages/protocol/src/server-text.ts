@@ -1808,6 +1808,14 @@ export const serverTexts = {
     zh: "不能在网页上切换：{reason}",
     en: "Can't switch here: {reason}",
   },
+  "error.runtimeProfiles.googleLocalOnly": {
+    zh: "带入其他房间需要沿用 CLI 并完整加载 Hive 工具。请在成员设置中确认这两项已生效。",
+    en: "To bring this agent into another room, select CLI authentication and the full Hive tool list in agent settings and wait for both to take effect.",
+  },
+  "error.runtimeProfiles.changed": {
+    zh: "认证配置已更新，请刷新成员设置后重新选择模型。",
+    en: "Authentication changed. Refresh agent settings and select a model again.",
+  },
   "error.runtimeProfiles.localOnly": {
     zh: "独立配置仅在本机接入时使用。带进其他房间请改选使用终端配置的 Agent。",
     en: "Remote joins require an agent using the terminal configuration.",

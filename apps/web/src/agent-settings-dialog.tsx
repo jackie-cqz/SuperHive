@@ -451,9 +451,12 @@ export function AgentSettingsDialog({
     modelSave.save(async () => {
       if (modelProfile.current !== profileSource) return false;
       const current = confirmed.current;
-      const patch: { model?: string | null; effort?: string | null } = {};
+      const patch: { model?: string | null; effort?: string | null; profileRevision?: string } = {};
       const modelValue = nextModel.trim() || null;
-      if (modelValue !== current.model) patch.model = modelValue;
+      if (modelValue !== current.model) {
+        patch.model = modelValue;
+        if (agent.profileRevision) patch.profileRevision = agent.profileRevision;
+      }
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
       const updated = await local.updateSettings(agent.id, patch);

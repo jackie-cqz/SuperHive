@@ -52,6 +52,25 @@ describe("agent models", () => {
       expect(memberModel({ ...agent, provider: "codex" }, [local], models)?.name).toBe("same");
     },
   );
+  it("keeps Gemini project model names separate on the same profile", () => {
+    const models = new Map(
+      ["a", "b"].map((name) => [
+        "gemini:official:/" + name,
+        { source: "runtime" as const, efforts: [], models: [{ id: "same", label: name }] },
+      ]),
+    );
+    const agent = { username: "worker", provider: "gemini" as const };
+    for (const name of ["a", "b", "c"]) {
+      const local = {
+        name: "worker",
+        provider: "gemini" as const,
+        model: "same",
+        resolvedProfileId: "official",
+        cwd: "/" + name,
+      };
+      expect(memberModel(agent, [local], models)?.name).toBe(name === "c" ? "same" : name);
+    }
+  });
   it("uses the selected Claude profile for both aliases and defaults", () => {
     const profiles = new Map(lists).set("claude:work", {
       source: "runtime",

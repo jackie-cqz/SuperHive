@@ -90,9 +90,9 @@ function modelScope(
 ) {
   const source = draft.profileId === "default" ? (profiles?.hiveDefault ?? "cli") : draft.profileId;
   const project =
-    source === "cli" &&
-    (provider === "claude" || provider === "codex") &&
-    draft.access !== "read-only";
+    draft.access !== "read-only" &&
+    ((source === "cli" && (provider === "claude" || provider === "codex")) ||
+      (provider === "gemini" && source !== "cli"));
   const revision = profiles?.profiles.find((p) => p.id === source)?.revision;
   return JSON.stringify([provider, source, revision, project ? cwd.trim() : ""]);
 }

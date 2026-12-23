@@ -113,6 +113,14 @@ describe("AgentSettingsDialog", () => {
       expect(models).toHaveBeenCalledTimes(1);
       rendered.rerender(view("gateway.v2"));
       await waitFor(() => expect(models).toHaveBeenCalledTimes(2));
+      fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+      fireEvent.click(await screen.findByRole("option", { name: /^gpt-b/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenCalledWith(agent.id, {
+          model: "gpt-b",
+          profileRevision: "gateway.v2",
+        }),
+      );
       fireEvent.click(picker);
       fireEvent.click(await screen.findByRole("option", { name: /当前 Google 登录/ }));
       const dialog = await screen.findByRole("alertdialog");

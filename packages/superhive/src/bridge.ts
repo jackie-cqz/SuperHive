@@ -520,6 +520,7 @@ export class AgentBridge {
             }
           : {}),
         ...(options.gitProject ? { gitProject: options.gitProject.project } : {}),
+        requireCompactTools: options.googleProfile?.endsWith(":compact") === true,
         features: [
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,

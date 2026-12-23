@@ -26,7 +26,16 @@ const baseUrl = "https://api.example.test";
 const hive = { serverUrl: "http://localhost", roomId: "test", username: "helper", token: "mock" };
 const turn = { instructions: "rules", prompt: "hello" };
 
-function fake(fail?: string, methods = ["gemini-api-key", "oauth-personal"], echo = false) {
+function fake(
+  fail?: string,
+  methods = ["gemini-api-key", "oauth-personal"],
+  echo = false,
+  scenario?: {
+    chunks?: string[];
+    denial?: { code: number; data?: { http_status: number } };
+    label?: string;
+  },
+) {
   const sent: Array<{ method: string; params: any }> = [];
   const kill = vi.fn();
   spawn.mockImplementation(() => {
@@ -42,7 +51,15 @@ function fake(fail?: string, methods = ["gemini-api-key", "oauth-personal"], ech
         const { id, method, params } = JSON.parse(raw);
         sent.push({ method, params });
         if (method === fail) {
-          send({ id, error: { code: -32000, message: "Authentication required " + key } });
+          send({
+            id,
+            error: scenario?.denial
+              ? {
+                  ...scenario.denial,
+                  message: scenario.denial.data ? "Session not found" : "Request denied",
+                }
+              : { code: -32000, message: "Authentication required " + key },
+          });
           return;
         }
         if (method === "initialize")
@@ -51,10 +68,35 @@ function fake(fail?: string, methods = ["gemini-api-key", "oauth-personal"], ech
             result: {
               protocolVersion: 1,
               authMethods: methods.map((id) => ({ id })),
-              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+              agentCapabilities: {
+                loadSession: true,
+                sessionCapabilities: fail === "session/load" ? {} : { resume: {} },
+              },
             },
           });
         else if (method === "session/prompt") {
+          if (scenario?.chunks) {
+            const update = (value: unknown) =>
+              send({
+                method: "session/update",
+                params: { sessionId: params.sessionId, update: value },
+              });
+            const emit = (sessionUpdate: string) => {
+              for (const text of scenario.chunks!)
+                update({ sessionUpdate, content: { type: "text", text } });
+            };
+            emit("agent_thought_chunk");
+            emit("agent_message_chunk");
+            update({
+              sessionUpdate: "tool_call",
+              toolCallId: "call",
+              title: "Reading",
+              kind: "read",
+            });
+            emit("agent_message_chunk");
+            send({ id, result: { stopReason: "end_turn" } });
+            return;
+          }
           send({
             method: "session/update",
             params: {
@@ -80,7 +122,9 @@ function fake(fail?: string, methods = ["gemini-api-key", "oauth-personal"], ech
             result: {
               sessionId: "s",
               models: {
-                availableModels: [{ modelId: "m", name: echo ? key : "Model" }],
+                availableModels: [
+                  { modelId: "m", name: scenario?.label ?? (echo ? key : "Model") },
+                ],
                 currentModelId: "m",
               },
             },
@@ -100,6 +144,77 @@ afterEach(() => {
 });
 const agy = (googleProfile: string) =>
   createAgyResponder({ command: "mock-agy", cwd: import.meta.dirname, hive, googleProfile });
+describe.each(["agy", "gemini"] as const)("%s fixed authentication boundaries", (provider) => {
+  const create = () =>
+    (provider === "agy" ? createAgyResponder : createGeminiResponder)({
+      command: "mock-cli",
+      cwd: root,
+      hive,
+      googleProfile: provider + ":" + gateway,
+    });
+  it.each([1, 5, 14])("redacts the reply and traces split every %i characters", async (n) => {
+    setup();
+    const marker = "synthetic-credential-marker";
+    vi.stubEnv("GEMINI_API_KEY", marker);
+    const chunks = Array.from({ length: Math.ceil(marker.length / n) }, (_, i) =>
+      marker.slice(i * n, (i + 1) * n),
+    );
+    fake(undefined, undefined, false, { chunks });
+    const responder = create();
+    const onTrace = vi.fn();
+    const onProgress = vi.fn();
+    try {
+      const reply = await responder.reply({ ...turn, onTrace, onProgress });
+      expect(reply.text).toBe("[redacted]");
+      for (const kind of ["thinking", "text"])
+        expect(onTrace).toHaveBeenCalledWith(expect.objectContaining({ kind, text: "[redacted]" }));
+      expect(JSON.stringify([reply, onTrace.mock.calls, onProgress.mock.calls])).not.toContain(
+        marker,
+      );
+    } finally {
+      responder.close();
+    }
+  });
+  it.each(["abcdef", "abcdefg"])(
+    "rejects short credentials in model labels (%s)",
+    async (short) => {
+      setup();
+      vi.stubEnv("GEMINI_API_KEY", short);
+      fake(undefined, undefined, false, { label: "Model " + short });
+      const result = await listModels({ provider, googleProfile: provider + ":" + gateway });
+      expect(result.models).toEqual([]);
+      expect(result.error).toContain("API 配置");
+      expect(JSON.stringify(result)).not.toContain(short);
+    },
+  );
+  for (const method of ["session/resume", "session/load"]) {
+    for (const status of [401, 403]) {
+      it.each([true, false])(
+        "stops on " + method + " " + status + " with full context %s",
+        async (refreshInstructions) => {
+          setup();
+          for (const denial of [
+            { code: status },
+            { code: -32603, data: { http_status: status } },
+          ]) {
+            const { sent } = fake(method, undefined, false, { denial });
+            const responder = create();
+            try {
+              await expect(
+                responder.reply({ ...turn, threadId: "saved", refreshInstructions }),
+              ).rejects.toMatchObject({ name: "AgentNonRetryableError" });
+              expect(sent.at(-1)?.method).toBe(method);
+              expect(sent.map((m) => m.method)).not.toContain("session/new");
+              expect(sent.map((m) => m.method)).not.toContain("session/prompt");
+            } finally {
+              responder.close();
+            }
+          }
+        },
+      );
+    }
+  }
+});
 describe("agy fixed profiles", () => {
   it("authenticates before both fresh and resumed sessions, including after process recreation", async () => {
     setup();
@@ -311,6 +426,23 @@ describe("Gemini CLI fixed profiles", () => {
     expect(spawn).not.toHaveBeenCalled();
     responder.close();
   });
+  it.each(["official", gateway])(
+    "applies the project auth policy to model discovery for %s",
+    async (source) => {
+      setup();
+      fake();
+      settings(path.join(root, "terminal"), "oauth-personal");
+      settings(root, source === "official" ? "gemini-api-key" : "oauth-personal");
+      const result = await listModels({
+        provider: "gemini",
+        googleProfile: "gemini:" + source,
+        cwd: root,
+      });
+      expect(result.error).toBeTruthy();
+      expect(result.models).toEqual([]);
+      expect(spawn).not.toHaveBeenCalled();
+    },
+  );
   it("never changes the login after a rejected API session", async () => {
     setup();
     const { sent } = fake("session/new");

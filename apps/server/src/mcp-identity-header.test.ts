@@ -31,7 +31,7 @@ async function start() {
       roomId: "general",
       token: "test-token",
     });
-    await peer.next((event) => event.type === "room.snapshot");
+    return peer.next((event) => event.type === "room.snapshot");
   };
   const mcp = async (agentHeader: string, compact = false) => {
     const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
@@ -66,7 +66,8 @@ describe("Hive MCP 身份头", () => {
 
   it("同一成员的精简和完整清单按请求隔离", async () => {
     const { joinAgent, mcp } = await start();
-    await joinAgent("helper");
+    const snapshot = await joinAgent("helper");
+    expect(snapshot).toMatchObject({ features: expect.arrayContaining(["compact-hive-tools"]) });
     const small = await mcp("helper", true);
     const full = await mcp("helper");
     expect((await small.listTools()).tools).toHaveLength(10);

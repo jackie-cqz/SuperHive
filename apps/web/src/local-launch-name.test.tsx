@@ -392,6 +392,8 @@ describe("LocalLaunch 一次接入多个", () => {
     ["claude", "default", "read-only"],
     ["codex", "cli", "directory"],
     ["codex", "cli", "read-only"],
+    ["gemini", "official", "directory"],
+    ["gemini", "official", "read-only"],
   ] as const)(
     "clears a project model on %s / %s / %s before submitting",
     async (provider, profileId, change) => {
@@ -400,7 +402,7 @@ describe("LocalLaunch 一次接入多个", () => {
         defaults: { launch: "/work/alpha" },
       })) as unknown as LocalAgentsState["directories"];
       local.runtimeProfiles = vi.fn(async () => ({
-        profiles: { provider: "claude", hiveDefault: "cli", profiles: [] },
+        profiles: { provider, hiveDefault: "cli", profiles: [] },
       })) as unknown as LocalAgentsState["runtimeProfiles"];
       local.launchModels = vi.fn(async (_provider, _profile, cwd) => ({
         source: "runtime" as const,
@@ -421,6 +423,10 @@ describe("LocalLaunch 一次接入多个", () => {
       );
       await screen.findByText("/work/alpha");
       const field = (name: string) => screen.getAllByRole("combobox", { name }).at(-1)!;
+      if (provider === "gemini") {
+        fireEvent.click(field("认证方式"));
+        fireEvent.click(await screen.findByRole("option", { name: /^当前 Google 登录/ }));
+      }
       if (provider === "claude" && profileId === "cli") {
         fireEvent.click(field("使用配置"));
         fireEvent.click(await screen.findByRole("option", { name: /^终端配置/ }));
