@@ -67,6 +67,60 @@ describe("Gemini 工具清单", () => {
     expect(JSON.stringify(schema.properties)).not.toContain("default");
   });
 
+  it("先解开本地 $ref，字符串字段不会变成空对象", () => {
+    const schema = geminiToolSchema({
+      type: "object",
+      properties: {
+        resource: { type: "string", pattern: "^[a-z][a-zA-Z0-9_-]{0,39}$", description: "资源" },
+        action: { $ref: "#/properties/resource" },
+        named: { $ref: "#/properties/resource", description: "动作" },
+        to: {
+          type: "array",
+          items: {
+            type: "string",
+            maxLength: 254,
+            pattern: "^[^@\\s]+@[^@\\s]+$",
+          },
+        },
+        cc: {
+          type: "array",
+          items: { $ref: "#/properties/to/items" },
+          maxItems: 20,
+          description: "抄送地址",
+        },
+        outside: { $ref: "https://example.com/schema" },
+      },
+    });
+    const properties = schema.properties as Record<string, Record<string, unknown>>;
+    expect(properties.action).toEqual({
+      type: "string",
+      pattern: "^[a-z][a-zA-Z0-9_-]{0,39}$",
+      description: "资源",
+    });
+    expect(properties.named).toMatchObject({ type: "string", description: "资源" });
+    expect(properties.cc).toEqual({
+      type: "array",
+      items: { type: "string", maxLength: 254, pattern: "^[^@\\s]+@[^@\\s]+$" },
+      maxItems: 20,
+      description: "抄送地址",
+    });
+    for (const field of [properties.action, properties.named, properties.cc?.items]) {
+      expect(field).toBeDefined();
+      expect(field).not.toMatchObject({ type: "object" });
+    }
+    expect(properties.outside).toEqual({ type: "string" });
+    expect([...keys(schema)].filter((key) => FORBIDDEN.includes(key))).toEqual([]);
+  });
+
+  it("引用成环时停住，不留下 $ref", () => {
+    const schema = geminiToolSchema({
+      type: "object",
+      properties: { again: { $ref: "#" } },
+    });
+    expect(JSON.stringify(schema)).not.toContain('"$ref"');
+    expect(schema.properties).toMatchObject({ again: { type: "string" } });
+  });
+
   it("只改同一次 tools/list 的回包", async () => {
     const send = vi.fn<Transport["send"]>().mockResolvedValue(undefined);
     const transport = { send };
