@@ -46,7 +46,10 @@ function setup(
     database.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  const attachments = new AttachmentStore(database.connection(), { dir });
+  const attachments = new AttachmentStore(database.connection(), {
+    dir,
+    roomQuotaBytes: 1024 * 1024,
+  });
   const im = new ImStore(database.connection(), SecretBox.open(undefined));
   database.ensureRoom("lab", "rd");
   const rd = database.upsertParticipant({ roomId: "lab", username: "rd", type: "human" });
@@ -84,7 +87,6 @@ function setup(
     },
     pruneDeliveries: (before, limit) => im.pruneDeliveries(before, limit),
     onPruned: (_roomId, outcome) => pruned.push(outcome),
-    attachmentQuotaBytes: 1024 * 1024,
     log,
     pause: async () => undefined,
     ...(options.now ? { now: options.now } : {}),
@@ -707,6 +709,35 @@ describe("按保留设置删旧消息", () => {
     expect(second.notice).toBeUndefined();
   });
 
+  it("确认前收到任务会拒绝旧预览，重算后跳过仍在用的附件，写入失败全部回滚", async () => {
+    const t = setup();
+    const files = await Promise.all(["1", "2", "3"].map(t.upload));
+    const messages = files.map((file) => {
+      const { message } = t.database.createMessage(t.rd, {
+        content: "任务资料",
+        clientMessageId: file.id,
+        attachments: t.attachments.claim([file.id], { roomId: "lab", uploader: "rd" }),
+        onInsert: (id) => t.attachments.bind([file.id], id),
+      });
+      t.age(message.id, 20);
+      return message;
+    });
+    const preview = t.pruner.previewAttachments("lab", 7);
+    expect(preview.attachments).toBe(3);
+    t.database.createInvocation({ message: messages[0]!, agent: t.helper, status: "queued" });
+    expect(() => t.pruner.pruneAttachments("lab", preview)).toThrow(/重新预览/);
+    const updated = t.pruner.previewAttachments("lab", 7);
+    expect(updated).toMatchObject({ skipped: 1, attachments: 2 });
+    t.db.exec(`CREATE TRIGGER fail_clear BEFORE UPDATE OF meta ON messages
+      WHEN NEW.seq = ${messages[2]!.seq} BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+    expect(() => t.pruner.pruneAttachments("lab", updated)).toThrow("test rollback");
+    expect(t.attachments.roomStats("lab").count).toBe(3);
+    expect(t.database.getMessage(messages[1]!.id)?.attachmentsCleared).toBeUndefined();
+    t.db.exec("DROP TRIGGER fail_clear");
+    expect(t.pruner.pruneAttachments("lab", updated).count).toBe(2);
+    expect(t.attachments.get(files[0]!.id)?.revokedAt).toBeUndefined();
+  });
+
   it("附件记录和没人引用的文件一起删；别的消息还用着的同一个文件留着", async () => {
     const t = setup();
     const shared = await t.upload("同一个文件");
@@ -821,6 +852,31 @@ function legacyDatabase(
   raw.close();
   return () => new HiveDatabase(file);
 }
+
+it("旧库迁移后单房间上限跨重启保留，恢复默认后继续跟随服务器", () => {
+  const open = legacyDatabase(
+    (db) => {
+      db.ensureRoom("lab", "rd");
+      db.ensureRoom("other", "rd");
+    },
+    (raw) => raw.exec("ALTER TABLE rooms DROP COLUMN attachment_quota_bytes"),
+  );
+  const mb = 1024 * 1024;
+  const first = setup({ database: open() });
+  expect(first.attachments.roomQuota("lab")).toBe(mb);
+  first.attachments.setRoomQuota("lab", 10 * mb);
+  first.database.close();
+  const second = setup({ database: open() });
+  expect(second.service.storage("lab").attachmentQuotaBytes).toBe(10 * mb);
+  expect(second.service.storage("other").attachmentQuotaBytes).toBe(mb);
+  second.attachments.setRoomQuota("lab", null);
+  second.database.close();
+  const third = setup({ database: open() });
+  expect(third.attachments.roomQuota("lab")).toBe(mb);
+  expect(
+    third.db.prepare("SELECT attachment_quota_bytes FROM rooms WHERE id='lab'").pluck().get(),
+  ).toBeNull();
+});
 
 describe("大房间不卡", () => {
   it("查文件还有没有人用、当前话题从哪开始都走索引；话题起点一次删除只算一次；预览分批让出主线程", async () => {
@@ -1153,7 +1209,6 @@ describe("删了以后文件真的变小", () => {
       attachments,
       groupRoom: () => false,
       onPruned: () => undefined,
-      attachmentQuotaBytes: 0,
       log: { info: () => undefined, warn: () => undefined },
       pause: async () => undefined,
     });
@@ -1189,7 +1244,6 @@ describe("删了以后文件真的变小", () => {
         attachments,
         groupRoom: () => false,
         onPruned: () => undefined,
-        attachmentQuotaBytes: 0,
         log: { info: () => undefined, warn: () => undefined },
       });
     };
@@ -1284,7 +1338,6 @@ describe("删了以后文件真的变小", () => {
       attachments,
       groupRoom: () => false,
       onPruned: () => undefined,
-      attachmentQuotaBytes: 0,
       log: { info: () => undefined, warn: () => undefined },
     });
     const usage = await service.dataUsage(dir, file);

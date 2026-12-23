@@ -49,6 +49,8 @@ import type {
   RoomClearOptions,
   RoomDeletePreview,
   RoomDeleteResponse,
+  RoomAttachmentPreview,
+  RoomAttachmentPruneRequest,
   RoomPrunePreview,
   RoomPruneResult,
   RoomRetention,
@@ -246,6 +248,12 @@ export type LocalAgentsState = {
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
   roomStorage(roomId: string): Promise<RoomStorage>;
+  setAttachmentQuota(roomId: string, quotaBytes: number | null): Promise<RoomStorage>;
+  previewAttachments(
+    roomId: string,
+    days: RoomAttachmentPreview["days"],
+  ): Promise<RoomAttachmentPreview>;
+  pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest): Promise<RoomStorage>;
   /** 改消息保留；null 回到默认。改短了 Server 会马上按新设置删一次 */
   setRoomRetention(roomId: string, retention: RoomRetention | null): Promise<RoomStorage>;
   /** 删除 days 天前的消息之前：会删多少 */
@@ -1003,6 +1011,48 @@ export function useLocalAgents(
   const roomStorage = useCallback(
     async (roomId: string) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/storage`);
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+
+  const setAttachmentQuota = useCallback(
+    async (roomId: string, quotaBytes: number | null) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachment-quota`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ quotaBytes }),
+        },
+      );
+      return (await response.json()) as RoomStorage;
+    },
+    [request],
+  );
+
+  const previewAttachments = useCallback(
+    async (roomId: string, days: RoomAttachmentPreview["days"]) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-preview`,
+        {
+          method: "POST",
+          body: JSON.stringify({ days }),
+        },
+      );
+      return (await response.json()) as RoomAttachmentPreview;
+    },
+    [request],
+  );
+
+  const pruneAttachments = useCallback(
+    async (roomId: string, input: RoomAttachmentPruneRequest) => {
+      const response = await request(
+        `/api/local/rooms/${encodeURIComponent(roomId)}/attachments-prune`,
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
       return (await response.json()) as RoomStorage;
     },
     [request],
@@ -2027,6 +2077,9 @@ export function useLocalAgents(
     roomDeletePreview,
     deleteRoom,
     roomStorage,
+    setAttachmentQuota,
+    previewAttachments,
+    pruneAttachments,
     setRoomRetention,
     roomPrunePreview,
     pruneRoom,

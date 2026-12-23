@@ -44,6 +44,11 @@ import {
   resumeCommand,
   roomClearRequestSchema,
   roomDeleteRequestSchema,
+  roomAttachmentQuotaRequestSchema,
+  roomAttachmentPreviewRequestSchema,
+  roomAttachmentPruneRequestSchema,
+  type RoomAttachmentPreview,
+  type RoomAttachmentPruneRequest,
   roomPruneRequestSchema,
   updateRoomRetentionRequestSchema,
   type DataUsage,
@@ -136,6 +141,8 @@ const ERROR_STATUS: Record<string, number> = {
   ROOM_LAST: 409,
   ROOM_DELETE_CONFIRM: 400,
   ROOM_PRUNE_BUSY: 409,
+  ATTACHMENT_QUOTA_BELOW_USAGE: 409,
+  ATTACHMENT_PREVIEW_CHANGED: 409,
   STORAGE_COMPACT_SPACE: 409,
   STORAGE_COMPACT_FAILED: 500,
   NOT_A_MEMBER: 403,
@@ -225,6 +232,12 @@ export type LocalRoomActions = {
   /** 消息保留、手动删除旧消息、占用多大（见 room-retention.ts） */
   storage?: {
     room(roomId: string): RoomStorage;
+    setAttachmentQuota(roomId: string, quotaBytes: number | null): RoomStorage;
+    previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview;
+    pruneAttachments(
+      roomId: string,
+      input: RoomAttachmentPruneRequest,
+    ): { count: number; storage: RoomStorage };
     /** null 回到默认；改短了马上按新设置删一次 */
     setRetention(roomId: string, retention: RoomRetention | null): RoomStorage;
     prunePreview(
@@ -2138,6 +2151,82 @@ export function registerLocalAgentRoutes(
       if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
       try {
         return rooms.storage.room(request.params.roomId);
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.put<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/rooms/:roomId/attachment-quota",
+    async (request, reply) => {
+      const caller = authorize(request, reply, "owner", true);
+      if (!caller) return reply;
+      if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const body = roomAttachmentQuotaRequestSchema.safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        const room = request.params.roomId;
+        const storage = rooms.storage.setAttachmentQuota(room, body.data.quotaBytes);
+        audit(
+          request,
+          caller,
+          {
+            key: "im.audit.roomAttachmentQuota",
+            params: { room, mb: storage.attachmentQuotaBytes / (1024 * 1024) },
+          },
+          false,
+        );
+        return storage;
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.post<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/rooms/:roomId/attachments-preview",
+    async (request, reply) => {
+      if (!authorize(request, reply, "owner", true)) return reply;
+      if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const body = roomAttachmentPreviewRequestSchema.safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        return rooms.storage.previewAttachments(request.params.roomId, body.data.days);
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
+  app.post<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/rooms/:roomId/attachments-prune",
+    async (request, reply) => {
+      const caller = authorize(request, reply, "owner", true);
+      if (!caller) return reply;
+      if (!rooms.storage) return reply.code(404).send({ error: "Unavailable" });
+      const body = roomAttachmentPruneRequestSchema.safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        const room = request.params.roomId;
+        const { storage, count } = rooms.storage.pruneAttachments(room, body.data);
+        audit(
+          request,
+          caller,
+          {
+            key: "im.audit.roomAttachmentsPruned",
+            params: {
+              room,
+              age: { key: "im.audit.days", params: { days: body.data.days } },
+              count,
+            },
+          },
+          true,
+        );
+        return storage;
       } catch (error) {
         return fail(reply, error);
       }

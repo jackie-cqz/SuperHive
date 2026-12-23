@@ -6,6 +6,67 @@
   background: var(--bg-subtle);
 }
 
+/* 额度和操作在缩略图外始终可见。大量失败附件在队列里滚动，不挤走输入框。 */
+.attachment-quota-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 14px 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.attachment-quota-notice > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+  min-width: 0;
+}
+
+.attachment-quota-notice strong {
+  color: var(--warning);
+}
+
+.attachment-quota-notice span,
+.message-attachments-cleared {
+  color: var(--text-secondary);
+}
+
+.attachment-quota-notice + .composer-attachments {
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 68px;
+  max-height: 132px;
+}
+
+@media (max-height: 650px) {
+  .attachment-quota-notice + .composer-attachments {
+    max-height: 68px;
+  }
+}
+
+.attachment-quota-notice + .composer-attachments .composer-attachment.image {
+  flex-shrink: 0;
+}
+
+/* 窄屏优先保留完整的预览、展开和发送操作，不让快捷键提示挤住按钮。 */
+@media (max-width: 420px) {
+  .attachment-quota-notice ~ .composer-footer {
+    gap: 4px;
+  }
+
+  .attachment-quota-notice ~ .composer-footer > .composer-hint {
+    display: none;
+  }
+
+  .attachment-quota-notice ~ .composer-footer .composer-actions {
+    margin-left: auto;
+  }
+}
+
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;

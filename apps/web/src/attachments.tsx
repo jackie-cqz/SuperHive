@@ -42,7 +42,9 @@ export const MAX_MESSAGE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  // 剩几 KB 就满时，避免显示成「1024.0 MB / 1.0 GB」。
+  const mb = (bytes / 1024 / 1024).toFixed(1);
+  if (Number(mb) < 1024) return `${mb} MB`;
   // 房间附件、数据目录的用量会到 GB
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
@@ -58,6 +60,8 @@ export type QueuedAttachment = {
   progress: number;
   attachment?: UploadedAttachment;
   error?: string;
+  /** 只识别服务端房间超额错误；旧服务端可能没给用量。 */
+  quota?: { used?: number; limit?: number; updated?: boolean };
   /** 本地图片预览（object URL），不经服务器 */
   previewUrl?: string;
 };
@@ -70,16 +74,23 @@ export function nameForPastedFile(file: File, index: number): string {
   return t("粘贴图片-{0}{1}.{2}", { 0: stamp, 1: index ? `-${index + 1}` : "", 2: ext });
 }
 
-function uploadError(status: number, body: string): string {
+function uploadError(status: number, body: string): Pick<QueuedAttachment, "error" | "quota"> {
   try {
-    const message = serverError(JSON.parse(body));
-    if (message) return message;
+    const response = JSON.parse(body);
+    if (response?.code === "ROOM_ATTACHMENT_QUOTA") {
+      const { attachmentBytes: used, attachmentQuotaBytes: limit } = response;
+      const valid =
+        Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit >= 0;
+      return { error: t("房间附件空间不足"), quota: valid ? { used, limit } : {} };
+    }
+    const message = serverError(response);
+    if (message) return { error: message };
   } catch {
     // 非 JSON 响应按状态码说明
   }
-  if (status === 413) return t("文件太大或空间已满");
-  if (status === 401 || status === 403) return t("没有上传权限");
-  return t("上传失败（{0}）", { 0: status || t("网络错误") });
+  if (status === 413) return { error: t("文件太大或空间已满") };
+  if (status === 401 || status === 403) return { error: t("没有上传权限") };
+  return { error: t("上传失败（{0}）", { 0: status || t("网络错误") }) };
 }
 
 /**
@@ -130,7 +141,7 @@ export function useAttachmentQueue(options: {
         } else {
           patch(localId, {
             status: "error",
-            error: uploadError(request.status, request.responseText),
+            ...uploadError(request.status, request.responseText),
           });
         }
       };
@@ -210,12 +221,26 @@ export function useAttachmentQueue(options: {
   const retry = useCallback(
     (localId: string) => {
       const item = itemsRef.current.find((entry) => entry.localId === localId);
-      if (!item || item.status !== "error") return;
-      patch(localId, { status: "uploading", progress: 0, error: undefined });
+      if (!item || item.status !== "error" || requests.current.has(localId)) return;
+      patch(localId, { status: "uploading", progress: 0, error: undefined, quota: undefined });
       start(localId, item.file, item.name);
     },
     [patch, start],
   );
+
+  const updateQuota = useCallback((used: number, limit: number) => {
+    setItems((current) =>
+      current.map((item) =>
+        item.quota
+          ? {
+              ...item,
+              quota: { used, limit, updated: true },
+              error: used + item.size <= limit ? t("请重试上传") : t("房间附件空间不足"),
+            }
+          : item,
+      ),
+    );
+  }, []);
 
   /** 发出后清空队列；预览留给已发出的消息无用，一并释放 */
   const clear = useCallback(() => {
@@ -275,6 +300,7 @@ export function useAttachmentQueue(options: {
     add,
     remove,
     retry,
+    updateQuota,
     clear,
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "error"),

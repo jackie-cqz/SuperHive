@@ -1297,6 +1297,81 @@
   margin-left: auto;
 }
 
+.room-storage-attachments,
+.attachment-storage-usage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.attachment-storage-usage {
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 从房间设置打开时，管理窗口要盖在设置之上。 */
+.app-dialog-layer:has(> .attachment-storage-dialog) {
+  z-index: 85;
+}
+
+@media (max-width: 720px) {
+  .app-dialog.attachment-storage-dialog {
+    align-self: end;
+    height: auto;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+  }
+}
+
+.attachment-storage-dialog .app-dialog-header h2 {
+  overflow-wrap: anywhere;
+}
+
+.attachment-storage,
+.attachment-storage section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.attachment-storage section {
+  margin-top: 8px;
+}
+
+.attachment-storage section + section {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.attachment-storage section > .btn {
+  justify-self: start;
+}
+
+.attachment-storage small,
+.attachment-storage-usage span {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.attachment-storage [role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.attachment-storage-meter {
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--bg-muted);
+}
+
+.attachment-storage-meter > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
 .room-field small.room-storage-done {
   color: var(--success);
 }

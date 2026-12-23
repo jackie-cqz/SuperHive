@@ -10,6 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AttachmentQuotaNotice } from "./attachment-storage";
 import { utils, write } from "xlsx";
 import {
   AttachmentLocalOpenContext,
@@ -96,6 +97,63 @@ describe("附件上传队列", () => {
     act(() => second.respond(201, { id: "att-1", name: "a.txt", kind: "text" }));
     expect(result.current.readyIds).toEqual(["att-1"]);
     expect(result.current.failed).toBe(false);
+  });
+
+  it("房间超额只提示一次，访客联系房主，原图留在原会话重试；别的 413 不误报", () => {
+    FakeXhr.instances = [];
+    vi.stubGlobal("XMLHttpRequest", FakeXhr);
+    vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:original" }));
+    const { result, rerender } = renderHook(
+      (sessionId: string) =>
+        useAttachmentQueue({ base: "", token: "test", roomId: "general", sessionId }),
+      { initialProps: "one" },
+    );
+    const file = new File(["original"], "a.png", { type: "image/png" });
+    act(() => {
+      result.current.add([file, file, file]);
+    });
+    act(() => {
+      FakeXhr.instances[0]!.respond(413, {
+        code: "ROOM_ATTACHMENT_QUOTA",
+        attachmentBytes: 1023,
+        attachmentQuotaBytes: 1024,
+      });
+      FakeXhr.instances[1]!.respond(413, { code: "ROOM_ATTACHMENT_QUOTA" });
+      FakeXhr.instances[2]!.respond(413, { code: "PENDING_ATTACHMENT_QUOTA", error: "待发超额" });
+    });
+    expect(result.current.items[2]?.quota).toBeUndefined();
+    const notice = () => (
+      <AttachmentQuotaNotice
+        roomId="general"
+        local={undefined}
+        items={result.current.items}
+        updateQuota={result.current.updateQuota}
+      />
+    );
+    const view = render(notice());
+    expect(screen.getByRole("alert").textContent).toContain("已用 1023 B / 1.0 KB");
+    expect(screen.getByText(/请联系房主/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "管理空间" })).toBeNull();
+    rerender("other");
+    view.rerender(notice());
+    expect(screen.queryByRole("alert")).toBeNull();
+    rerender("one");
+    act(() => result.current.updateQuota(0, 2048));
+    view.rerender(notice());
+    expect(screen.getByText("空间已更新，请重试上传")).toBeTruthy();
+    const first = result.current.items[0]!;
+    expect(first.file).toBe(file);
+    act(() => {
+      result.current.retry(first.localId);
+      result.current.retry(first.localId);
+    });
+    expect(FakeXhr.instances).toHaveLength(4);
+    const request = FakeXhr.instances[3]!;
+    expect((request.body?.get("file") as File).size).toBe(file.size);
+    act(() => request.respond(201, { id: "new" }));
+    expect(result.current.items[0]?.quota).toBeUndefined();
+    expect(result.current.items[0]?.previewUrl).toBe("blob:original");
+    expect(result.current.readyIds).toEqual(["new"]);
   });
 
   it("没发出去的消息放回输入框：已上传的附件原样放回，不重新上传、不重复", () => {
@@ -204,6 +262,7 @@ describe("待发附件", () => {
     );
     expect(formatBytes(1536)).toBe("1.5 KB");
     expect(formatBytes(3 * 1024 * 1024)).toBe("3.0 MB");
+    expect(formatBytes(1024 * 1024 * 1024 - 3790)).toBe("1.0 GB");
     expect(formatBytes(1024 * 1024 * 1024)).toBe("1.0 GB");
   });
 });

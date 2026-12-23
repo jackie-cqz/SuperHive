@@ -722,6 +722,33 @@ describe("single connection room navigation", () => {
     expect(result.current.room.messages[0]?.deletedAt).toBe(deleted.deletedAt);
   });
 
+  it("只更新本房间已加载消息的附件，保留正文，迟到的消息不能放回附件", () => {
+    const original = {
+      ...message("general", 1),
+      attachments: [
+        {
+          id: "00000000-0000-4000-8000-000000000000",
+          name: "a.png",
+          mime: "image/png",
+          size: 50,
+          kind: "image" as const,
+          sha256: "a".repeat(64),
+        },
+      ],
+    };
+    const { result, socket } = start([], [original, message("general", 2)]);
+    act(() => socket.receive({ type: "attachments.pruned", roomId: "other", seqs: [1] }));
+    expect(result.current.room.messages[0]?.attachments).toEqual(original.attachments);
+    act(() => socket.receive({ type: "attachments.pruned", roomId: "general", seqs: [1, 99] }));
+    act(() => socket.receive({ type: "message.updated", message: original }));
+    expect(result.current.room.messages).toHaveLength(2);
+    expect(result.current.room.messages[0]).toMatchObject({
+      content: original.content,
+      attachmentsCleared: true,
+    });
+    expect(result.current.room.messages[0]?.attachments).toBeUndefined();
+  });
+
   it("applies message.updated (a withdrawn question) only to messages already loaded", () => {
     const { result, socket } = start();
     act(() => socket.receive(snapshot("general", [message("general", 1), message("general", 2)])));

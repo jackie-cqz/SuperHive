@@ -1169,8 +1169,16 @@ export const serverTexts = {
     en: "You're uploading too often. Try again in a moment.",
   },
   "error.attachment.roomQuota": {
-    zh: "这个房间的附件空间已满，请撤回不需要的附件。",
-    en: "This room's attachment storage is full. Unsend attachments you no longer need.",
+    zh: "房间附件空间不足，房主可在房间设置里提高上限或清理旧附件。",
+    en: "Not enough attachment space. The owner can raise the limit or clear older attachments in room settings.",
+  },
+  "error.attachment.belowUsage": {
+    zh: "上限不能低于当前用量，请先清理旧附件或提高上限。",
+    en: "The limit is below current usage. Clear older attachments or raise the limit.",
+  },
+  "error.attachment.previewChanged": {
+    zh: "可清理的附件已变化，请重新预览。",
+    en: "The attachments have changed. Review the updated preview before clearing.",
   },
   "error.attachment.sentElsewhere": {
     zh: "附件已随另一条消息发出，请重新上传。",

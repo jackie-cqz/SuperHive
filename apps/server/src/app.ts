@@ -2131,7 +2131,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
     pruneDeliveries: (before, limit) => imStore.pruneDeliveries(before, limit),
     onPruned: broadcastPruned,
-    attachmentQuotaBytes: attachments.roomQuotaBytes,
     log: app.log,
     now: clock,
   });
@@ -2154,13 +2153,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
   /** 删了一批旧消息：正在看这个房间的网页从已载入的消息里去掉。Agent 不用管（只往后读） */
   function broadcastPruned(roomId: string, outcome: PruneOutcome): void {
-    const deliver = sender({
+    broadcastRoomReaders(roomId, {
       type: "messages.pruned",
       roomId,
       seqs: outcome.removedSeqs,
       ...(outcome.notice ? { notice: outcome.notice } : {}),
       firstSeq: outcome.firstSeq,
     });
+  }
+  function broadcastRoomReaders(roomId: string, event: ServerEvent): void {
+    const deliver = sender(event);
     for (const connection of connections) {
       const participant = connection.participant;
       if (participant?.roomId === roomId && participant.type === "human")
@@ -2799,6 +2801,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     roomDeletePreview,
     storage: {
       room: roomStorage,
+      setAttachmentQuota: (roomId, quotaBytes) => {
+        attachments.setRoomQuota(roomId, quotaBytes);
+        return roomStorage(roomId);
+      },
+      previewAttachments: (roomId, days) => roomPruner.previewAttachments(roomId, days),
+      pruneAttachments: (roomId, input) => {
+        const { seqs, count } = roomPruner.pruneAttachments(roomId, input);
+        if (seqs.length) broadcastRoomReaders(roomId, { type: "attachments.pruned", roomId, seqs });
+        return { count, storage: roomStorage(roomId) };
+      },
       setRetention: (roomId, retention) => {
         roomStorage(roomId);
         return roomRetention.setRetention(roomId, retention);
@@ -7347,7 +7359,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    */
   function recallMessage(actor: Participant, messageId: string, stop: boolean): ChatMessage {
     const message = database.deleteMessage(actor, messageId);
-    attachments.revokeForMessage(message.id);
+    attachments.revokeForMessages(actor.roomId, [message.id]);
     broadcast(actor.roomId, { type: "message.deleted", message });
     for (const invocation of database.invocationsForMessage(message.id)) {
       broadcastAll({ type: "invocation.updated", invocation });
@@ -10356,9 +10368,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     try {
       attachments.checkRate(uploader);
-      // 先按声明的长度预检配额，明知超限就不必把文件收下来
+      // Content-Length 还包括 multipart 边界、文件名和字段头。给封装留余量，临界值以实际文件大小为准。
       const declared = Number(request.headers["content-length"] ?? 0);
-      attachments.checkQuota(roomId, uploader, Number.isFinite(declared) ? declared : 0);
+      attachments.checkQuota(
+        roomId,
+        uploader,
+        Number.isFinite(declared) ? Math.max(0, declared - 64 * 1024) : 0,
+      );
       const file = await request.file();
       if (!file) {
         return reply.code(400).send({
@@ -10388,6 +10404,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       // 客户端中途取消：连接已断开，不再回复
       if (request.raw.socket?.destroyed) return reply.hijack();
+      if (error instanceof HiveError && error.code === "ROOM_ATTACHMENT_QUOTA") {
+        return reply.code(413).send({
+          ...hiveErrorBody(error),
+          attachmentBytes: attachments.roomStats(roomId).bytes,
+          attachmentQuotaBytes: attachments.roomQuota(roomId),
+        });
+      }
       return attachmentError(reply, error);
     }
   }

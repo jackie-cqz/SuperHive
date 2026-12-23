@@ -503,6 +503,8 @@ export const chatMessageSchema = z.object({
   via: messageViaSchema.optional(),
   /** 随消息发出的附件；撤回后清空 */
   attachments: z.array(attachmentSchema).max(LIMITS.maxAttachmentsPerMessage).optional(),
+  /** 房主清理了此消息的旧附件，保留消息本身（包括只发了图片的消息）。 */
+  attachmentsCleared: z.literal(true).optional(),
   /** 引用的原消息；撤回后清空 */
   quote: messageQuoteSchema.optional(),
   /**
@@ -1154,6 +1156,37 @@ export const updateRoomRetentionRequestSchema = z.union([
   z.object({ reset: z.literal(true) }).strict(),
 ]);
 
+/** 单房间附件上限，按整 MB 设置；null 恢复服务器默认值。 */
+export const roomAttachmentQuotaRequestSchema = z
+  .object({
+    quotaBytes: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .multipleOf(1024 * 1024)
+      .nullable(),
+  })
+  .strict();
+
+/** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
+export const roomAttachmentPreviewRequestSchema = z
+  .object({
+    days: z.union([z.literal(7), z.literal(30), z.literal(90)]),
+  })
+  .strict();
+export const roomAttachmentPruneRequestSchema = roomAttachmentPreviewRequestSchema.extend({
+  before: z.string().datetime(),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type RoomAttachmentPruneRequest = z.infer<typeof roomAttachmentPruneRequestSchema>;
+export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema.extend({
+  attachments: z.number().int().nonnegative(),
+  attachmentBytes: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+export type RoomAttachmentPreview = z.infer<typeof roomAttachmentPreviewSchema>;
+
 /** 手动删除前的预览和删除：删 days 天前的、范围同保留设置 */
 export const roomPruneRequestSchema = z
   .object({
@@ -1202,6 +1235,7 @@ export const roomStorageSchema = z.object({
   attachmentBytes: z.number().int().nonnegative(),
   /** 附件上限（满了以后图片存不下） */
   attachmentQuotaBytes: z.number().int().nonnegative(),
+  defaultAttachmentQuotaBytes: z.number().int().nonnegative().optional(),
   oldestAt: z.string().datetime().optional(),
   /** 最近一次自动删除 */
   lastRun: z
@@ -1577,6 +1611,12 @@ export const messagesPrunedEventSchema = z.object({
   seqs: z.array(z.number().int().positive()),
   notice: chatMessageSchema.optional(),
   firstSeq: z.number().int().nonnegative(),
+});
+/** 只清了附件。原消息、序号、正文与其余元数据都在。 */
+export const attachmentsPrunedEventSchema = z.object({
+  type: z.literal("attachments.pruned"),
+  roomId: z.string().min(1).max(64),
+  seqs: z.array(z.number().int().positive()),
 });
 export const agentMentionedEventSchema = z.object({
   type: z.literal("agent.mentioned"),
@@ -2005,6 +2045,7 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   messageUpdatedEventSchema,
   roomClearedEventSchema,
   messagesPrunedEventSchema,
+  attachmentsPrunedEventSchema,
   agentMentionedEventSchema,
   agentCancelEventSchema,
   agentShutdownEventSchema,

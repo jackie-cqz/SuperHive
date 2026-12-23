@@ -99,6 +99,7 @@ export type ChatMessage = {
     "topic" | "delegation" | "receipt" | "question" | "schedule" | "progress" | "notice" | "mail";
   /** 随消息发出的附件元数据；内容需经 hive_attachment_read 或附件接口读取 */
   attachments?: Attachment[];
+  attachmentsCleared?: true;
   /** 服务端代发消息的结构化正文（键见 protocol 的 server-text.ts），比如 roomPost.forwarded */
   text?: { key: string; params?: Record<string, unknown> };
   gitHandoff?: GitHandoff;
@@ -393,6 +394,7 @@ export type ServerEvent =
   | { type: "message.deleted"; message: ChatMessage }
   /** 已发出消息的元数据变了（提问被收回）；Bridge 每轮都重新拉消息，用不着它 */
   | { type: "message.updated"; message: ChatMessage }
+  | { type: "attachments.pruned"; roomId: string; seqs: number[] }
   | {
       type: "agent.mentioned";
       message: ChatMessage;

@@ -477,6 +477,18 @@ export function useRoomConnection({
           setPendingNewMessages(0);
           setRecallCandidateId(undefined);
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
+        } else if (event.type === "attachments.pruned") {
+          if (event.roomId !== currentRoomId) return;
+          const cleared = new Set(event.seqs);
+          setMessages((current) =>
+            current.map((message) => {
+              if (!message.attachments?.length || !cleared.has(message.seq)) return message;
+              const next = { ...message, attachmentsCleared: true as const };
+              delete next.attachments;
+              return next;
+            }),
+          );
+          setArtifactsEpoch((current) => current + 1);
         } else if (event.type === "messages.pruned") {
           // 按保留设置或房主手动删了一批旧消息：从已载入的里去掉；删掉的地方那行提示只在那一段已经载入时放进来，
           // 没载入的放进来会在中间留出断档（同 message.updated），往上翻到那里时自然拿到

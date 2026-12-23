@@ -15,6 +15,7 @@ import {
 } from "@superhive/protocol";
 import { buildApp, type BuildAppOptions } from "./app.js";
 import { Peer } from "./test-peer.js";
+import type { HiveDatabase } from "./database.js";
 
 const OWNER = { Authorization: "Bearer test-token" };
 const errorCode = (event: ServerEvent) => (event.type === "error" ? event.code : undefined);
@@ -402,6 +403,147 @@ describe("附件", () => {
     advance(11 * 60_000);
     sweep();
     expect(existsSync(blob) ? readdirSync(blob) : []).toHaveLength(0);
+  });
+
+  it("只有房主可调整本房间额度，按文件实际大小计算，扩容后原图能重传", async () => {
+    const { app, upload, download, guest } = await start({ roomAttachmentQuotaBytes: PNG.length });
+    const other = await guest("visitor", "other");
+    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const url = "/api/local/rooms/general/attachment-quota";
+    const mb = 1024 * 1024;
+    const change = (quotaBytes: number | null) =>
+      app.inject({ method: "PUT", url, headers, payload: { quotaBytes } });
+    for (const path of ["attachment-quota", "attachments-preview", "attachments-prune"]) {
+      const res = await app.inject({
+        method: path === "attachment-quota" ? "PUT" : "POST",
+        url: "/api/local/rooms/other/" + path,
+        headers: other.headers,
+        payload: { days: 7 },
+      });
+      expect([401, 403]).toContain(res.statusCode);
+    }
+    for (const bytes of [0, -mb, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await change(bytes)).statusCode).toBe(400);
+    }
+    expect((await upload("a.png", PNG)).status).toBe(201);
+    expect((await upload("b.png", PNG)).body).toMatchObject({
+      code: "ROOM_ATTACHMENT_QUOTA",
+      attachmentQuotaBytes: PNG.length,
+      attachmentBytes: PNG.length,
+    });
+    expect((await change(mb)).json()).toMatchObject({
+      attachmentQuotaBytes: mb,
+      defaultAttachmentQuotaBytes: PNG.length,
+    });
+    expect(
+      (await upload("other.txt", "x".repeat(PNG.length + 1), other.headers, "other")).status,
+    ).toBe(413);
+    expect((await change(null)).json().attachmentQuotaBytes).toBe(PNG.length);
+    await change(mb);
+    const retry = await upload("b.png", PNG);
+    expect(retry.status).toBe(201);
+    expect(Buffer.from(await (await download(retry.body.id)).arrayBuffer())).toEqual(PNG);
+    expect((await change(null)).statusCode).toBe(409);
+    expect(
+      (await app.inject({ method: "GET", url: "/api/local/rooms/general/storage", headers })).json()
+        .attachmentQuotaBytes,
+    ).toBe(mb);
+  });
+
+  it("只清预览过的旧附件，保留正文、其它元数据、待发、共享文件和其他房间", async () => {
+    const { app, upload, join, sendMessage, download, guest, advance } = await start({
+      roomRetention: false,
+    });
+    const owner = await join("rd", "human");
+    const other = await guest("visitor", "other");
+    const shared = await upload("shared.png", PNG, other.headers, "other");
+    const session = (await app.inject({ method: "GET", url: "/api/local/session" })).json();
+    const headers = { "x-hive-owner": session.owner.ownerToken };
+    const db = (app as unknown as { hiveDatabase: HiveDatabase }).hiveDatabase;
+    const sql = db.connection();
+    const sent = async (age: number, content: string) => {
+      const file = await upload("image.png", PNG);
+      const message = created(
+        await sendMessage(owner, {
+          clientMessageId: file.body.id,
+          content,
+          attachmentIds: [file.body.id],
+        }),
+      );
+      sql
+        .prepare(
+          "UPDATE messages SET created_at = ?, meta = json_set(meta, '$.extra', 42) WHERE id = ?",
+        )
+        .run(new Date(Date.now() - age * 86400000).toISOString(), message.id);
+      return { fileId: file.body.id as string, message };
+    };
+    const oldest = await sent(100, "");
+    const old = await sent(40, "保留正文");
+    const recent = await sent(10, "本次不删");
+    const fresh = await sent(1, "新消息");
+    const pending = await upload("pending.png", PNG);
+    const preview = (days: number) =>
+      app.inject({
+        method: "POST",
+        headers,
+        url: "/api/local/rooms/general/attachments-preview",
+        payload: { days },
+      });
+    const prune = (payload: object, room = "general") =>
+      app.inject({
+        method: "POST",
+        headers,
+        url: `/api/local/rooms/${room}/attachments-prune`,
+        payload,
+      });
+    expect((await preview(1)).statusCode).toBe(400);
+    expect((await preview(7)).json().attachments).toBe(3);
+    expect((await preview(90)).json().attachments).toBe(1);
+    const { days, before, revision, attachments, attachmentBytes } = (await preview(30)).json();
+    expect([attachments, attachmentBytes]).toEqual([2, PNG.length * 2]);
+    const request = { days, before, revision };
+    expect((await prune({ days })).statusCode).toBe(400);
+    expect((await prune({ ...request, days: 7 })).statusCode).toBe(409);
+    expect((await prune({ ...request, before: "2099-01-01T00:00:00.000Z" })).statusCode).toBe(409);
+    expect((await prune(request, "other")).statusCode).toBe(409);
+    expect((await download(old.fileId)).status).toBe(200);
+    const result = await prune(request);
+    expect(result.json()).toMatchObject({
+      attachmentBytes: 3 * PNG.length,
+      attachments: 3,
+      retention: { days: 30 },
+    });
+    expect(await owner.next((e) => e.type === "attachments.pruned")).toMatchObject({
+      roomId: "general",
+      seqs: [oldest.message.seq, old.message.seq],
+    });
+    expect((await prune(request)).statusCode).toBe(409);
+    for (const { fileId, message } of [oldest, old]) {
+      expect(db.getMessage(message.id)).toMatchObject({
+        seq: message.seq,
+        content: message.content,
+        attachmentsCleared: true,
+      });
+      expect(db.getMessage(message.id)?.attachments).toBeUndefined();
+      expect(
+        sql
+          .prepare("SELECT json_extract(meta, '$.extra') FROM messages WHERE id=?")
+          .pluck()
+          .get(message.id),
+      ).toBe(42);
+      expect((await download(fileId)).status).toBe(410);
+    }
+    expect((await download(pending.body.id)).status).toBe(200);
+    advance(11 * 60_000);
+    const store = (
+      app as unknown as { attachmentStore: import("./attachment-store.js").AttachmentStore }
+    ).attachmentStore;
+    store.sweep();
+    expect(store.listSent("general").map((a) => a.id)).toEqual([fresh.fileId, recent.fileId]);
+    expect((await download(old.fileId)).status).toBe(404);
+    expect((await download(fresh.fileId)).status).toBe(200);
+    expect((await download(shared.body.id, other.headers)).status).toBe(200);
   });
 
   it("超出房间配额与单文件上限时拒绝", async () => {

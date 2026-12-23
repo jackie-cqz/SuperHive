@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import path from "node:path";
 import {
@@ -11,6 +11,8 @@ import {
   type ChatMessage,
   type DataUsage,
   type Participant,
+  type RoomAttachmentPreview,
+  type RoomAttachmentPruneRequest,
   type RoomPrunePreview,
   type RoomPruneResult,
   type RoomRetention,
@@ -240,6 +242,81 @@ export class RoomPruner {
     return { before: request.before, messages, attachments, attachmentBytes, textBytes, skipped };
   }
 
+  /** 只清附件按发送时间算，包含子会话。保留未完任务等还在用的引用；不碰待发、撤回及别的房间。 */
+  private attachmentPlan(roomId: string, days: RoomAttachmentPreview["days"], before: string) {
+    if (!this.deps.database.getRoom(roomId))
+      throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+    if (this.pruning(roomId))
+      throw new HiveError("ROOM_PRUNE_BUSY", serverText("error.room.pruneBusy"));
+    const traces = this.protectedTraces(roomId);
+    const protectedIds = this.protectedIds(roomId);
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.seq, m.trace_id, a.id AS attachment, a.size
+         FROM attachments a JOIN messages m ON m.id = a.message_id AND m.room_id = a.room_id
+        WHERE a.room_id = ? AND a.revoked_at IS NULL AND m.deleted_at IS NULL
+          AND m.created_at < ? AND json_valid(m.meta)
+        ORDER BY m.seq, a.id`,
+      )
+      .iterate(roomId, before) as Iterable<{
+      id: string;
+      seq: number;
+      trace_id: string;
+      attachment: string;
+      size: number;
+    }>;
+    const messages = new Map<string, number>();
+    const revision = createHash("sha256").update(JSON.stringify([roomId, days, before]));
+    let attachments = 0,
+      attachmentBytes = 0,
+      skipped = 0;
+    for (const row of rows) {
+      if (traces.has(row.trace_id) || protectedIds.has(row.id)) {
+        skipped++;
+        continue;
+      }
+      messages.set(row.id, row.seq);
+      revision.update(JSON.stringify([row.id, row.attachment, row.size]));
+      attachments++;
+      attachmentBytes += row.size;
+    }
+    const preview: RoomAttachmentPreview = {
+      days,
+      before,
+      attachments,
+      attachmentBytes,
+      skipped,
+      revision: revision.digest("hex"),
+    };
+    return { messages, preview };
+  }
+
+  previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview {
+    const before = retentionCutoff(days, (this.deps.now ?? Date.now)());
+    return this.attachmentPlan(roomId, days, before).preview;
+  }
+
+  /** 在同一事务里核对预览并移除引用。额度立即释放，共享文件仍由 AttachmentStore.sweep 按引用回收。 */
+  pruneAttachments(roomId: string, input: RoomAttachmentPruneRequest) {
+    return this.db.transaction(() => {
+      const cutoff = retentionCutoff(input.days, (this.deps.now ?? Date.now)());
+      const before = new Date(Math.min(Date.parse(input.before), Date.parse(cutoff))).toISOString();
+      const { messages, preview } = this.attachmentPlan(roomId, input.days, before);
+      if (input.revision !== preview.revision || input.before !== before)
+        throw new HiveError(
+          "ATTACHMENT_PREVIEW_CHANGED",
+          serverText("error.attachment.previewChanged"),
+        );
+      const clear = this.db.prepare(
+        `UPDATE messages SET meta = json_set(json_remove(meta, '$.attachments'), '$.attachmentsCleared', json('true'))
+         WHERE room_id = ? AND id = ?`,
+      );
+      this.deps.attachments.revokeForMessages(roomId, messages.keys());
+      for (const id of messages.keys()) clear.run(roomId, id);
+      return { seqs: [...messages.values()], count: preview.attachments };
+    })();
+  }
+
   /** 删：排在前面的删完再开始；结果里带上要广播的 seq 和提示 */
   prune(request: PruneRequest): Promise<PruneOutcome> {
     const run = this.queue.then(() => this.run(request));
@@ -407,8 +484,7 @@ export class RoomPruner {
       .all(request.roomId, after, keepFrom, topicSeq, request.before, limit) as Candidate[];
     if (!rows.length) return undefined;
     const traces = this.protectedTraces(request.roomId);
-    const ids = this.linkedIds(request.roomId);
-    for (const id of this.deps.protectedMessageIds?.(request.roomId) ?? []) ids.add(id);
+    const ids = this.protectedIds(request.roomId);
     const kept = rows.filter(
       (row) => !sessionTopics.has(row.seq) && !traces.has(row.trace_id) && !ids.has(row.id),
     );
@@ -425,6 +501,13 @@ export class RoomPruner {
       .pluck()
       .get(roomId, RETENTION_KEEP_RECENT - 1) as number | undefined;
     return recent ?? 0;
+  }
+
+  /** 还有东西指着的单条消息，加上内存里挂着的权限申请 */
+  private protectedIds(roomId: string): Set<string> {
+    const ids = this.linkedIds(roomId);
+    for (const id of this.deps.protectedMessageIds?.(roomId) ?? []) ids.add(id);
+    return ids;
   }
 
   /**
@@ -642,8 +725,6 @@ export type RoomRetentionServiceDeps = {
   pruneDeliveries?: (before: string, limit: number) => number;
   /** 删完一个房间：通知正在看它的网页 */
   onPruned: (roomId: string, outcome: PruneOutcome) => void;
-  /** 房间附件上限（显示用） */
-  attachmentQuotaBytes: number;
   log: Log;
   now?: () => number;
   pause?: () => Promise<void>;
@@ -770,7 +851,8 @@ export class RoomRetentionService {
       textBytes: counts.bytes,
       attachments: files.count,
       attachmentBytes: files.bytes,
-      attachmentQuotaBytes: this.deps.attachmentQuotaBytes,
+      attachmentQuotaBytes: this.deps.attachments.roomQuota(roomId),
+      defaultAttachmentQuotaBytes: this.deps.attachments.roomQuotaBytes,
       ...(counts.oldest ? { oldestAt: new Date(counts.oldest).toISOString() } : {}),
       ...(lastRun ? { lastRun } : {}),
       ...(hold?.kind === "until" ? { startsAt: new Date(hold.from).toISOString() } : {}),

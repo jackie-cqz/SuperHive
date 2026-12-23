@@ -1792,6 +1792,9 @@ function MessageItem({
             </div>
           )
         )}
+        {!message.deletedAt && message.attachmentsCleared && (
+          <small className="message-attachments-cleared">{t("附件已清理")}</small>
+        )}
         {!message.deletedAt && message.attachments?.length ? (
           <MessageAttachments
             attachments={message.attachments}

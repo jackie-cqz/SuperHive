@@ -14,6 +14,7 @@ import { Select } from "./select";
 import { Input } from "./input";
 import { Tooltip } from "./tooltip";
 import { confirmAction } from "./confirm-dialog";
+import { AttachmentStorageButton } from "./attachment-storage";
 import { formatBytes } from "./attachments";
 import { dayLabel } from "./message-time";
 import type { LocalAgentsState } from "./local-agents";
@@ -188,11 +189,21 @@ export function RoomStorageSection({
               ? t("，最早一条 {0}", { 0: dayLabel(storage.oldestAt, { now: new Date() }) })
               : ""}
           </small>
-          {nearlyFull && (
-            <small className="room-field-warning">
-              {t("附件快满了：满了以后新图片存不下（文字照样进来），删掉旧消息能腾出空间。")}
-            </small>
-          )}
+          <div className="room-storage-attachments">
+            {nearlyFull && (
+              <small className="room-field-warning">
+                {storage.attachmentBytes >= storage.attachmentQuotaBytes
+                  ? t("房间附件空间不足")
+                  : t("附件快满了")}
+              </small>
+            )}
+            <AttachmentStorageButton
+              key={roomId}
+              local={local}
+              roomId={roomId}
+              onChange={setStorage}
+            />
+          </div>
           <small>
             {t(
               "存在这台电脑上。每天删一次超过期限的；等回答的提问、没做完的任务和最近 {0} 条不删。",

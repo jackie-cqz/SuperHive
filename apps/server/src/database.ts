@@ -577,6 +577,7 @@ function parseMessageMeta(
   | "approval"
   | "via"
   | "attachments"
+  | "attachmentsCleared"
   | "text"
   | "gitHandoff"
   | "todoHandoff"
@@ -592,6 +593,7 @@ function parseMessageMeta(
       approval?: unknown;
       via?: unknown;
       attachments?: unknown;
+      attachmentsCleared?: unknown;
       text?: unknown;
       gitHandoff?: unknown;
       todoHandoff?: unknown;
@@ -617,6 +619,7 @@ function parseMessageMeta(
       ...(withdrawn.success ? { withdrawn: withdrawn.data } : {}),
       ...(via.success ? { via: via.data } : {}),
       ...(attachments.success ? { attachments: attachments.data } : {}),
+      ...(value.attachmentsCleared === true ? { attachmentsCleared: true } : {}),
       ...(text.success ? { text: text.data } : {}),
       ...(gitHandoff.success ? { gitHandoff: gitHandoff.data } : {}),
       ...(todoHandoff.success ? { todoHandoff: todoHandoff.data } : {}),
@@ -1368,6 +1371,9 @@ export class HiveDatabase {
       this.db.exec(
         "ALTER TABLE rooms ADD COLUMN workspace_files_guests INTEGER NOT NULL DEFAULT 0",
       );
+    }
+    if (!roomColumns.some((column) => column.name === "attachment_quota_bytes")) {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN attachment_quota_bytes INTEGER");
     }
     if (!roomColumns.some((column) => column.name === "retention")) {
       // 消息保留（JSON：days、scope）；NULL 表示没手动改过，按默认值走（见 protocol 的 DEFAULT_ROOM_RETENTION）

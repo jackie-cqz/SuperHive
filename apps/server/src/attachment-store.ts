@@ -285,6 +285,28 @@ export class AttachmentStore {
     this.uploadsByUploader.set(uploader, recent);
   }
 
+  /** 未单独设置的房间始终跟随服务器默认值，删除房间时随房间记录清除。 */
+  roomQuota(roomId: string): number {
+    const quota = this.db
+      .prepare("SELECT attachment_quota_bytes FROM rooms WHERE id = ?")
+      .pluck()
+      .get(roomId) as number | null | undefined;
+    return quota ?? this.roomQuotaBytes;
+  }
+
+  setRoomQuota(roomId: string, bytes: number | null): void {
+    if ((bytes ?? this.roomQuotaBytes) < this.roomUsage(roomId)) {
+      throw new HiveError(
+        "ATTACHMENT_QUOTA_BELOW_USAGE",
+        serverText("error.attachment.belowUsage"),
+      );
+    }
+    const result = this.db
+      .prepare("UPDATE rooms SET attachment_quota_bytes = ? WHERE id = ?")
+      .run(bytes === this.roomQuotaBytes ? null : bytes, roomId);
+    if (!result.changes) throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
+  }
+
   private roomUsage(roomId: string): number {
     return (
       this.db
@@ -307,7 +329,7 @@ export class AttachmentStore {
 
   /** 按声明的大小预检配额，避免明知超限还把整个文件收下来；收完后按实际大小再检查一次 */
   checkQuota(roomId: string, uploader: string, size: number): void {
-    if (this.roomUsage(roomId) + size > this.roomQuotaBytes) {
+    if (this.roomUsage(roomId) + size > this.roomQuota(roomId)) {
       throw new HiveError("ROOM_ATTACHMENT_QUOTA", serverText("error.attachment.roomQuota"));
     }
     if (this.pendingUsage(uploader) + size > this.pendingQuotaBytes) {
@@ -505,11 +527,13 @@ export class AttachmentStore {
     }));
   }
 
-  /** 撤回消息：撤销它引用的附件；文件在没有其他引用后由 sweep 删除 */
-  revokeForMessage(messageId: string): void {
-    this.db
-      .prepare("UPDATE attachments SET revoked_at = ? WHERE message_id = ? AND revoked_at IS NULL")
-      .run(new Date(this.now()).toISOString(), messageId);
+  /** 撤回或清理附件时只撤销本房间的引用，文件在没有其他引用后由 sweep 删除。 */
+  revokeForMessages(roomId: string, messageIds: Iterable<string>): void {
+    const revoke = this.db.prepare(
+      "UPDATE attachments SET revoked_at = ? WHERE room_id = ? AND message_id = ? AND revoked_at IS NULL",
+    );
+    const now = new Date(this.now()).toISOString();
+    for (const id of messageIds) revoke.run(now, roomId, id);
   }
 
   /** 这个房间的附件引用有几条（删除房间前的预览） */

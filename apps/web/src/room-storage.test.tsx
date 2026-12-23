@@ -3,7 +3,13 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChatMessage, DataUsage, RoomPrunePreview, RoomStorage } from "@superhive/protocol";
+import type {
+  RoomAttachmentPreview,
+  ChatMessage,
+  DataUsage,
+  RoomPrunePreview,
+  RoomStorage,
+} from "@superhive/protocol";
 import { DataUsageSettingsGroup, RoomStorageSection } from "./room-storage";
 import { withoutRemoved } from "./use-room-connection";
 import type { LocalAgentsState } from "./local-agents";
@@ -21,6 +27,7 @@ const storage: RoomStorage = {
   attachments: 262,
   attachmentBytes: 900 * 1024 * 1024,
   attachmentQuotaBytes: 1024 * 1024 * 1024,
+  defaultAttachmentQuotaBytes: 1024 * 1024 * 1024,
   oldestAt: new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString(),
 };
 
@@ -31,6 +38,18 @@ const preview = (messages: number): RoomPrunePreview => ({
   attachmentBytes: 5 * 1024 * 1024,
   textBytes: 1024,
   skipped: 2,
+});
+
+const attachmentPreview = (
+  days: RoomAttachmentPreview["days"],
+  attachments: number,
+): RoomAttachmentPreview => ({
+  days,
+  attachments,
+  before: "2026-11-05T00:00:00.000Z",
+  revision: "a".repeat(64),
+  attachmentBytes: attachments * 1024,
+  skipped: 0,
 });
 
 function fakeLocal(overrides: Partial<LocalAgentsState> = {}) {
@@ -78,6 +97,100 @@ describe("房间设置里的「消息保留」", () => {
     expect(screen.getByText(/附件快满了/)).toBeTruthy();
     // 永久保留时「只删群里同步来的」没意义，不显示
     expect(screen.queryByRole("combobox", { name: "删哪些消息" })).toBeNull();
+  });
+
+  it("附件上限不能低于用量，可单独扩容、恢复默认并回焦", async () => {
+    const user = userEvent.setup();
+    const local = fakeLocal({
+      setAttachmentQuota: vi.fn(async (_room: string, bytes: number | null) => ({
+        ...storage,
+        attachmentQuotaBytes: bytes ?? storage.attachmentQuotaBytes,
+      })),
+      previewAttachments: vi.fn(async () => attachmentPreview(30, 0)),
+    });
+    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    const trigger = await screen.findByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    const input = await screen.findByRole("spinbutton", { name: "本房间上限" });
+    const save = screen.getByRole("button", { name: "保存上限" });
+    expect((screen.getByRole("button", { name: "清理附件…" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    await user.clear(input);
+    await user.type(input, "899");
+    expect(screen.getByRole("alert").textContent).toBe("不能低于当前用量");
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+    await user.clear(input);
+    await user.type(input, "2048");
+    await user.click(save);
+    expect(local.setAttachmentQuota).toHaveBeenCalledWith("zai", 2 * 1024 ** 3);
+    expect(await screen.findByText(/附件 900.0 MB \/ 2.0 GB/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /恢复默认上限/ }));
+    expect(local.setAttachmentQuota).toHaveBeenLastCalledWith("zai", null);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(local.setRoomRetention).not.toHaveBeenCalled();
+  });
+
+  it("忽略过期预览，取消不删除，确认只提交这批附件；预览失效会重算", async () => {
+    const user = userEvent.setup();
+    let resolve!: (result: RoomAttachmentPreview) => void;
+    const late = new Promise<RoomAttachmentPreview>((done) => {
+      resolve = done;
+    });
+    const local = fakeLocal({
+      previewAttachments: vi.fn(async (_room: string, days: RoomAttachmentPreview["days"]) =>
+        days === 30 ? late : attachmentPreview(days, 3),
+      ),
+      pruneAttachments: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("可清理的附件已变化，请重新预览。"))
+        .mockResolvedValueOnce({ ...storage, attachmentBytes: 0 }),
+    });
+    render(<RoomStorageSection local={local} roomId="zai" username="rd" />);
+    const trigger = await screen.findByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    const select = await screen.findByRole("combobox", { name: "清理范围" });
+    await user.click(select);
+    await user.click(await screen.findByRole("option", { name: "7 天以前" }));
+    resolve(attachmentPreview(30, 100));
+    expect(await screen.findByText(/3 个附件，可释放/)).toBeTruthy();
+    const clear = screen.getByRole("button", { name: "清理附件…" });
+    await user.click(clear);
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("清理 #zai 中 7 天前的附件？");
+    expect(dialog.textContent).toContain("所有消息正文保留");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(local.pruneAttachments).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(clear);
+    for (let i = 0; i < 2; i++) {
+      await user.pointer({
+        target: clear,
+        coords: { clientX: 190, clientY: 240 },
+        keys: "[MouseLeft]",
+      });
+      const confirm = await screen.findByRole("button", { name: "永久清理附件" });
+      // 连点打开位置不会误删。确认按钮位于另一处，按实际点击位置分开模拟。
+      await user.pointer({
+        target: confirm,
+        coords: { clientX: 160, clientY: 180 },
+        keys: "[MouseLeft]",
+      });
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      if (!i) {
+        expect(await screen.findByText(/请重新预览/)).toBeTruthy();
+        expect(local.previewAttachments).toHaveBeenCalledTimes(3);
+      }
+    }
+    const { days, before, revision } = attachmentPreview(7, 3);
+    expect(local.pruneAttachments).toHaveBeenLastCalledWith("zai", { days, before, revision });
+    expect(await screen.findByText(/已清理 3 个附件/)).toBeTruthy();
+    expect(local.pruneRoom).not.toHaveBeenCalled();
+    expect(local.setRoomRetention).not.toHaveBeenCalled();
+    await user.click(document.querySelector(".app-dialog-scrim")!);
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("改短了先说会删多少，确认后才保存；取消就不改", async () => {
