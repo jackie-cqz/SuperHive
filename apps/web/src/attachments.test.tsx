@@ -261,6 +261,7 @@ describe("待发附件", () => {
       "设计稿.jpg",
     );
     expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(1024 * 1024 - 4)).toBe("1.0 MB");
     expect(formatBytes(3 * 1024 * 1024)).toBe("3.0 MB");
     expect(formatBytes(1024 * 1024 * 1024 - 3790)).toBe("1.0 GB");
     expect(formatBytes(1024 * 1024 * 1024)).toBe("1.0 GB");

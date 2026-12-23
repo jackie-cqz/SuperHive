@@ -248,6 +248,7 @@ export type LocalAgentsState = {
   ): Promise<RoomDeleteResponse["deleted"]>;
   /** 房间占多大、按什么保留（房间设置里的「消息保留」）；只有房主可用 */
   roomStorage(roomId: string): Promise<RoomStorage>;
+  roomStorageUpdates: ReturnType<typeof createRoomStorageUpdates>;
   setAttachmentQuota(roomId: string, quotaBytes: number | null): Promise<RoomStorage>;
   previewAttachments(
     roomId: string,
@@ -595,6 +596,25 @@ async function readError(response: Response): Promise<LocalApiError> {
     typeof body.code === "string" ? body.code : undefined,
     body,
   );
+}
+
+/** 同一个登录会话中，房间设置和待发队列共享变更。写入完成时，发起操作的窗口可能已经关闭。 */
+export function createRoomStorageUpdates() {
+  const listeners = new Set<(storage: RoomStorage) => void>();
+  return {
+    subscribe(roomId: string, notify: (storage: RoomStorage) => void) {
+      const listener = (storage: RoomStorage) => {
+        if (storage.roomId === roomId) notify(storage);
+      };
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish(storage: RoomStorage) {
+      for (const listener of listeners) listener(storage);
+    },
+  };
 }
 
 /**
@@ -1008,6 +1028,7 @@ export function useLocalAgents(
     [request],
   );
 
+  const roomStorageUpdates = useMemo(createRoomStorageUpdates, [base, authToken]);
   const roomStorage = useCallback(
     async (roomId: string) => {
       const response = await request(`/api/local/rooms/${encodeURIComponent(roomId)}/storage`);
@@ -2077,6 +2098,7 @@ export function useLocalAgents(
     roomDeletePreview,
     deleteRoom,
     roomStorage,
+    roomStorageUpdates,
     setAttachmentQuota,
     previewAttachments,
     pruneAttachments,

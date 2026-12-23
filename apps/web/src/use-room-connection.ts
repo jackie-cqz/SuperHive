@@ -165,6 +165,8 @@ export function useRoomConnection({
   const {
     setParticipants,
     setMessages,
+    resetMessages,
+    clearAttachments,
     setFirstSeq,
     setPrunedThrough,
     setMessagesLoaded,
@@ -465,7 +467,7 @@ export function useRoomConnection({
             );
           }
           // 房主清空了房间：本地的消息和调用记录一并丢弃，只留清空后的话题分隔
-          setMessages([event.message]);
+          resetMessages([event.message]);
           if (handlesGlobal) {
             callbacksRef.current.onRoomCleared?.();
             void callbacksRef.current.refreshRooms().catch(() => undefined);
@@ -479,15 +481,7 @@ export function useRoomConnection({
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
         } else if (event.type === "attachments.pruned") {
           if (event.roomId !== currentRoomId) return;
-          const cleared = new Set(event.seqs);
-          setMessages((current) =>
-            current.map((message) => {
-              if (!message.attachments?.length || !cleared.has(message.seq)) return message;
-              const next = { ...message, attachmentsCleared: true as const };
-              delete next.attachments;
-              return next;
-            }),
-          );
+          clearAttachments(event.seqs);
           setArtifactsEpoch((current) => current + 1);
         } else if (event.type === "messages.pruned") {
           // 按保留设置或房主手动删了一批旧消息：从已载入的里去掉；删掉的地方那行提示只在那一段已经载入时放进来，

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   RETENTION_KEEP_RECENT,
   ROOM_PRUNE_MAX_DAYS,
@@ -6,7 +6,6 @@ import {
   type RoomPrunePreview,
   type RoomRetention,
   type RoomRetentionScope,
-  type RoomStorage,
 } from "@superhive/protocol";
 import { localized, t } from "./i18n";
 import { Button } from "./button";
@@ -14,7 +13,7 @@ import { Select } from "./select";
 import { Input } from "./input";
 import { Tooltip } from "./tooltip";
 import { confirmAction } from "./confirm-dialog";
-import { AttachmentStorageButton } from "./attachment-storage";
+import { AttachmentStorageButton, useRoomStorage } from "./attachment-storage";
 import { formatBytes } from "./attachments";
 import { dayLabel } from "./message-time";
 import type { LocalAgentsState } from "./local-agents";
@@ -70,24 +69,12 @@ export function RoomStorageSection({
   /** 手动删除时写进房间提示的名字（要是这个房间里的人） */
   username: string;
 }) {
-  const [storage, setStorage] = useState<RoomStorage>();
-  const [error, setError] = useState<string>();
+  const { storage, setStorage, error, setError, refresh } = useRoomStorage({ local, roomId });
   const [busy, setBusy] = useState(false);
   const [pruneOpen, setPruneOpen] = useState(false);
   const [done, setDone] = useState<string>();
   const pruneTriggerRef = useRef<HTMLButtonElement>(null);
-  const { roomStorage, setRoomRetention, roomPrunePreview } = local;
-
-  const refresh = useCallback(() => {
-    roomStorage(roomId).then(
-      (result) => {
-        setStorage(result);
-        setError(undefined);
-      },
-      (reason: unknown) => setError(errorText(reason)),
-    );
-  }, [roomStorage, roomId]);
-  useEffect(() => refresh(), [refresh]);
+  const { setRoomRetention, roomPrunePreview } = local;
 
   if (!storage && !error) return null;
   const disabled = busy || !local.ownerAccess;
@@ -197,12 +184,7 @@ export function RoomStorageSection({
                   : t("附件快满了")}
               </small>
             )}
-            <AttachmentStorageButton
-              key={roomId}
-              local={local}
-              roomId={roomId}
-              onChange={setStorage}
-            />
+            <AttachmentStorageButton key={roomId} local={local} roomId={roomId} />
           </div>
           <small>
             {t(

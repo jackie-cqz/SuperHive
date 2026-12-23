@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -11,8 +11,9 @@ import type {
   RoomStorage,
 } from "@superhive/protocol";
 import { DataUsageSettingsGroup, RoomStorageSection } from "./room-storage";
+import { AttachmentQuotaNotice, AttachmentStorageButton } from "./attachment-storage";
 import { withoutRemoved } from "./use-room-connection";
-import type { LocalAgentsState } from "./local-agents";
+import { createRoomStorageUpdates, type LocalAgentsState } from "./local-agents";
 
 const storage: RoomStorage = {
   roomId: "zai",
@@ -57,6 +58,7 @@ function fakeLocal(overrides: Partial<LocalAgentsState> = {}) {
     enabled: true,
     canManage: true,
     ownerAccess: true,
+    roomStorageUpdates: createRoomStorageUpdates(),
     roomStorage: vi.fn(async () => storage),
     setRoomRetention: vi.fn(
       async (_roomId: string, retention: RoomStorage["retention"] | null) => ({
@@ -133,13 +135,116 @@ describe("房间设置里的「消息保留」", () => {
     expect(local.setRoomRetention).not.toHaveBeenCalled();
   });
 
+  it.each(["用量", "预览"])("%s加载失败，回车重试成功后 Esc 仍能关闭并回焦", async (failure) => {
+    const user = userEvent.setup();
+    const roomStorage = vi.fn(async () => storage);
+    const previewAttachments = vi.fn(async () => attachmentPreview(30, 3));
+    if (failure === "用量") roomStorage.mockRejectedValueOnce(new Error("503"));
+    else previewAttachments.mockRejectedValueOnce(new Error("503"));
+    const local = fakeLocal({ roomStorage, previewAttachments });
+    render(<AttachmentStorageButton local={local} roomId="zai" />);
+    const trigger = screen.getByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    const retry = await screen.findByRole("button", { name: "重试" });
+    retry.focus();
+    await user.keyboard("{Enter}");
+    await screen.findByText(/3 个附件，可释放/);
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("从设置连续保存只写一次，关窗后结果仍同步到本房间队列，重开时旧读取不覆盖新上限", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: RoomStorage) => void;
+    let finishRead!: (value: RoomStorage) => void;
+    const save = new Promise<RoomStorage>((resolve) => {
+      finish = resolve;
+    });
+    const oldRead = new Promise<RoomStorage>((resolve) => {
+      finishRead = resolve;
+    });
+    const roomStorage = vi.fn(async () => storage);
+    const local = fakeLocal({
+      roomStorage,
+      previewAttachments: vi.fn(async () => attachmentPreview(30, 3)),
+      setAttachmentQuota: vi.fn(() => save),
+    });
+    const update = vi.fn();
+    const other = vi.fn();
+    render(
+      <>
+        <RoomStorageSection local={local} roomId="zai" username="rd" />
+        <AttachmentQuotaNotice local={local} roomId="zai" items={[]} updateQuota={update} />
+        <AttachmentQuotaNotice local={local} roomId="other" items={[]} updateQuota={other} />
+      </>,
+    );
+    const trigger = await screen.findByRole("button", { name: "管理空间" });
+    await user.click(trigger);
+    const input = await screen.findByRole("spinbutton", { name: "本房间上限" });
+    await user.clear(input);
+    await user.type(input, "2048");
+    const button = screen.getByRole("button", { name: "保存上限" });
+    act(() => {
+      button.click();
+      button.click();
+      button.click();
+    });
+    expect(local.setAttachmentQuota).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    roomStorage.mockReturnValueOnce(oldRead);
+    await user.click(trigger);
+    await act(async () => finish({ ...storage, attachmentQuotaBytes: 2 * 1024 ** 3 }));
+    await act(async () => finishRead(storage));
+    expect(update).toHaveBeenCalledWith(storage.attachmentBytes, 2 * 1024 ** 3);
+    expect(other).not.toHaveBeenCalled();
+    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("2048");
+    expect(screen.getByText(/附件 900.0 MB \/ 2.0 GB/)).toBeTruthy();
+  });
+
+  it("重开后再次保存，第一笔响应晚到不回退用量", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: RoomStorage) => void;
+    const late = new Promise<RoomStorage>((resolve) => {
+      finish = resolve;
+    });
+    const first = { ...storage, attachmentQuotaBytes: 2 * 1024 ** 3 };
+    const latest = { ...storage, attachmentQuotaBytes: 3 * 1024 ** 3 };
+    const local = fakeLocal({
+      roomStorage: vi
+        .fn()
+        .mockResolvedValueOnce(storage)
+        .mockResolvedValueOnce(first)
+        .mockResolvedValue(latest),
+      previewAttachments: vi.fn(async () => attachmentPreview(30, 0)),
+      setAttachmentQuota: vi.fn().mockReturnValueOnce(late).mockResolvedValueOnce(latest),
+    });
+    render(<AttachmentStorageButton local={local} roomId="zai" />);
+    const trigger = screen.getByRole("button", { name: "管理空间" });
+    for (const value of ["2048", "3072"]) {
+      await user.click(trigger);
+      const input = await screen.findByRole("spinbutton");
+      await user.clear(input);
+      await user.type(input, value);
+      await user.click(screen.getByRole("button", { name: "保存上限" }));
+      if (value === "2048") await user.keyboard("{Escape}");
+    }
+    expect(await screen.findByText(/已用 900.0 MB \/ 3.0 GB/)).toBeTruthy();
+    await act(async () => finish(first));
+    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("3072");
+  });
+
   it("忽略过期预览，取消不删除，确认只提交这批附件；预览失效会重算", async () => {
     const user = userEvent.setup();
     let resolve!: (result: RoomAttachmentPreview) => void;
     const late = new Promise<RoomAttachmentPreview>((done) => {
       resolve = done;
     });
+    const roomStorage = vi.fn(async () => storage);
     const local = fakeLocal({
+      roomStorage,
       previewAttachments: vi.fn(async (_room: string, days: RoomAttachmentPreview["days"]) =>
         days === 30 ? late : attachmentPreview(days, 3),
       ),
@@ -165,6 +270,7 @@ describe("房间设置里的「消息保留」", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(local.pruneAttachments).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(clear);
+    roomStorage.mockResolvedValueOnce({ ...storage, attachmentBytes: 512 * 1024 });
     for (let i = 0; i < 2; i++) {
       await user.pointer({
         target: clear,
@@ -181,6 +287,7 @@ describe("房间设置里的「消息保留」", () => {
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
       if (!i) {
         expect(await screen.findByText(/请重新预览/)).toBeTruthy();
+        expect(await screen.findByText("已用 512 KB / 1.0 GB")).toBeTruthy();
         expect(local.previewAttachments).toHaveBeenCalledTimes(3);
       }
     }

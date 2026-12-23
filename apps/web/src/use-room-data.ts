@@ -33,6 +33,28 @@ function cacheKey(sourceId: string, roomId: string) {
   return `${sourceId}\n${roomId}`;
 }
 
+type RoomMessages = {
+  messages: ChatMessage[];
+  clearedAttachments?: ReadonlySet<number>;
+};
+
+/** 上翻、跳转和断线补拉都可能在清理之前取到旧页。正文照常合并，附件按实时事件移除。 */
+function applyAttachmentRemovals(messages: ChatMessage[], cleared?: ReadonlySet<number>) {
+  if (!cleared?.size) return messages;
+  return messages.map((message) => {
+    if (!message.attachments?.length || !cleared.has(message.seq)) return message;
+    const next = { ...message, attachmentsCleared: true as const };
+    delete next.attachments;
+    return next;
+  });
+}
+
+function filterRemovedSessions(messages: ChatMessage[], removed: ReadonlySet<string>) {
+  if (!removed.size) return messages;
+  const kept = messages.filter((message) => !message.sessionId || !removed.has(message.sessionId));
+  return kept.length === messages.length ? messages : kept;
+}
+
 /**
  * 当前房间的数据：成员、消息、调用、白板、定时、权限申请和调用过程，以及连接用到的游标。
  * 换房间时由 App 清空，WebSocket 事件往里合并（见 useRoomConnection）。
@@ -54,16 +76,33 @@ export function useRoomData({
   sourceId?: string;
 }) {
   const [participants, setParticipants] = useState<Participant[]>([]);
-  const [messages, updateMessages] = useState<ChatMessage[]>([]);
   // 子话题 ID 不复用。删除前发起的补拉、跳转或切房缓存都不能把旧消息写回来。
   const removedSessions = useRef(new Set<string>());
+  // 清理事件和消息写入共用一个更新队列。换房、换身份或清空时旧请求已作废，序号也一起丢掉。
+  const [{ messages }, setHistory] = useState<RoomMessages>({ messages: [] });
+  const resetMessages = useCallback(
+    (rows: ChatMessage[]) =>
+      setHistory({ messages: filterRemovedSessions(rows, removedSessions.current) }),
+    [],
+  );
   const setMessages = useCallback((change: SetStateAction<ChatMessage[]>) => {
-    updateMessages((current) => {
-      const next = typeof change === "function" ? change(current) : change;
-      if (!removedSessions.current.size) return next;
-      return next.filter(
-        (message) => !message.sessionId || !removedSessions.current.has(message.sessionId),
+    setHistory((current) => {
+      const next = filterRemovedSessions(
+        typeof change === "function" ? change(current.messages) : change,
+        removedSessions.current,
       );
+      if (next === current.messages) return current;
+      return { ...current, messages: applyAttachmentRemovals(next, current.clearedAttachments) };
+    });
+  }, []);
+  const clearAttachments = useCallback((seqs: number[]) => {
+    setHistory((current) => {
+      const clearedAttachments = new Set(current.clearedAttachments);
+      for (const seq of seqs) clearedAttachments.add(seq);
+      return {
+        clearedAttachments,
+        messages: applyAttachmentRemovals(current.messages, clearedAttachments),
+      };
     });
   }, []);
   // 收到房间快照之前为 false：区分"还在加载"和"房间真的是空的"，避免欢迎页闪现
@@ -170,7 +209,7 @@ export function useRoomData({
     latestSeqRef.current = 0;
     hasLoadedRoomRef.current = false;
     setMessagesLoaded(false);
-    setMessages([]);
+    resetMessages([]);
     setFirstSeq(undefined);
     setParticipants([]);
     setRuns({ invocations: new Map(), traces: new Map() });
@@ -217,7 +256,7 @@ export function useRoomData({
       roomEpochRef.current += 1;
       socketRef.current = undefined;
       setParticipants(cached?.participants ?? []);
-      setMessages(cached?.messages ?? []);
+      resetMessages(cached?.messages ?? []);
       setFirstSeq(cached?.firstSeq);
       setPrunedThrough(cached?.prunedThrough);
       setMessagesLoaded(Boolean(cached));
@@ -320,6 +359,8 @@ export function useRoomData({
     setMessages,
     dropSessions,
     sessionRemoved: (id: string) => removedSessions.current.has(id),
+    resetMessages,
+    clearAttachments,
     firstSeq,
     setFirstSeq,
     prunedThrough,

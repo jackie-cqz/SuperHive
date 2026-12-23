@@ -709,6 +709,55 @@ describe("按保留设置删旧消息", () => {
     expect(second.notice).toBeUndefined();
   });
 
+  it.each([7, 30, 90] as const)(
+    "%i 天前的附件保护可恢复的超时任务所在对话，人工收起后才可清理",
+    async (days) => {
+      const t = setup();
+      const file = await t.upload("原始资料");
+      const { message } = t.database.createMessage(t.rd, {
+        content: "这份资料稍后要用",
+        clientMessageId: file.id,
+        attachments: t.attachments.claim([file.id], { roomId: "lab", uploader: "rd" }),
+        onInsert: (id) => t.attachments.bind([file.id], id),
+      });
+      t.age(message.id, days + 1);
+      const preview = () => t.pruner.previewAttachments("lab", days);
+      const before = preview();
+      expect(before.attachments).toBe(1);
+      const followup = t.say(t.helper, "继续处理", { parent: message });
+      expect(followup.traceId).toBe(message.traceId);
+      const worker = t.database.upsertParticipant({
+        roomId: "lab",
+        username: "worker",
+        type: "agent",
+      });
+      const { invocation } = t.database.createInvocation({
+        message: followup,
+        agent: worker,
+        status: "queued",
+      });
+      t.database.updateInvocation(invocation.id, { status: "timed_out" });
+      expect(() => t.pruner.pruneAttachments("lab", before)).toThrow(/重新预览/);
+      expect(preview()).toMatchObject({ attachments: 0, skipped: 1 });
+
+      // 自动收起只是推测之前的任务已结束，Agent 仍能上报进度。
+      t.db
+        .prepare(
+          "UPDATE invocations SET resolution_kind = 'superseded', resolved_at = ? WHERE id = ?",
+        )
+        .run(new Date().toISOString(), invocation.id);
+      expect(preview()).toMatchObject({ attachments: 0, skipped: 1 });
+      expect(t.pruner.pruneAttachments("lab", preview()).count).toBe(0);
+      t.database.updateInvocation(invocation.id, { status: "running" });
+      expect(t.attachments.get(file.id)?.revokedAt).toBeUndefined();
+      t.database.updateInvocation(invocation.id, { status: "timed_out" });
+      t.database.dismissInvocations("lab", [invocation.id], "rd");
+      expect(preview()).toMatchObject({ attachments: 1, skipped: 0 });
+      expect(t.pruner.pruneAttachments("lab", preview()).count).toBe(1);
+      expect(t.attachments.get(file.id)?.revokedAt).toBeTruthy();
+    },
+  );
+
   it("确认前收到任务会拒绝旧预览，重算后跳过仍在用的附件，写入失败全部回滚", async () => {
     const t = setup();
     const files = await Promise.all(["1", "2", "3"].map(t.upload));

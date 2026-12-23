@@ -41,7 +41,8 @@ export const MAX_MESSAGE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (Math.round(bytes / 1024) < 1024)
+    return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
   // 剩几 KB 就满时，避免显示成「1024.0 MB / 1.0 GB」。
   const mb = (bytes / 1024 / 1024).toFixed(1);
   if (Number(mb) < 1024) return `${mb} MB`;

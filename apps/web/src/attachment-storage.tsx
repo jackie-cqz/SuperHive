@@ -23,7 +23,6 @@ const usage = (used: number, limit: number) =>
 type StorageProps = {
   roomId: string;
   local: LocalAgentsState;
-  onChange: (storage: RoomStorage) => void;
 };
 
 /** 多个文件因同一原因失败只提示一次，不动原队列里的文件和本地预览。 */
@@ -38,6 +37,14 @@ export function AttachmentQuotaNotice({
   items: QueuedAttachment[];
   updateQuota: (used: number, limit: number) => void;
 }) {
+  const updates = local?.roomStorageUpdates;
+  useEffect(
+    () =>
+      updates?.subscribe(roomId, (result) =>
+        updateQuota(result.attachmentBytes, result.attachmentQuotaBytes),
+      ),
+    [updates, roomId, updateQuota],
+  );
   const failed = items.filter((item) => item.status === "error" && item.quota);
   const quota = failed[0]?.quota;
   if (!quota) return null;
@@ -52,14 +59,7 @@ export function AttachmentQuotaNotice({
         {known && <span>{usage(used, limit)}</span>}
         {!local?.ownerAccess && <span>{t("请联系房主扩容或清理旧附件")}</span>}
       </div>
-      {local?.ownerAccess && (
-        <AttachmentStorageButton
-          key={roomId}
-          roomId={roomId}
-          local={local}
-          onChange={(storage) => updateQuota(storage.attachmentBytes, storage.attachmentQuotaBytes)}
-        />
-      )}
+      {local?.ownerAccess && <AttachmentStorageButton key={roomId} roomId={roomId} local={local} />}
     </div>
   );
 }
@@ -90,17 +90,41 @@ export function AttachmentStorageButton(props: StorageProps) {
   );
 }
 
+/** 两个窗口各自按需加载，收到写入结果后，早先发出的用量请求不能覆盖它。 */
+export function useRoomStorage({ local, roomId }: StorageProps) {
+  const { roomStorage, roomStorageUpdates } = local;
+  const [storage, setStorage] = useState<RoomStorage>();
+  const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setError(undefined);
+    const unsubscribe = roomStorageUpdates.subscribe(roomId, (result) => {
+      active = false;
+      setError(undefined);
+      setStorage(result);
+    });
+    roomStorage(roomId).then(
+      (result) => active && setStorage(result),
+      (reason) => active && setError(errorText(reason)),
+    );
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [roomId, roomStorage, roomStorageUpdates, attempt]);
+  return { storage, setStorage, error, setError, refresh: () => setAttempt((value) => value + 1) };
+}
+
 function AttachmentStorageDialog({
   roomId,
   local,
-  onChange,
   onClose,
 }: StorageProps & { onClose: () => void }) {
-  const { roomStorage, previewAttachments } = local;
-  const [storage, setStorage] = useState<RoomStorage>();
-  const [loadError, setLoadError] = useState<string>();
-  const [loadAttempt, setLoadAttempt] = useState(0);
-  const [text, setText] = useState("");
+  const { roomStorage, previewAttachments, roomStorageUpdates } = local;
+  const { storage, error: loadError, refresh } = useRoomStorage({ local, roomId });
+  const [limitDraft, setLimitDraft] = useState<string>();
+  const text = limitDraft ?? (storage ? String(Math.ceil(storage.attachmentQuotaBytes / MB)) : "");
   const [days, setDays] = useState<RoomAttachmentPreview["days"]>(30);
   const [preview, setPreview] = useState<RoomAttachmentPreview>();
   const [previewError, setPreviewError] = useState<string>();
@@ -109,22 +133,9 @@ function AttachmentStorageDialog({
   const [error, setError] = useState<string>();
   const [done, setDone] = useState<string>();
   const dialog = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    let active = true;
-    setLoadError(undefined);
-    roomStorage(roomId).then(
-      (result) => {
-        if (!active) return;
-        setStorage(result);
-        setText(String(Math.ceil(result.attachmentQuotaBytes / MB)));
-      },
-      (reason) => active && setLoadError(errorText(reason)),
-    );
-    return () => {
-      active = false;
-    };
-  }, [roomId, roomStorage, loadAttempt]);
+  const saving = useRef(false);
+  // 禁用或移除当前按钮前先把焦点留在弹窗里，保证 Esc、Tab 仍由弹窗处理。
+  const focusDialog = () => dialog.current?.focus({ preventScroll: true });
 
   const supported = storage?.defaultAttachmentQuotaBytes !== undefined;
   useEffect(() => {
@@ -139,24 +150,41 @@ function AttachmentStorageDialog({
     return () => {
       active = false;
     };
-  }, [roomId, days, previewAttachments, previewAttempt, supported]);
+  }, [roomId, days, previewAttachments, previewAttempt, supported, storage?.attachments]);
 
   async function apply(save: () => Promise<RoomStorage>, message: string, cleaning = false) {
-    // 保存后当前按钮可能禁用或被移除，先把焦点留在弹窗里，确保 Esc 仍能关闭。
-    dialog.current?.focus({ preventScroll: true });
+    if (saving.current) return;
+    saving.current = true;
+    focusDialog();
     setBusy(true);
     setError(undefined);
     setDone(undefined);
+    // 关窗再打开可能已有另一笔保存完成。响应乱序时重新读本房间，不把旧值写回去。
+    let changed = false;
+    const unsubscribe = roomStorageUpdates.subscribe(roomId, () => {
+      changed = true;
+    });
+    const syncUsage = async (result?: RoomStorage) => {
+      if (!result || changed) {
+        changed = false;
+        result = await roomStorage(roomId).catch(() => undefined);
+      }
+      if (result && !changed) roomStorageUpdates.publish(result);
+    };
     try {
-      const result = await save();
+      await syncUsage(await save());
       if (!dialog.current) return;
-      setStorage(result);
-      onChange(result);
-      if (!cleaning) setText(String(Math.ceil(result.attachmentQuotaBytes / MB)));
+      if (!cleaning) setLimitDraft(undefined);
       setDone(message);
     } catch (reason) {
       setError(errorText(reason));
+      // 确认时预览已失效，或其他窗口已改变用量。重算预览时也要对齐使用量和待发队列。
+      if (cleaning || (reason instanceof Error && "status" in reason && reason.status === 409)) {
+        await syncUsage();
+      }
     } finally {
+      unsubscribe();
+      saving.current = false;
       setBusy(false);
       if (cleaning) {
         setPreview(undefined);
@@ -223,7 +251,14 @@ function AttachmentStorageDialog({
       {loadError ? (
         <div role="alert">
           {loadError}{" "}
-          <Button onClick={() => setLoadAttempt((value) => value + 1)}>{t("重试")}</Button>
+          <Button
+            onClick={() => {
+              focusDialog();
+              refresh();
+            }}
+          >
+            {t("重试")}
+          </Button>
         </div>
       ) : !storage ? (
         <span role="status">{t("正在加载…")}</span>
@@ -264,7 +299,7 @@ function AttachmentStorageDialog({
                 disabled={busy}
                 invalid={Boolean(invalid)}
                 onChange={(event) => {
-                  setText(event.target.value);
+                  setLimitDraft(event.target.value);
                   setDone(undefined);
                   setError(undefined);
                 }}
@@ -329,7 +364,13 @@ function AttachmentStorageDialog({
             {previewError ? (
               <div role="alert">
                 {previewError}{" "}
-                <Button variant="link" onClick={() => setPreviewAttempt((value) => value + 1)}>
+                <Button
+                  variant="link"
+                  onClick={() => {
+                    focusDialog();
+                    setPreviewAttempt((value) => value + 1);
+                  }}
+                >
                   {t("重试")}
                 </Button>
               </div>

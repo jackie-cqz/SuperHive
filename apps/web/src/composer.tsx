@@ -312,17 +312,19 @@ export function Composer({
           addAttachments([...event.dataTransfer.files]);
         }}
       >
-        <AttachmentQuotaNotice
-          roomId={currentRoomId}
-          local={storageOwner}
-          items={attachmentQueue.items}
-          updateQuota={attachmentQueue.updateQuota}
-        />
-        <ComposerAttachments
-          items={attachmentQueue.items}
-          onRemove={attachmentQueue.remove}
-          onRetry={attachmentQueue.retry}
-        />
+        <div className="composer-uploads">
+          <AttachmentQuotaNotice
+            roomId={currentRoomId}
+            local={storageOwner}
+            items={attachmentQueue.items}
+            updateQuota={attachmentQueue.updateQuota}
+          />
+          <ComposerAttachments
+            items={attachmentQueue.items}
+            onRemove={attachmentQueue.remove}
+            onRetry={attachmentQueue.retry}
+          />
+        </div>
         <div className="composer-input">
           {composerPreview && (
             <Tooltip content={t("点一下回到编辑")}>

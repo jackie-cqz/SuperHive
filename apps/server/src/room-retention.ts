@@ -248,7 +248,7 @@ export class RoomPruner {
       throw new HiveError("ROOM_NOT_FOUND", serverText("error.room.notFound"));
     if (this.pruning(roomId))
       throw new HiveError("ROOM_PRUNE_BUSY", serverText("error.room.pruneBusy"));
-    const traces = this.protectedTraces(roomId);
+    const traces = this.protectedTraces(roomId, "attachments");
     const protectedIds = this.protectedIds(roomId);
     const rows = this.db
       .prepare(
@@ -483,7 +483,7 @@ export class RoomPruner {
       )
       .all(request.roomId, after, keepFrom, topicSeq, request.before, limit) as Candidate[];
     if (!rows.length) return undefined;
-    const traces = this.protectedTraces(request.roomId);
+    const traces = this.protectedTraces(request.roomId, "messages");
     const ids = this.protectedIds(request.roomId);
     const kept = rows.filter(
       (row) => !sessionTopics.has(row.seq) && !traces.has(row.trace_id) && !ids.has(row.id),
@@ -529,11 +529,13 @@ export class RoomPruner {
   }
 
   /** 还没结束的调用、还在走的定时任务所在的对话（trace） */
-  private protectedTraces(roomId: string): Set<string> {
+  private protectedTraces(roomId: string, target: "messages" | "attachments"): Set<string> {
     const rows = this.db
       .prepare(
         `SELECT DISTINCT t.trace_id FROM invocations i JOIN messages t ON t.id = i.message_id
           WHERE i.room_id = ? AND (i.status IN ${UNFINISHED} OR i.continuation = 'pending'
+            -- 单独清附件时，结果未知的任务仍可能恢复。只有人工收起才作数，自动标记 superseded 仍要保护。
+            OR (? AND i.status = 'timed_out' AND i.resolution_kind IS NOT 'dismissed')
             -- 被拦下等人确认的（访客派活等房主批准、Agent 来回对话等人放行）：人点「忽略」之前随时可能放行接着跑
             OR (i.status = 'blocked' AND i.resolved_at IS NULL))
          UNION
@@ -541,7 +543,7 @@ export class RoomPruner {
           WHERE s.room_id = ? AND s.status IN ('scheduled', 'paused', 'firing')`,
       )
       .pluck()
-      .all(roomId, roomId) as string[];
+      .all(roomId, Number(target === "attachments"), roomId) as string[];
     return new Set(rows);
   }
 
