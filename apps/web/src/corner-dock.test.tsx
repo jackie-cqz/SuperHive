@@ -126,11 +126,12 @@ describe("CornerDock", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("输入区变高时跟随消息列表的可用高度，提醒关闭后撤掉高度限制", () => {
+  it("悬浮提醒避开子会话导航和展开的草稿，关闭后撤掉位置和高度限制", () => {
     const list = document.createElement("div");
+    let top = 52;
     let height = 300;
     vi.spyOn(list, "getBoundingClientRect").mockImplementation(
-      () => new DOMRect(0, 52, 800, height),
+      () => new DOMRect(0, top, 800, height),
     );
     const { container, rerender } = render(
       <CornerDock messageList={list}>
@@ -139,9 +140,13 @@ describe("CornerDock", () => {
     );
     const dock = container.querySelector<HTMLElement>(".corner-dock")!;
     const limit = () => dock.style.getPropertyValue("--message-list-height");
+    const offset = () => dock.style.getPropertyValue("--message-list-top");
+    expect(offset()).toBe("52px");
     expect(limit()).toBe("300px");
+    top = 85;
     height = 26;
     observed[0]!();
+    expect(offset()).toBe("85px");
     expect(limit()).toBe("26px");
     rerender(
       <CornerDock messageList={null}>
@@ -149,6 +154,7 @@ describe("CornerDock", () => {
       </CornerDock>,
     );
     expect(limit()).toBe("");
+    expect(offset()).toBe("");
   });
 
   it("老版本桌面端（挪不上去）：右边放着别人的房间时放到左下角的侧栏上，宽度不超过侧栏", () => {

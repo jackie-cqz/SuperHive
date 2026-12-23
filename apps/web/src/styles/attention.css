@@ -275,10 +275,10 @@
   align-self: center;
 }
 
-/* 沿用 .corner-dock 的固定定位。没有常显成员栏时浮在顶栏下方，避开多行草稿。
+/* 沿用 .corner-dock 的固定定位。没有常显成员栏时浮在消息列表顶部，避开会话导航和多行草稿。
    桌面端的独立窗口和旧版左下角浮层仍用各自的位置。 */
 .corner-dock-anchor > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
-  inset: calc(var(--header-height) + env(safe-area-inset-top)) 0 auto auto;
+  inset: var(--message-list-top, calc(var(--header-height) + env(safe-area-inset-top))) 0 auto auto;
   width: min(480px, 100%);
   container: toast-space / size;
   height: min(var(--message-list-height, 40dvh), 40dvh);

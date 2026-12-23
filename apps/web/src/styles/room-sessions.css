@@ -115,6 +115,28 @@
   min-width: 0;
   flex-shrink: 1;
 }
+/* 会话导航占去一行后，矮窗口中让长草稿内部滚动，保留收起和发送按钮。 */
+.session-summary ~ .composer,
+.session-summary ~ .composer .composer-input {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.session-summary ~ .composer {
+  flex-shrink: 1;
+}
+.session-summary ~ .composer .composer-box {
+  min-height: 0;
+}
+.session-summary ~ .composer .rich-composer.expanded {
+  min-height: 54px;
+}
+/* 空草稿仍按半屏展开，空间不足时允许缩小到实际剩余高度。 */
+.session-summary ~ .composer .rich-composer.expanded > div {
+  flex-basis: max(176px, 50vh);
+  min-height: auto;
+  max-height: 100%;
+}
 .session-entry {
   display: flex;
   align-items: center;
