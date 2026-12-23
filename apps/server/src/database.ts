@@ -41,7 +41,7 @@ import {
   mailNoticeSchema,
   messageQuoteSchema,
 } from "@superhive/protocol";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { userFs } from "./user-fs.js";
@@ -98,6 +98,7 @@ type ParticipantRow = {
   last_active_at: string | null;
   room_blocked?: number;
   room_since_seq?: number;
+  managed_revision?: string | null;
   hidden: number;
 };
 
@@ -523,6 +524,7 @@ function mapParticipant(row: ParticipantRow): Participant {
     ...(row.hidden || row.room_blocked ? { hidden: true } : {}),
     ...(row.room_since_seq ? { roomSinceSeq: row.room_since_seq } : {}),
     ...(row.room_blocked ? { roomBlocked: true } : {}),
+    ...(row.managed_revision ? { managedRevision: row.managed_revision } : {}),
   };
 }
 
@@ -1121,6 +1123,8 @@ export class HiveDatabase {
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
+    if (!localAgentColumns.some((column) => column.name === "launch_hash"))
+      this.db.exec("ALTER TABLE local_agents ADD COLUMN launch_hash TEXT");
     if (!localAgentColumns.some((column) => column.name === "profile_id")) {
       this.db.exec("ALTER TABLE local_agents ADD COLUMN profile_id TEXT");
     }
@@ -1155,6 +1159,11 @@ export class HiveDatabase {
     const participantColumns = this.db.pragma("table_info(participants)") as Array<{
       name: string;
     }>;
+    // 老记录不能按名字推测归属，等本机 Bridge 下次接入时再绑定。
+    if (!participantColumns.some((c) => c.name === "managed_agent_id"))
+      this.db.exec("ALTER TABLE participants ADD COLUMN managed_agent_id TEXT");
+    if (!participantColumns.some((c) => c.name === "managed_revision"))
+      this.db.exec("ALTER TABLE participants ADD COLUMN managed_revision TEXT");
     if (!participantColumns.some((column) => column.name === "provider")) {
       this.db.exec("ALTER TABLE participants ADD COLUMN provider TEXT");
     }
@@ -2000,10 +2009,15 @@ export class HiveDatabase {
     type: ParticipantType;
     persona?: string;
     provider?: AgentProvider;
+    /** 只由服务端核实本机启动标记后传入，不能从客户端字段直接取。 */
+    managedAgentId?: string;
   }): Participant {
     const usernameKey = input.username.toLocaleLowerCase();
     // 内置 Agent 改名前（pi）起的 Bridge 重连时还报旧名：记成 bee，成员列表照样显示 Bee 和蜜蜂头像
     const provider = input.provider === "pi" ? "bee" : (input.provider ?? null);
+    // 重连复用成员 ID，但不能复用上一次连接的确认。手动接入同时清掉先前绑定。
+    const managedId = input.type === "agent" ? (input.managedAgentId ?? null) : null;
+    const revision = managedId ? randomUUID() : null;
     const existing = this.db
       .prepare("SELECT * FROM participants WHERE room_id = ? AND username_key = ?")
       .get(input.roomId, usernameKey) as ParticipantRow | undefined;
@@ -2015,16 +2029,24 @@ export class HiveDatabase {
       // 重连只算在线，不算活跃：last_active_at 不动
       this.db
         .prepare(
-          "UPDATE participants SET username = ?, persona = ?, provider = ?, status = 'online', hidden = 0, last_seen_at = ? WHERE id = ?",
+          "UPDATE participants SET username = ?, persona = ?, provider = ?, managed_agent_id = ?, managed_revision = ?, status = 'online', hidden = 0, last_seen_at = ? WHERE id = ?",
         )
-        .run(input.username, input.persona ?? null, provider, now, existing.id);
+        .run(
+          input.username,
+          input.persona ?? null,
+          provider,
+          managedId,
+          revision,
+          now,
+          existing.id,
+        );
       return this.getParticipant(existing.id)!;
     }
 
     const id = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO participants(id, room_id, username, username_key, type, status, persona, provider, joined_at, last_seen_at, last_active_at) VALUES(?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?)",
+        "INSERT INTO participants(id, room_id, username, username_key, type, status, persona, provider, managed_agent_id, managed_revision, joined_at, last_seen_at, last_active_at) VALUES(?, ?, ?, ?, ?, 'online', ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -2034,6 +2056,8 @@ export class HiveDatabase {
         input.type,
         input.persona ?? null,
         provider,
+        managedId,
+        revision,
         now,
         now,
         now,
@@ -4465,11 +4489,41 @@ export class HiveDatabase {
       .run(autostart ? 1 : 0, id);
   }
 
+  /** 每次启动使用独立标记。只存摘要，交接后仍能识别被接管的 Bridge。 */
+  beginLocalAgentLaunch(id: string): string {
+    const launchId = randomUUID();
+    this.db
+      .prepare("UPDATE local_agents SET launch_hash = ? WHERE id = ?")
+      .run(createHash("sha256").update(launchId).digest("hex"), id);
+    return launchId;
+  }
+
+  matchLocalLaunch(name: string, provider: string, launchId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id FROM local_agents WHERE name_key = ? AND provider = ? AND launch_hash = ?",
+      )
+      .get(
+        name.toLocaleLowerCase(),
+        provider,
+        createHash("sha256").update(launchId).digest("hex"),
+      ) as { id: string } | undefined;
+    return row?.id;
+  }
+
+  isManagedMember(memberId: string, agentId: string): boolean {
+    return !!this.db
+      .prepare("SELECT 1 FROM participants WHERE id = ? AND managed_agent_id = ?")
+      .get(memberId, agentId);
+  }
+
   /** 记下本机 Agent 当前的进程；null 表示已退出 */
   setLocalAgentProcess(id: string, pid: number | null, startedAt: string | null): void {
     this.db
-      .prepare("UPDATE local_agents SET pid = ?, pid_started_at = ? WHERE id = ?")
-      .run(pid, startedAt, id);
+      .prepare(
+        "UPDATE local_agents SET pid = ?, pid_started_at = ?, launch_hash = CASE WHEN ? IS NULL THEN NULL ELSE launch_hash END WHERE id = ?",
+      )
+      .run(pid, startedAt, pid, id);
   }
 
   /** 工作目录用不了时由 Supervisor 改成主目录（见 local-agents.ts checkCwd） */
@@ -4729,6 +4783,11 @@ export class HiveDatabase {
 
   deleteLocalAgent(id: string): boolean {
     return this.db.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE participants SET managed_agent_id = NULL, managed_revision = NULL WHERE managed_agent_id = ?",
+        )
+        .run(id);
       this.db
         .prepare(
           `INSERT INTO removed_local_agents(name_key, name, provider, cwd)

@@ -866,6 +866,7 @@ export class LocalAgentSupervisor {
    */
   private defaultModelsLoaded: Map<string, string> | undefined;
   private shuttingDown = false;
+  private readonly removingNames = new Set<string>();
   private current?: { at: number; version: AgentCodeVersion | undefined };
   private refreshing?: Promise<AgentCodeVersion | undefined> | undefined;
   private readonly currentVersion: () => Promise<AgentCodeVersion | undefined>;
@@ -2031,6 +2032,8 @@ export class LocalAgentSupervisor {
 
   startAgent(id: string): LocalAgent {
     const runtime = this.require(id);
+    if (runtime.transitioning)
+      throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restarting"));
     if (!runtime.child) {
       runtime.timer?.cancel();
       runtime.failures = [];
@@ -2194,6 +2197,7 @@ export class LocalAgentSupervisor {
     const env = applyProxyEnv(await this.commandEnv(), proxy) as NodeJS.ProcessEnv;
     delete env.HIVE_SUPERVISOR_PID;
     delete env.HIVE_AGENT_TOKEN;
+    delete env.HIVE_AGENT_LAUNCH_ID;
     return { command: this.options.cli.command, args: [...this.options.cli.args], env };
   }
 
@@ -2401,12 +2405,26 @@ export class LocalAgentSupervisor {
     );
   }
 
+  isRemoving(name: string): boolean {
+    return this.removingNames.has(name.toLocaleLowerCase());
+  }
+
   async remove(id: string): Promise<void> {
     const runtime = this.require(id);
-    await this.terminate(runtime, "removed");
-    await this.stopStrays(runtime);
-    this.runtimes.delete(id);
-    this.options.database.deleteLocalAgent(id);
+    if (runtime.transitioning)
+      throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restarting"));
+    const key = runtime.config.name.toLocaleLowerCase();
+    runtime.transitioning = true;
+    this.removingNames.add(key);
+    try {
+      await this.terminate(runtime, "removed");
+      await this.stopStrays(runtime);
+      this.runtimes.delete(id);
+      this.options.database.deleteLocalAgent(id);
+    } finally {
+      this.removingNames.delete(key);
+      runtime.transitioning = false;
+    }
   }
 
   /** 找到没被跟踪的同一 Agent 进程并发 SIGTERM，返回它们的 pid */
@@ -2703,6 +2721,7 @@ export class LocalAgentSupervisor {
         ...(commandPath ? { PATH: commandPath } : {}),
         // token 走环境变量：命令行参数会被同机其他用户通过 ps 看到
         HIVE_AGENT_TOKEN: this.options.joinToken,
+        HIVE_AGENT_LAUNCH_ID: this.options.database.beginLocalAgentLaunch(config.id),
         // 让子进程在 Hive Server 消失（包括被 kill -9）且一段时间内没有回来时自行退出，不留孤儿
         HIVE_SUPERVISOR_PID: String(process.pid),
       },

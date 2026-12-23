@@ -407,6 +407,7 @@ describe("RoomClient", () => {
         roomId: "general",
         username: "test-agent",
         token: "test-token",
+        localLaunchId: "00000000-0000-4000-8000-000000000070",
         provider: "echo",
       },
       handlers,
@@ -418,6 +419,7 @@ describe("RoomClient", () => {
       participantType: "agent",
       roomId: "general",
       token: "test-token",
+      localLaunchId: "00000000-0000-4000-8000-000000000070",
       // 源码运行：包版本之外还带上启动时的提交和 Agent 代码指纹
       version: {
         package: expect.stringMatching(/^\d+\.\d+\.\d+/),

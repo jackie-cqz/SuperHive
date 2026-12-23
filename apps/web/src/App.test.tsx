@@ -221,6 +221,8 @@ const localApi: {
   requests: Array<{ url: string; method: string; owner: string | null; body?: unknown }>;
   cleanupBatch: { id: string; count: number } | null;
   clearFailure?: string;
+  deleteAgentFailure?: string;
+  roomAgents?: Participant[];
   /** Server 所在电脑的平台（/api/local/session 的 hostPlatform）；不给时模拟旧版 Server */
   hostPlatform?: string;
   /** 房主密码设没设（GET /api/local/owner-password）；PUT 带密码就算设了 */
@@ -347,6 +349,8 @@ describe("App mention autocomplete", () => {
     delete localApi.hostPlatform;
     localApi.requests = [];
     localApi.clearFailure = undefined;
+    delete localApi.deleteAgentFailure;
+    delete localApi.roomAgents;
     localApi.cleanupBatch = null;
     localApi.ownerPassword = { set: false };
     guestApi.rooms = [];
@@ -504,6 +508,23 @@ describe("App mention autocomplete", () => {
           }
           if (url.endsWith("/api/local/agents"))
             return jsonResponse({ agents: localApi.agents, removedAgents: localApi.removedAgents });
+          const removal =
+            method === "POST" && url.endsWith("/remove-member")
+              ? (JSON.parse(String(init?.body)) as { scope: string })
+              : undefined;
+          if (removal || (method === "DELETE" && /\/api\/local\/agents\/[^/]+$/.test(url))) {
+            if (localApi.deleteAgentFailure)
+              return jsonResponse({ error: localApi.deleteAgentFailure }, 409);
+            const agent = localApi.agents.find((item) =>
+              url.endsWith(`/${item.id}${removal ? "/remove-member" : ""}`),
+            );
+            if (!agent) return jsonResponse({ error: "not found" }, 404);
+            if (removal?.scope === "room") return new Response(null, { status: 204 });
+            const { name, provider, cwd } = agent;
+            localApi.agents = localApi.agents.filter((item) => item !== agent);
+            localApi.removedAgents.push({ name, provider, cwd });
+            return new Response(null, { status: 204 });
+          }
           if (/\/api\/local\/members\/[^/]+\/hide$/.test(url)) return jsonResponse({ ok: true });
           if (/\/api\/local\/agents\/[^/]+\/start$/.test(url))
             return jsonResponse({ agent: localApi.agents[0] });
@@ -666,6 +687,20 @@ describe("App mention autocomplete", () => {
               view === "all" ? true : view === "archived" ? entry.archivedAt : !entry.archivedAt,
             ),
           });
+        }
+        if (localApi.roomAgents && url.endsWith("/api/rooms/general/participants")) {
+          return jsonResponse({ participants: localApi.roomAgents });
+        }
+        if (url.endsWith("/api/rooms/general") && init?.method === "PATCH") {
+          localApi.requests.push({
+            url,
+            method: init.method,
+            owner: new Headers(init.headers).get("X-Hive-Owner"),
+            body: JSON.parse(String(init.body)),
+          });
+          if (localApi.deleteAgentFailure)
+            return jsonResponse({ error: localApi.deleteAgentFailure }, 409);
+          return jsonResponse({ room: roomSummary("general") });
         }
         if (url.includes("/api/rooms") && init?.method === "POST") {
           const body = JSON.parse(String(init.body)) as { id: string; name?: string };
@@ -1210,6 +1245,12 @@ describe("App mention autocomplete", () => {
     expect(within(panel).getByText("Claude Code · 已移除")).toBeTruthy();
     expect(within(panel).queryByRole("button", { name: "启动 remote" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: "重新接入 remote" })).toBeNull();
+    for (const name of ["removed", "remote", "Alice"]) {
+      fireEvent.contextMenu(within(panel).getByText(name));
+      expect(screen.getByRole("menu", { name })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: "移出或删除…" })).toBeNull();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    }
     await user.click(within(panel).getByRole("button", { name: "启动 stopped" }));
     expect(
       localApi.requests.some(
@@ -1483,7 +1524,7 @@ describe("App mention autocomplete", () => {
       row.focus();
       fireEvent.contextMenu(row);
       const menu = within(screen.getByRole("menu"));
-      expect(menu.queryByRole("menuitem", { name: /启动|重启|下线|会话/ })).toBeNull();
+      expect(menu.queryByRole("menuitem", { name: /启动|重启|下线|会话|移出或删除/ })).toBeNull();
       await user.click(menu.getByRole("menuitem", { name: "设置…" }));
       const dialog = within(await screen.findByRole("dialog", { name: `${name} 的设置` }));
       expect(dialog.queryByRole("combobox")).toBeNull();
@@ -3118,6 +3159,553 @@ describe("App mention autocomplete", () => {
         body: { showTrace: false },
       },
     ]);
+  });
+
+  describe("成员栏移出或删除本机 Agent", () => {
+    const revision = "00000000-0000-4000-8000-000000000081";
+    async function setup(
+      status: LocalAgent["status"],
+      presence: Participant["status"],
+      provider?: Participant["provider"],
+    ) {
+      const user = userEvent.setup();
+      localStorage.setItem("superhive.username", "Alice");
+      localStorage.setItem("superhive.notify-prompt-dismissed", "true");
+      localApi.enabled = true;
+      const agent = localAgent({ name: "helper", status, busy: presence === "busy" });
+      const other = localAgent({
+        id: "00000000-0000-4000-8000-0000000000e2",
+        name: "other",
+        roomScope: { mode: "all", except: ["general"] },
+      });
+      localApi.agents = [other, agent];
+      render(<App />);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const socket = FakeWebSocket.instances[0]!;
+      const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+      const helper = {
+        ...participant("00000000-0000-4000-8000-000000000002", "helper", "agent"),
+        managedRevision: revision,
+        status: presence,
+        provider: provider ?? agent.provider,
+      };
+      localApi.roomAgents = [helper];
+      act(() => {
+        socket.open();
+        socket.serverEvent({
+          type: "room.snapshot",
+          self,
+          participants: [
+            self,
+            helper,
+            participant("00000000-0000-4000-8000-000000000003", "other", "agent"),
+          ],
+          messages: [],
+          latestSeq: 0,
+        });
+      });
+      const panel = within(document.querySelector<HTMLElement>("#side-panel-members")!);
+      await panel.findByRole("button", { name: "helper 的设置" });
+      const row = panel.getByText("helper").closest<HTMLElement>(".member")!;
+      const open = async (more = false) => {
+        if (more) await user.click(panel.getByRole("button", { name: "helper 的更多操作" }));
+        else fireEvent.contextMenu(panel.getByText("helper"));
+        await user.click(screen.getByRole("menuitem", { name: "移出或删除…" }));
+        return within(await screen.findByRole("alertdialog", { name: "移出或删除 helper？" }));
+      };
+      const writes = () =>
+        localApi.requests.filter(
+          ({ url, method }) =>
+            (url.includes("/agents/") || url.includes("/api/rooms/")) && method !== "GET",
+        );
+      const task = (finished: boolean, patch: Partial<Invocation> = {}) => {
+        const now = new Date().toISOString();
+        const invocation: Invocation = {
+          id: "00000000-0000-4000-8000-0000000000c1",
+          roomId: "general",
+          messageId: "00000000-0000-4000-8000-0000000000c2",
+          agentId: helper.id,
+          agentName: helper.username,
+          requesterName: "Alice",
+          requesterType: "human",
+          status: "waiting_human",
+          attempts: 1,
+          createdAt: now,
+          updatedAt: now,
+          ...(finished ? { finishedAt: now } : {}),
+          ...patch,
+        };
+        crossRoom.invocations = [
+          ...crossRoom.invocations.filter((item) => item.id !== invocation.id),
+          invocation,
+        ];
+        act(() => socket.serverEvent({ type: "invocation.updated", invocation }));
+      };
+      return { agent, other, helper, socket, user, row, panel, open, writes, task };
+    }
+
+    it.each([
+      ["running", "online", true],
+      ["running", "online", false],
+      ["stopped", "offline", false],
+    ] as const)("%s / %s 默认只移出本房间，不下线或删除配置", async (status, presence, more) => {
+      const { user, open, agent, other, socket, helper, panel, writes } = await setup(
+        status,
+        presence,
+      );
+      const dialog = await open(more);
+      const here = dialog.getByRole("radio", { name: "仅移出当前房间", checked: true });
+      expect(dialog.getByText(/#general.*保留配置和其他房间/)).toBeTruthy();
+      if (more) {
+        await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+        await user.click(here);
+      }
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      expect(submit.classList.contains("btn-danger")).toBe(false);
+      expect(writes()).toEqual([]);
+      await user.click(submit);
+      await screen.findByText("已移出当前房间。");
+      expect(writes()).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          url: expect.stringContaining(`/api/local/agents/${agent.id}/remove-member`),
+          owner: "owner-secret",
+          body: {
+            scope: "room",
+            roomId: "general",
+            memberId: helper.id,
+            revision,
+            memberStatus: presence,
+            status,
+            pid: agent.pid,
+            startedAt: agent.startedAt,
+          },
+        }),
+      ]);
+      act(() =>
+        socket.serverEvent({
+          type: "presence.changed",
+          participant: { ...helper, status: "offline", hidden: true, roomBlocked: true },
+        }),
+      );
+      expect(panel.queryByText("helper")).toBeNull();
+      expect(localApi.agents).toEqual([other, agent]);
+      expect(localApi.removedAgents).toEqual([]);
+      expect(document.activeElement).toBe(document.getElementById("side-tab-members"));
+    });
+
+    it("本房间有任务时说明原因并禁用移出，不自动转到全局删除", async () => {
+      const { user, open, writes } = await setup("running", "busy");
+      const dialog = await open();
+      expect(dialog.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+      expect(dialog.getByText(/请先完成或停止 #general/, { selector: "small" })).toBeTruthy();
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      expect(submit).toHaveProperty("disabled", true);
+      await user.click(submit);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it.each([true, false])("未结束的提问也阻止移出，结束后可移出，已结束=%s", async (finished) => {
+      const { open, task, user, writes } = await setup("running", "offline");
+      task(finished);
+      const dialog = await open();
+      expect(dialog.getByRole("button", { name: "移出本房间" })).toHaveProperty(
+        "disabled",
+        !finished,
+      );
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(writes()).toEqual([]);
+    });
+
+    it.each([
+      ["菜单", false],
+      ["菜单", true],
+      ["确认框", false],
+      ["确认框", true],
+    ] as const)("%s 已打开时，移出按钮和说明跟随提问变化，已结束=%s", async (stage, finished) => {
+      const { user, row, task, writes } = await setup("running", "online");
+      if (finished) task(false);
+      fireEvent.contextMenu(row);
+      if (stage === "菜单") task(finished);
+      await user.click(screen.getByRole("menuitem", { name: "移出或删除…" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      if (stage === "确认框") {
+        expect(submit).toHaveProperty("disabled", finished);
+        if (!finished) submit.focus();
+        task(finished);
+      }
+      expect(submit).toHaveProperty("disabled", !finished);
+      expect(dialog.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+      expect(
+        dialog.getByText(finished ? /退出 #general/ : /请先完成或停止 #general/, {
+          selector: "small",
+        }),
+      ).toBeTruthy();
+      expect(document.activeElement).toBe(dialog.getByRole("button", { name: "取消" }));
+      await user.click(submit);
+      if (!finished) {
+        expect(writes()).toEqual([]);
+        await user.keyboard("{Escape}");
+      } else {
+        await screen.findByText("已移出当前房间。");
+        expect(writes().map((r) => r.body)).toEqual([expect.objectContaining({ scope: "room" })]);
+      }
+    });
+
+    it("弹窗只跟随该成员在本房间的未结束任务，保留所选范围和焦点", async () => {
+      const { user, task, open, writes } = await setup("running", "online");
+      const dialog = await open(true);
+      const submit = () => dialog.getByRole("button", { name: "移出本房间" });
+      task(false, { id: "00000000-0000-4000-8000-0000000000d1", roomId: "design" });
+      task(false, {
+        id: "00000000-0000-4000-8000-0000000000d2",
+        agentId: "00000000-0000-4000-8000-000000000003",
+      });
+      expect(submit()).toHaveProperty("disabled", false);
+      const all = dialog.getByRole("radio", { name: "从所有房间删除" });
+      await user.click(all);
+      task(false);
+      const queued = { id: "00000000-0000-4000-8000-0000000000d3", status: "queued" } as const;
+      task(false, queued);
+      task(true);
+      expect(all).toHaveProperty("checked", true);
+      expect(document.activeElement).toBe(all);
+      expect(dialog.getByRole("button", { name: "下线并删除" })).toHaveProperty("disabled", false);
+      await user.click(dialog.getByRole("radio", { name: "仅移出当前房间" }));
+      expect(submit()).toHaveProperty("disabled", true);
+      task(true, { ...queued, status: "completed" });
+      expect(submit()).toHaveProperty("disabled", false);
+      await user.keyboard("{Escape}");
+      expect(writes()).toEqual([]);
+    });
+
+    it("确认后复查名单期间有新任务，提示原因并拦住移出请求", async () => {
+      const { user, task, open, writes } = await setup("running", "online");
+      const dialog = await open();
+      fireEvent.click(dialog.getByRole("button", { name: "移出本房间" }));
+      task(false);
+      const error = await screen.findByRole("alertdialog", { name: "没能移出 helper" });
+      expect(within(error).getByText(/请先完成或停止 #general/)).toBeTruthy();
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(error.isConnected).toBe(false));
+    });
+
+    it("同一连接忙碌转空闲后可以直接移出，提交时仍核对成员和连接版本", async () => {
+      const { socket, helper, open, writes, user } = await setup("running", "busy");
+      const dialog = await open();
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      expect(submit).toHaveProperty("disabled", true);
+      const online = { ...helper, status: "online" } as const;
+      localApi.roomAgents = [online];
+      act(() => socket.serverEvent({ type: "presence.changed", participant: online }));
+      expect(submit).toHaveProperty("disabled", false);
+      await user.click(submit);
+      await screen.findByText("已移出当前房间。");
+      expect(writes().map((r) => r.body)).toEqual([
+        expect.objectContaining({ scope: "room", memberStatus: "online", revision }),
+      ]);
+    });
+
+    it.each(["online", "offline"] as const)(
+      "同名同运行时的手动接入或旧版成员没有入口 %s",
+      async (presence) => {
+        const { helper, socket, panel, writes, user } = await setup("running", presence);
+        const manual: Participant = { ...helper };
+        delete manual.managedRevision;
+        act(() => socket.serverEvent({ type: "presence.changed", participant: manual }));
+        fireEvent.contextMenu(panel.getByText("helper"));
+        expect(
+          within(screen.getByRole("menu")).queryByRole("menuitem", { name: "移出或删除…" }),
+        ).toBeNull();
+        await user.keyboard("{Escape}");
+        expect(writes()).toEqual([]);
+      },
+    );
+
+    it("换组后取消，回到新的更多按钮，只滚动成员列表直到整行可见", async () => {
+      const { user, open, socket, helper, writes } = await setup("running", "online");
+      await open(true);
+      act(() =>
+        socket.serverEvent({
+          type: "presence.changed",
+          participant: { ...helper, status: "offline" },
+        }),
+      );
+      const row = document.getElementById(`side-member-${helper.id}`)!;
+      const list = row.closest<HTMLElement>(".member-list")!;
+      const more = row.querySelector<HTMLElement>(".member-more")!;
+      vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 92, 280, 423));
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 806, 280, 52));
+      vi.spyOn(more, "getBoundingClientRect").mockReturnValue(new DOMRect(244, 816, 32, 32));
+      const outer = list.parentElement!;
+      const original = outer.scrollTop;
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(document.activeElement).toBe(more));
+      expect(list.scrollTop).toBe(858 - 515);
+      expect(outer.scrollTop).toBe(original);
+      expect(writes()).toEqual([]);
+    });
+
+    it.each(["room", "all"])("同 ID、同状态的重连也作废旧确认 %s", async (scope) => {
+      const { user, open, helper, writes } = await setup("running", "online");
+      const dialog = await open();
+      localApi.roomAgents = [
+        { ...helper, managedRevision: "00000000-0000-4000-8000-000000000082" },
+      ];
+      if (scope === "all") await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+      await user.click(
+        dialog.getByRole("button", { name: scope === "all" ? "下线并删除" : "移出本房间" }),
+      );
+      await screen.findByText(/Agent 状态已变化/);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it.each([
+      ["stopped", "online", "opencode"],
+      ["crashed", "busy", "opencode"],
+      ["stopped", "online", "claude"],
+      ["running", "online", "claude"],
+      ["stopped", "offline", "claude"],
+    ] as const)(
+      "%s / %s 同名成员与本机运行状态或运行时不符（%s）时没有入口",
+      async (status, presence, provider) => {
+        const { row, user, writes } = await setup(status, presence, provider);
+        fireEvent.contextMenu(row);
+        expect(
+          within(screen.getByRole("menu")).queryByRole("menuitem", { name: "移出或删除…" }),
+        ).toBeNull();
+        await user.keyboard("{Escape}");
+        expect(writes()).toEqual([]);
+      },
+    );
+
+    it.each([true, false])(
+      "确认期间在线成员离线，取消或关闭提示回到重建的行或更多按钮，更多按钮=%s",
+      async (more) => {
+        const { open, row, helper, user, writes, panel, socket } = await setup("running", "online");
+        const dialog = await open(more);
+        act(() =>
+          socket.serverEvent({
+            type: "presence.changed",
+            participant: { ...helper, status: "offline" },
+          }),
+        );
+        expect(row.isConnected).toBe(false);
+        if (more) {
+          await user.click(dialog.getByRole("button", { name: "移出本房间" }));
+          await screen.findByText(/Agent 状态已变化/);
+        }
+        await user.keyboard("{Escape}");
+        await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+        const entry = more
+          ? panel.getByRole("button", { name: "helper 的更多操作" })
+          : panel.getByText("helper").closest(".member");
+        expect(document.activeElement).toBe(entry);
+        expect(writes()).toEqual([]);
+      },
+    );
+
+    it.each(["room", "all"])("确认期间房间成员换成同名的另一位，复查拦截 %s", async (scope) => {
+      const { user, open, helper, writes } = await setup("running", "online");
+      const dialog = await open();
+      localApi.roomAgents = [{ ...helper, id: "00000000-0000-4000-8000-000000000033" }];
+      if (scope === "all") await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+      await user.click(
+        dialog.getByRole("button", { name: scope === "all" ? "下线并删除" : "移出本房间" }),
+      );
+      await screen.findByText(/Agent 状态已变化/);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it.each([
+      { status: "stopped" as const, pid: null },
+      { pid: 4243 },
+      { startedAt: "2025-01-01T00:00:00.000Z" },
+    ])("确认期间同名本机进程停止或重启，不删除配置 %j", async (change) => {
+      const { user, open, agent, writes } = await setup("running", "online");
+      const dialog = await open();
+      await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+      Object.assign(agent, change);
+      await user.click(dialog.getByRole("button", { name: "下线并删除" }));
+      await screen.findByText(/Agent 状态已变化/);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it("只移出本房间失败时保留配置，关闭提示回到入口，重新打开仍默认仅移出", async () => {
+      const { open, user, panel, writes, row, agent } = await setup("running", "online");
+      const dialog = await open();
+      localApi.deleteAgentFailure = "房间服务暂时不可用";
+      await user.click(dialog.getByRole("button", { name: "移出本房间" }));
+      const failure = within(await screen.findByRole("alertdialog", { name: "没能移出 helper" }));
+      expect(failure.getByText("房间服务暂时不可用")).toBeTruthy();
+      await user.click(failure.getByRole("button", { name: "关闭" }));
+      expect(writes()).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          body: expect.objectContaining({ scope: "room", revision }),
+        }),
+      ]);
+      expect(localApi.agents).toContain(agent);
+      expect(panel.getByText("helper")).toBeTruthy();
+      expect(document.activeElement).toBe(row);
+      const retry = await open();
+      expect(retry.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it.each([
+      ["running", "busy", "下线并删除"],
+      ["running", "online", "下线并删除"],
+      ["starting", "offline", "下线并删除"],
+      ["stopped", "offline", "删除"],
+      ["crashed", "offline", "删除"],
+    ] as const)(
+      "%s / %s 确认「%s」后只请求删除该 ID，保留重新接入入口",
+      async (status, presence, label) => {
+        const { user, open, agent, other, socket, helper, panel, writes } = await setup(
+          status,
+          presence,
+        );
+        const dialog = await open();
+        expect(screen.queryByRole("menu")).toBeNull();
+        expect(dialog.getByText(/历史消息和白板都会保留/)).toBeTruthy();
+        expect(dialog.getByText(/删除本机接入配置/)).toBeTruthy();
+        expect(Boolean(dialog.queryByText(/中断正在执行的任务/))).toBe(label === "下线并删除");
+        expect(document.activeElement).toBe(dialog.getByRole("button", { name: "取消" }));
+        expect(dialog.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+        expect(dialog.queryByRole("button", { name: label })).toBeNull();
+        await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+        expect(dialog.getByRole("button", { name: label }).classList.contains("btn-danger")).toBe(
+          true,
+        );
+        expect(writes()).toEqual([]);
+        await user.click(dialog.getByRole("button", { name: label }));
+        await screen.findByText("Agent 已删除。");
+        expect(writes()).toEqual([
+          expect.objectContaining({
+            method: "POST",
+            url: expect.stringMatching(new RegExp(`/api/local/agents/${agent.id}/remove-member$`)),
+            body: {
+              scope: "all",
+              roomId: "general",
+              memberId: helper.id,
+              revision,
+              memberStatus: presence,
+              status,
+              pid: agent.pid,
+              startedAt: agent.startedAt,
+            },
+            owner: "owner-secret",
+          }),
+        ]);
+        expect(localApi.agents).toEqual([other]);
+        act(() =>
+          socket.serverEvent({
+            type: "presence.changed",
+            participant: { ...helper, status: "offline" },
+          }),
+        );
+        expect(await panel.findByRole("button", { name: "重新接入 helper" })).toBeTruthy();
+        expect(document.activeElement).toBe(document.getElementById("side-tab-members"));
+      },
+    );
+
+    it("矮屏上菜单和选项或确认按钮可能重叠，原位连点不能改选或提交", async () => {
+      const { row, writes } = await setup("stopped", "offline");
+      const click = (target: HTMLElement, timeStamp: number) => {
+        const event = new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          detail: 1,
+          clientX: 472,
+          clientY: 204,
+        });
+        Object.defineProperty(event, "timeStamp", { value: timeStamp });
+        fireEvent(target, event);
+      };
+      fireEvent.contextMenu(row);
+      click(screen.getByRole("menuitem", { name: "移出或删除…" }), 1000);
+      const dialog = within(await screen.findByRole("alertdialog"));
+      click(dialog.getByText("从所有房间删除"), 1100);
+      expect(dialog.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+      click(dialog.getByRole("button", { name: "移出本房间" }), 1120);
+      expect(writes()).toEqual([]);
+      fireEvent.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+      const confirm = dialog.getByRole("button", { name: "删除" });
+      confirm.focus();
+      click(confirm, 1150);
+      expect(document.activeElement).toBe(dialog.getByRole("button", { name: "取消" }));
+      expect(writes()).toEqual([]);
+      click(confirm, 1600);
+      await screen.findByText("Agent 已删除。");
+      expect(writes()).toHaveLength(1);
+    });
+
+    it("更多按钮可切换；按 Esc、点遮罩或默认回车都取消并回焦，不下线", async () => {
+      const { user, panel, open, writes, row } = await setup("running", "busy");
+      fireEvent.contextMenu(panel.getByText("other"));
+      expect(screen.queryByRole("menuitem", { name: "移出或删除…" })).toBeNull();
+      await user.keyboard("{Escape}");
+      const more = panel.getByRole("button", { name: "helper 的更多操作" });
+      await user.click(more);
+      expect(more.getAttribute("aria-expanded")).toBe("true");
+      await user.click(more);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(more.getAttribute("aria-expanded")).toBe("false");
+      await user.click(more);
+      await user.keyboard("{ArrowUp}{Enter}");
+      await screen.findByRole("alertdialog");
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(document.activeElement).toBe(more);
+      await open();
+      await user.click(document.querySelector(".confirm-dialog-scrim")!);
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(document.activeElement).toBe(row);
+      await open();
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(document.activeElement).toBe(row);
+      expect(writes()).toEqual([]);
+    });
+
+    it("离线确认期间重新启动，不沿用旧确认；服务器拒绝时保留成员和错误原因", async () => {
+      const { user, open, agent, writes, panel } = await setup("stopped", "offline");
+      const first = await open();
+      await user.click(first.getByRole("radio", { name: "从所有房间删除" }));
+      agent.status = "running";
+      await user.click(first.getByRole("button", { name: "删除" }));
+      await screen.findByText(/Agent 状态已变化/);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      localApi.deleteAgentFailure = "请稍后重试";
+      const retry = await open();
+      await user.click(retry.getByRole("radio", { name: "从所有房间删除" }));
+      await user.click(retry.getByRole("button", { name: "下线并删除" }));
+      const failure = within(await screen.findByRole("alertdialog", { name: "没能删除 helper" }));
+      expect(failure.getByText("请稍后重试")).toBeTruthy();
+      await user.click(failure.getByRole("button", { name: "关闭" }));
+      expect(writes()).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          body: expect.objectContaining({ scope: "all", revision }),
+        }),
+      ]);
+      expect(panel.getByRole("button", { name: "helper 的设置" })).toBeTruthy();
+    });
   });
 
   it("成员右键菜单里的「换新会话」：调本机接口并提示结果，已安排时变灰，不在线时说明原因", async () => {

@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   Invocation,
   InvocationReport,
+  LocalJoinFields,
   MessagesResponse,
   Participant,
   QuotaJoinFields,
@@ -58,7 +59,7 @@ export async function fetchRooms(
   return ((await response.json()) as { rooms: RoomSummary[] }).rooms;
 }
 
-export type RoomClientOptions = {
+export type RoomClientOptions = LocalJoinFields & {
   serverUrl: string;
   roomId: string;
   username: string;
@@ -505,6 +506,7 @@ export class RoomClient {
           participantType: "agent",
           roomId: this.options.roomId,
           token: this.options.token,
+          ...(this.options.localLaunchId ? { localLaunchId: this.options.localLaunchId } : {}),
           ...(this.options.persona ? { persona: this.options.persona } : {}),
           ...(this.options.provider ? { provider: this.options.provider } : {}),
           // 让 Server 知道这个进程跑的是哪份代码：落后时由本机 Server 在它空闲后重启

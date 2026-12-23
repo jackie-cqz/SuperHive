@@ -402,6 +402,7 @@ export class AgentBridge {
       persona: string;
       provider: string;
       token: string;
+      localLaunchId?: string;
       access?: AgentAccessMode;
       /**
        * 附件缓存目录：各档都准备本地路径。只读档也能用读文件工具打开（下载是 Bridge 做的，不是 Agent 写），
@@ -505,6 +506,7 @@ export class AgentBridge {
         roomId: this.options.roomId,
         username: this.options.username,
         token: this.options.token,
+        ...(options.localLaunchId ? { localLaunchId: options.localLaunchId } : {}),
         persona: this.options.persona,
         provider: this.options.provider,
         // 让房间里的人看到这个 Agent 在本房间实际在哪个目录工作、房间工作区改了是否已生效

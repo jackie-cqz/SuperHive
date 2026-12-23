@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { confirmAction } from "./confirm-dialog";
+import { confirmAction, ConfirmChoice, type ConfirmOptions } from "./confirm-dialog";
 import { useDesktopTerminal } from "./terminal-dock";
 import { useSlowOps } from "./slow-ops";
 import { incidentAttentionForAgent, incidentsAvailable, useIncidents } from "./incidents-panel";
@@ -18,6 +18,7 @@ import { DiagnosticsContext, type DiagnosticsActions } from "./diagnostics-conte
 import { sendContribution } from "./contribution-send";
 import { installErrorReporter } from "./error-report";
 import { WorkspaceRefsContext } from "./workspace-refs";
+import { agentJoinsRoom } from "@superhive/protocol";
 import type {
   AgentCliTool,
   Attachment,
@@ -228,6 +229,73 @@ import {
 
 /** 房主页面核对「可清理任务目录」提醒数量的间隔，见下面的 useEffect */
 const WORKTREE_NOTICE_POLL_MS = 60_000;
+
+// 同名手动接入时成员 ID 也会复用，必须有服务端核实的这次接入版本。
+function matchesLocalMember(
+  member: Participant | undefined,
+  agent: LocalAgent,
+  roomId: string,
+): member is Participant & { managedRevision: string } {
+  return (
+    member?.roomId === roomId &&
+    member.type === "agent" &&
+    !!member.managedRevision &&
+    !member.access &&
+    !member.hidden &&
+    !member.roomBlocked &&
+    member.provider === agent.provider &&
+    member.username.toLocaleLowerCase() === agent.name.toLocaleLowerCase() &&
+    agentJoinsRoom(agent.roomScope, roomId) &&
+    (member.status === "offline" || agent.status === "running")
+  );
+}
+
+type MemberRemoval = {
+  agent: LocalAgent;
+  member: Participant & { managedRevision: string };
+  trigger: HTMLElement;
+  openingClick?: ConfirmOptions["openingClick"];
+};
+
+// 与 Server 的未结束任务判断一致。当前房间已收到的结束事件优先于跨房间列表。
+function busyInRoom(
+  member: Participant,
+  invocations: ReadonlyMap<string, Invocation>,
+  active: ReadonlyMap<string, Invocation>,
+) {
+  if (member.status === "busy") return true;
+  const blocksRemoval = (task: Invocation) =>
+    task.roomId === member.roomId &&
+    task.agentId === member.id &&
+    (isInFlight(task) || (task.status === "waiting_human" && !task.finishedAt));
+  for (const task of invocations.values()) if (blocksRemoval(task)) return true;
+  for (const task of active.values()) {
+    if (!invocations.has(task.id) && blocksRemoval(task)) return true;
+  }
+  return false;
+}
+
+// 在线、离线两组切换会重建成员行。按成员 ID 找回同一个入口，已移出时回到「成员」。
+function focusMember(id: string, trigger: HTMLElement) {
+  const row = document.getElementById(`side-member-${id}`);
+  const selector = trigger.classList.contains("member-more") ? ".member-more" : ".member";
+  const target = row?.querySelector<HTMLElement>(selector);
+  target?.focus({ preventScroll: true });
+  if (!row || !target || document.activeElement !== target) {
+    returnFocus(document.getElementById("side-tab-members"));
+    return;
+  }
+  // 换组后入口可能移到长名单另一端。只滚动名单，保留页面和抽屉位置。
+  const list = target.closest<HTMLElement>(".member-list");
+  if (!list) return;
+  const bounds = list.getBoundingClientRect();
+  const entry = row.getBoundingClientRect();
+  // 触屏的「⋯」比成员行矮，换组时也要让名字和状态一同可见。
+  const item =
+    target !== trigger && entry.height <= bounds.height ? entry : target.getBoundingClientRect();
+  if (item.top < bounds.top) list.scrollTop += Math.floor(item.top - bounds.top);
+  else if (item.bottom > bounds.bottom) list.scrollTop += Math.ceil(item.bottom - bounds.bottom);
+}
 
 export function App({
   guest,
@@ -758,6 +826,8 @@ export function App({
     [roomLocalAgents],
   );
   const [settingsAgentId, setSettingsAgentId] = useState<string | undefined>();
+  const removingAgents = useRef(new Map<string, string>());
+  const [pendingRemoval, setPendingRemoval] = useState<MemberRemoval>();
   /** 从报错的「查看日志」打开设置：日志先展开 */
   const [settingsLogsOpen, setSettingsLogsOpen] = useState(false);
   /** 「换个模型重试」正在选模型的那条调用 */
@@ -1054,6 +1124,10 @@ export function App({
     attentionRef,
     globalEventsRef,
   });
+  // 确认后再读两份名单期间仍可能收到任务事件。
+  const removalState = { participants, invocations: room.invocations, activeInvocations };
+  const removalStateRef = useRef(removalState);
+  removalStateRef.current = removalState;
   // 本机房间的来源：右边那一块按它去问接口、认身份（别人的房间另传一份，见 room-workspace.tsx）
   const localSource = useMemo<RoomSource>(
     () => ({
@@ -1598,6 +1672,7 @@ export function App({
       closeMobilePanel(false);
       // 设置里的身份和重新接入时的草稿都属于原房间，切走就关。
       setContextMenu(undefined);
+      setPendingRemoval(undefined);
       setAgentDialogOpen(false);
       setRejoinAgent(undefined);
       returnToAgentDialogRef.current = false;
@@ -3244,6 +3319,124 @@ export function App({
     ];
   }
 
+  function memberRemovalDialog({ agent, member: original, trigger, openingClick }: MemberRemoval) {
+    // 菜单只锁定操作对象。同一连接可以在忙碌和空闲间切换，断线、重连或换人不能沿用旧确认。
+    const current = participants.find((p) => p.id === original.id);
+    const member =
+      original.status !== "offline" &&
+      current?.status !== "offline" &&
+      current?.managedRevision === original.managedRevision &&
+      matchesLocalMember(current, agent, currentRoomId)
+        ? current
+        : original;
+    const live = agent.status !== "stopped" && agent.status !== "crashed";
+    const busyHere = busyInRoom(member, room.invocations, activeInvocations);
+    return (
+      <ConfirmChoice
+        title={t("移出或删除 {0}？", { 0: agent.name })}
+        message={t("历史消息和白板都会保留。")}
+        {...(openingClick ? { openingClick } : {})}
+        choices={[
+          {
+            value: "room",
+            label: t("仅移出当前房间"),
+            description: busyHere
+              ? t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId })
+              : t("退出 #{0}，保留配置和其他房间。", { 0: currentRoomId }),
+            disabled: busyHere,
+            confirmLabel: t("移出本房间"),
+          },
+          {
+            value: "all",
+            label: t("从所有房间删除"),
+            description: live
+              ? t("中断正在执行的任务，删除本机接入配置。")
+              : t("删除本机接入配置，之后需重新接入。"),
+            confirmLabel: live ? t("下线并删除") : t("删除"),
+            danger: true,
+          },
+        ]}
+        onClose={(scope) => {
+          setPendingRemoval(undefined);
+          focusMember(member.id, trigger);
+          if (scope) void removeMemberAgent(agent, member, trigger, scope);
+        }}
+      />
+    );
+  }
+
+  async function removeMemberAgent(
+    agent: LocalAgent,
+    member: MemberRemoval["member"],
+    trigger: HTMLElement,
+    scope: "room" | "all",
+  ) {
+    if (currentRoomIdRef.current !== currentRoomId) return;
+    if (removingAgents.current.has(agent.id)) return;
+    const roomOnly = scope === "room";
+    const progress = roomOnly ? t("正在移出…") : t("正在删除…");
+    removingAgents.current.set(agent.id, progress);
+    setGotoNotice(progress);
+    try {
+      // 操作前重新读取两份名单，按各自的 ID 核对。弹窗期间换人、重新上线或移出均需重选。
+      const [current, roster] = await Promise.all([
+        local.refreshAgent(agent.id),
+        loadRoomAgents(currentRoomId),
+      ]);
+      const latest = removalStateRef.current;
+      const sameMember = (item: Participant) =>
+        item.id === member.id &&
+        item.managedRevision === member.managedRevision &&
+        item.status === member.status &&
+        matchesLocalMember(item, agent, currentRoomId);
+      if (
+        currentRoomIdRef.current !== currentRoomId ||
+        !current ||
+        current.name !== agent.name ||
+        current.provider !== agent.provider ||
+        current.status !== agent.status ||
+        current.pid !== agent.pid ||
+        current.startedAt !== agent.startedAt ||
+        !matchesLocalMember(member, current, currentRoomId) ||
+        !roster.some(sameMember) ||
+        !latest.participants.some(sameMember)
+      ) {
+        throw new Error(t("Agent 状态已变化，请重新打开成员菜单确认。"));
+      }
+      if (roomOnly && busyInRoom(member, latest.invocations, latest.activeInvocations)) {
+        throw new Error(t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId }));
+      }
+      // GET 后仍可能发生重连。两种范围都让 Server 在真正操作时核对原确认。
+      await local.remove(agent.id, {
+        scope,
+        roomId: currentRoomId,
+        memberId: member.id,
+        revision: member.managedRevision,
+        memberStatus: member.status,
+        status: agent.status,
+        pid: agent.pid,
+        startedAt: agent.startedAt,
+      });
+      if (document.activeElement === trigger || document.activeElement === document.body)
+        returnFocus(document.getElementById("side-tab-members"));
+      setGotoNotice(roomOnly ? t("已移出当前房间。") : t("Agent 已删除。"));
+    } catch (reason) {
+      setGotoNotice(undefined);
+      // 窄屏上成员抽屉盖着聊天区的错误条。
+      await confirmAction({
+        title: roomOnly
+          ? t("没能移出 {0}", { 0: agent.name })
+          : t("没能删除 {0}", { 0: agent.name }),
+        message: reason instanceof Error ? reason.message : String(reason),
+        confirmLabel: t("关闭"),
+        acknowledge: true,
+      });
+      if (currentRoomIdRef.current === currentRoomId) focusMember(member.id, trigger);
+    } finally {
+      removingAgents.current.delete(agent.id);
+    }
+  }
+
   /**
    * 成员右键：@ 它、复制名字；Agent 还能设为主 Agent、看任务、打开设置、重启 / 停止 / 启动；
    * 房主对访客还能续期、让他进别的房间、暂停、移出。
@@ -3257,10 +3450,45 @@ export function App({
     // 预览弹窗等 portal 里的右击会冒泡到这里，那不是在对它右击
     if (isPortalBubble(event)) return;
     event.preventDefault();
+    if (anchor && contextMenu?.anchor === anchor) {
+      closeContextMenu();
+      return;
+    }
+    const trigger = anchor ?? event.currentTarget.querySelector<HTMLElement>(".member");
+    const items = memberMenuItems(participant, participant.username);
+    // 只从成员栏删除，聊天记录里点头像不提供跨房间的删除操作。
+    const agent =
+      isOwner && !guest && local.canManage && participant.type === "agent" && !participant.access
+        ? localAgentFor(participant.username)
+        : undefined;
+    if (trigger && agent && matchesLocalMember(participant, agent, currentRoomId)) {
+      const removing = removingAgents.current.get(agent.id);
+      items.push("separator", {
+        label: removing ?? t("移出或删除…"),
+        disabled: !!removing,
+        onSelect: (click) =>
+          setPendingRemoval({
+            agent,
+            member: participant,
+            trigger,
+            openingClick:
+              click && (click.clientX || click.clientY)
+                ? { clientX: click.clientX, clientY: click.clientY, timeStamp: click.timeStamp }
+                : undefined,
+          }),
+      });
+    }
     setContextMenu({
-      ...(anchor ? anchoredMenuPoint(anchor) : contextMenuPoint(event)),
+      ...(anchor
+        ? {
+            ...anchoredMenuPoint(anchor),
+            onTriggerExpanded: (open: boolean) =>
+              anchor.setAttribute("aria-expanded", String(open)),
+          }
+        : contextMenuPoint(event)),
       title: participant.username,
-      items: memberMenuItems(participant, participant.username),
+      items,
+      scrollable: true,
     });
   }
 
@@ -4027,6 +4255,7 @@ export function App({
       )}
       {shortcutsOpen && <ShortcutsHelp onClose={closeShortcuts} />}
       {contextMenu && <ContextMenu menu={contextMenu} onClose={closeContextMenu} />}
+      {pendingRemoval && memberRemovalDialog(pendingRemoval)}
       {gotoNotice && (
         <div className="goto-toast" role="status">
           {gotoNotice}

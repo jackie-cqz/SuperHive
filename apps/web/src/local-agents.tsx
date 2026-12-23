@@ -33,6 +33,7 @@ import type {
   RemoteJoinRemoveResponse,
   RemoteJoinResponse,
   LocalAgent,
+  RemoveAgentMemberRequest,
   RemovedLocalAgent,
   LocalAgentsResponse,
   LocalAgentMcpResponse,
@@ -225,7 +226,10 @@ export type LocalAgentsState = {
   revealWorkspaceFile(roomId: string, source: string, path: string): Promise<void>;
   /** 产物 / 聊天附件：按原文件名放一份副本，用本机应用打开或在访达里选中（只限本机） */
   openAttachment(roomId: string, attachmentId: string, mode: "open" | "reveal"): Promise<void>;
-  remove(id: string): Promise<void>;
+  /** 变更成员范围前拉取最新配置，不使用上次轮询的状态。 */
+  refreshAgent(id: string): Promise<LocalAgent | undefined>;
+  /** 设置页直接管理配置。成员菜单必须携带本次连接的确认和范围。 */
+  remove(id: string, expected?: RemoveAgentMemberRequest): Promise<void>;
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
@@ -724,15 +728,27 @@ export function useLocalAgents(
   const [autoUpdate, setAutoUpdateState] = useState<boolean | undefined>();
   const [currentVersion, setCurrentVersion] = useState<AgentCodeVersion | undefined>();
   const [agentsLoaded, setAgentsLoaded] = useState(false);
-  const refreshAgents = useCallback(async () => {
+  const removalVersion = useRef(0);
+  const reloadAgents = useCallback(async () => {
+    const version = removalVersion.current;
     const response = await request("/api/local/agents");
     const body = (await response.json()) as LocalAgentsResponse;
+    // 删除前发出的轮询可能最后才返回，不能把已删除的成员放回可操作名单。
+    if (version !== removalVersion.current) return [];
     setAgents(body.agents);
     setAgentsLoaded(true);
     setRemovedAgents(body.removedAgents ?? []);
     setAutoUpdateState(body.autoUpdate);
     setCurrentVersion(body.currentVersion);
+    return body.agents;
   }, [request]);
+  const refreshAgents = useCallback(async () => {
+    await reloadAgents();
+  }, [reloadAgents]);
+  const refreshAgent = useCallback(
+    async (id: string) => (await reloadAgents()).find((agent) => agent.id === id),
+    [reloadAgents],
+  );
   const setAutoUpdate = useCallback(
     async (next: boolean) => {
       const response = await request("/api/local/agents/auto-update", {
@@ -870,13 +886,33 @@ export function useLocalAgents(
     [request],
   );
 
-  const remove = useCallback(
-    async (id: string) => {
-      await request(`/api/local/agents/${id}`, { method: "DELETE" });
+  const remove = useCallback<LocalAgentsState["remove"]>(
+    async (id, expected) => {
+      const agent = agents.find((item) => item.id === id);
+      if (expected) {
+        await request(`/api/local/agents/${id}/remove-member`, {
+          method: "POST",
+          body: JSON.stringify(expected),
+        });
+      } else {
+        await request(`/api/local/agents/${id}`, { method: "DELETE" });
+      }
+      removalVersion.current++;
+      if (expected?.scope === "room") {
+        void refreshAgents().catch(() => undefined);
+        return;
+      }
       setAgents((current) => current.filter((item) => item.id !== id));
-      await refreshAgents();
+      if (!agent) return refreshAgents();
+      // 已经删成功，名单刷新失败也不提示删除失败。先按 Server 保留的三项信息显示「重新接入」。
+      const { name, provider, cwd } = agent;
+      setRemovedAgents((current) => [
+        ...current.filter((item) => item.name.toLocaleLowerCase() !== name.toLocaleLowerCase()),
+        { name, provider, cwd },
+      ]);
+      void refreshAgents().catch(() => undefined);
     },
-    [request, refreshAgents],
+    [agents, request, refreshAgents],
   );
 
   const hideMember = useCallback(
@@ -1940,6 +1976,7 @@ export function useLocalAgents(
     removedAgents,
     hideMember,
     refreshAgents,
+    refreshAgent,
     autoUpdate,
     setAutoUpdate,
     currentVersion,

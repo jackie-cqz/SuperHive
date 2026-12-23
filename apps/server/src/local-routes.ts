@@ -15,6 +15,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
   agentRoomScopeSchema,
   type AgentRoomScope,
+  type LocalAgent,
+  removeAgentMemberRequestSchema,
+  type RemoveAgentMemberRequest,
+  withAgentRoom,
   createLocalAgentRequestSchema,
   launchModelsRequestSchema,
   localAgentAutoUpdateSchema,
@@ -173,6 +177,7 @@ type Level = "owner" | "here";
 
 export type LocalRoomActions = {
   members?: {
+    canRemove?(agent: LocalAgent, expected: RemoveAgentMemberRequest): boolean;
     changeScope?(name: string, scope: AgentRoomScope): void;
     removedAgents(): import("@superhive/protocol").RemovedLocalAgent[];
     requireRemoved(id: string, name?: string, roomId?: string): void;
@@ -1974,20 +1979,65 @@ export function registerLocalAgentRoutes(
     }
   });
 
+  async function deleteAgent(request: FastifyRequest, caller: LocalCaller, agent: LocalAgent) {
+    await supervisor!.remove(agent.id);
+    const disconnected = rooms.members?.agentRemoved?.(agent.name);
+    audit(request, caller, { key: "im.audit.agentDeleted", params: { name: agent.name } }, true);
+    await disconnected;
+  }
+
+  // 成员菜单必须带原连接的确认。独立路径使旧 Server 无法忽略校验而执行普通删除。
+  app.post<{ Params: { id: string } }>(
+    "/api/local/agents/:id/remove-member",
+    async (request, reply) => {
+      const caller = authorize(request, reply);
+      if (!caller) return reply;
+      const input = removeAgentMemberRequestSchema.safeParse(request.body);
+      if (!input.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        const agent = supervisor!.get(request.params.id);
+        const expected = input.data;
+        if (
+          agent.status !== expected.status ||
+          agent.pid !== expected.pid ||
+          agent.startedAt !== expected.startedAt ||
+          !rooms.members?.canRemove?.(agent, expected)
+        ) {
+          return reply.code(409).send({
+            code: "AGENT_MEMBER_CHANGED",
+            ...errorText(serverText("error.localAgent.memberChanged")),
+          });
+        }
+        // 归属核实和修改范围或开始停止进程之间不能等待异步操作。
+        if (expected.scope === "room") {
+          if (!rooms.members.changeScope)
+            return reply.code(400).send(errorText(serverText("error.request.invalid")));
+          rooms.members.changeScope(
+            agent.name,
+            withAgentRoom(agent.roomScope, expected.roomId, false),
+          );
+          audit(
+            request,
+            caller,
+            { key: "im.audit.agentRooms", params: { name: agent.name } },
+            true,
+          );
+        } else {
+          await deleteAgent(request, caller, agent);
+        }
+        return reply.code(204).send();
+      } catch (error) {
+        return fail(reply, error);
+      }
+    },
+  );
+
   app.delete<{ Params: { id: string } }>("/api/local/agents/:id", async (request, reply) => {
     const caller = authorize(request, reply);
     if (!caller) return reply;
     try {
-      const name = supervisor!.list().find((agent) => agent.id === request.params.id)?.name;
-      await supervisor!.remove(request.params.id);
-      const disconnected = name ? rooms.members?.agentRemoved?.(name) : undefined;
-      audit(
-        request,
-        caller,
-        { key: "im.audit.agentDeleted", params: { name: name ?? request.params.id } },
-        true,
-      );
-      await disconnected;
+      await deleteAgent(request, caller, supervisor!.get(request.params.id));
       return reply.code(204).send();
     } catch (error) {
       return fail(reply, error);

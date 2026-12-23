@@ -53,6 +53,7 @@ import {
   clientErrorReportSchema,
   telemetryClientRequestSchema,
   parseMentions,
+  agentJoinsRoom,
   withAgentRoom,
   createRoomRequestSchema,
   updateRoomRequestSchema,
@@ -328,6 +329,8 @@ type Connection = {
   lastHeartbeat: number;
   /** 连接来自 Server 所在的这台电脑（握手时按 isLocal 判断） */
   local: boolean;
+  /** 仅本机管家拉起的 Bridge 带有，不进入公开成员信息。 */
+  localLaunchId?: string;
   /** Agent 加入时上报的代码版本 */
   version?: AgentCodeVersion | undefined;
   /** Agent 加入时上报的本房间工作目录 */
@@ -2550,6 +2553,52 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ),
     },
     members: {
+      canRemove(agent, expected) {
+        // 成员 ID 按房间和名字复用。只有最后一次接入核实过归属，离线时才仍可操作。
+        const member = database.getParticipant(expected.memberId);
+        if (
+          !member ||
+          member.roomId !== expected.roomId ||
+          member.type !== "agent" ||
+          member.managedRevision !== expected.revision ||
+          member.status !== expected.memberStatus ||
+          member.hidden ||
+          member.roomBlocked ||
+          guestSessionOf(member) ||
+          member.provider !== agent.provider ||
+          member.username !== agent.name ||
+          !agentJoinsRoom(agent.roomScope, member.roomId) ||
+          !database.isManagedMember(member.id, agent.id) ||
+          localAgents?.isRemoving(agent.name)
+        )
+          return false;
+        const current = onlineAgent(member.roomId, agent.name);
+        if (
+          member.status === "offline"
+            ? !!current
+            : agent.status !== "running" ||
+              current?.participant?.managedRevision !== expected.revision
+        )
+          return false;
+        // 全局停止会涉及同名连接和任务。另一房间有同名手工连接时也不能代它确认。
+        for (const connection of connections) {
+          const other = connection.participant;
+          if (
+            other?.type !== "agent" ||
+            other.username.toLocaleLowerCase() !== agent.name.toLocaleLowerCase()
+          )
+            continue;
+          if (expected.scope === "room" && other.roomId !== member.roomId) continue;
+          if (
+            connection.socket.readyState !== connection.socket.OPEN ||
+            !connection.localLaunchId ||
+            database.matchLocalLaunch(agent.name, agent.provider, connection.localLaunchId) !==
+              agent.id
+          )
+            return false;
+        }
+        return true;
+      },
       changeScope(name, scope) {
         for (const id of database.setAgentRoomScope(name, scope)) {
           syncRoomAgent(id, name);
@@ -12491,8 +12540,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         const existingConnection = namedConnections?.values().next().value;
         const existingParticipant = existingConnection?.participant;
         if (
-          existingParticipant &&
-          (event.participantType !== "human" || existingParticipant.type !== "human")
+          (existingParticipant &&
+            (event.participantType !== "human" || existingParticipant.type !== "human")) ||
+          (event.participantType === "agent" && localAgents?.isRemoving(event.username))
         ) {
           send(socket, {
             type: "error",
@@ -12502,12 +12552,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           return;
         }
         try {
+          // 不能根据回环地址、名字、运行时或共享房主凭据推断它由本机启动。
+          const managedAgentId =
+            localAgents &&
+            event.participantType === "agent" &&
+            principal.kind === "admin" &&
+            connection.local &&
+            !connection.tunnel &&
+            event.provider &&
+            event.localLaunchId
+              ? database.matchLocalLaunch(event.username, event.provider, event.localLaunchId)
+              : undefined;
           const participant =
             existingParticipant ??
             database.upsertParticipant({
               roomId: event.roomId,
               username: event.username,
               type: event.participantType,
+              ...(managedAgentId ? { managedAgentId } : {}),
               ...(event.persona ? { persona: event.persona } : {}),
               ...(event.provider ? { provider: event.provider } : {}),
             });
@@ -12526,6 +12588,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             return;
           }
           connection.participant = participant;
+          if (managedAgentId && event.localLaunchId) connection.localLaunchId = event.localLaunchId;
           connection.lastHeartbeat = Date.now();
           if (
             participant.type !== "agent" ||

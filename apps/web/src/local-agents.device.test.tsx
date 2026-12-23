@@ -123,6 +123,39 @@ describe("房主设备上的本机功能", () => {
     expect(calls.some((call) => call.url.includes("/api/local/approvals"))).toBe(false);
   });
 
+  it("删除已成功，随后的刷新失败或旧轮询晚到都不能把它放回可操作名单", async () => {
+    let deleted = false;
+    const calls = fakeServer(({ url, method }) => {
+      if (url.endsWith(`/agents/${agent.id}`) && method === "DELETE") {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      if (deleted && url.endsWith("/agents")) return json({ error: "offline" }, 503);
+      return undefined;
+    });
+    const { result } = renderHook(() => useLocalAgents("", false, DEVICE_TOKEN));
+    await waitFor(() => expect(result.current.agents).toEqual([agent]));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      await gate;
+      return json({ agents: [agent] });
+    });
+    const stale = result.current.refreshAgents();
+    await act(() => result.current.remove(agent.id));
+    release();
+    await act(() => stale);
+    const writes = calls.filter(({ method }) => method === "DELETE");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.headers.get("Authorization")).toBe(`Bearer ${DEVICE_TOKEN}`);
+    expect(result.current.agents).toEqual([]);
+    expect(result.current.removedAgents).toEqual([
+      { name: agent.name, provider: agent.provider, cwd: agent.cwd },
+    ]);
+  });
+
   it("本机 Agent 关着：房主照样能用消息保留和数据占用（本机带房主令牌、设备带设备令牌），Agent 功能还是收着", async () => {
     for (const owner of [
       { mode: "local", ownerToken: "owner-token", hostLabel: "studio-mac" },

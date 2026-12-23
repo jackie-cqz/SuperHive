@@ -313,8 +313,13 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
   const username = parsed.values.name;
   // 也可经环境变量传入：由本机 Hive Server 拉起时用它，避免 token 出现在进程参数里
   const token = parsed.values.token ?? process.env.HIVE_AGENT_TOKEN;
+  const localLaunchId =
+    !parsed.values.token && process.env.HIVE_SUPERVISOR_PID
+      ? process.env.HIVE_AGENT_LAUNCH_ID
+      : undefined;
   // 读完就从环境里删掉：各运行时都继承本进程的环境，Agent 执行的命令能读到它（join token 有房主权限）
   delete process.env.HIVE_AGENT_TOKEN;
+  delete process.env.HIVE_AGENT_LAUNCH_ID;
   if (!serverUrl || !username || !token)
     throw new Error(`缺少 --server、--name 或 --token。\n${usage}`);
   sweepStaleHiveMcpConfigs();
@@ -861,6 +866,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         persona: roomPersona?.roomId === stackRoomId ? roomPersona.persona : persona,
         provider,
         token: token!,
+        ...(localLaunchId ? { localLaunchId } : {}),
         access,
         attachmentCacheDir,
         ...(attachmentDirRestricted ? { attachmentServerPath: false } : {}),

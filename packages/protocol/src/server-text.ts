@@ -1985,6 +1985,10 @@ export const serverTexts = {
     zh: "Agent 的配置在批准后变了，已停下没有启动，请重新申请批准。",
     en: "The agent's configuration changed after approval, so it was stopped instead of started. Request approval again.",
   },
+  "error.localAgent.memberChanged": {
+    zh: "无法确认这个成员仍对应原来的本机 Agent，请重新打开成员菜单。",
+    en: "This member could not be matched to the same local agent. Reopen the member menu.",
+  },
   "error.localAgent.cwdAbsolute": {
     zh: "工作目录需要是绝对路径，例如 /Users/me/project。",
     en: "The working directory must be an absolute path, such as /Users/me/project.",
