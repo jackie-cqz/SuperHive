@@ -77,7 +77,7 @@
   font-weight: var(--weight-medium);
 }
 
-/* 待答和放行的英文都以 Waiting for 开头。窄栏写短语，保留原文给读屏、任务提示和详情。 */
+/* 待答和放行的英文都以 Waiting for 开头。窄栏写短语，保留原文给读屏和任务提示。 */
 @container member-line (max-width: 340px) {
   .member-brief.warning:not(.member-limit):lang(en),
   .member-badges:not(:empty) + .member-brief.warning {
@@ -97,6 +97,25 @@
   content: attr(data-short);
   content: attr(data-short) / "";
   font-size: var(--short-size, 0px);
+}
+
+/* 展开后按扣除齿轮和提及按钮的实际行宽判断。英文放行状态和间距约占 151px，给摘要留约 80px。 */
+.member-work.waiting:lang(en) {
+  container: member-work / inline-size;
+}
+
+@container member-work (max-width: 230px) {
+  .member-work > [data-short] {
+    font-size: 0;
+  }
+
+  .member-work > [data-short]::before {
+    content: attr(data-short);
+    content: attr(data-short) / "";
+    font-size: var(--text-xs);
+    /* 按行顶对齐，避免和零字号原文的基线差撑高任务行。 */
+    vertical-align: top;
+  }
 }
 
 /* 有提醒就让出计时的位置。异常标签、名字和计时都排好后，才用余宽放模型或「执行中」。 */

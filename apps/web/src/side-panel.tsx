@@ -553,7 +553,9 @@ export function SidePanel({
                                     task?.attention ? "member-work waiting" : "member-work"
                                   }
                                 >
-                                  <span>{task?.attention ?? task?.status ?? t("正在处理")}</span>
+                                  <span data-short={task?.shortAttention}>
+                                    {task?.attention ?? task?.status ?? t("正在处理")}
+                                  </span>
                                   {task?.preview && <span>{task.preview}</span>}
                                 </small>
                               )}
@@ -897,7 +899,7 @@ export type AgentTaskSummary = {
   preview?: string | undefined;
   /** 停下在等人处理：「等你回答」「等你放行」「等你决定」，点了先跳过去 */
   attention?: string | undefined;
-  /** 窄栏只显示简短的待办种类，悬停与展开时仍说明在等谁。 */
+  /** 窄栏可用的待办短标签，完整状态保留在任务提示和读屏文本里。 */
   shortAttention?: string | undefined;
   /** 正在执行的那一轮从什么时候开始 */
   runningSince?: string | undefined;

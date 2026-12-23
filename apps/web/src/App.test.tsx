@@ -7612,6 +7612,14 @@ describe("App mention autocomplete", () => {
     expect(row.querySelector(".member-brief.warning")?.textContent).toBe("等你回答");
     expect(row.querySelector(".member-limit")).toBeNull();
     expect(row.querySelector(".member-elapsed")).toBeTruthy();
+    // 展开后的任务行也要有窄栏短标签，同时保留完整状态和任务摘要。
+    const details = screen.getByRole("button", { name: "显示详情" });
+    fireEvent.click(details);
+    const work = row.querySelector(".member-work.waiting")!;
+    expect(work.firstElementChild?.getAttribute("data-short")).toBe("待回答");
+    expect(work.firstElementChild?.textContent).toBe("等你回答");
+    expect(work.lastElementChild?.textContent).toBe("迁一下数据");
+    fireEvent.click(details);
     const shadow = () => document.querySelector(".message-list")!.shadowRoot!;
     // 先跳到等你回答的那条提问并高亮
     await user.click(row);
