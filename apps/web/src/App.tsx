@@ -230,11 +230,16 @@ import {
 /** 房主页面核对「可清理任务目录」提醒数量的间隔，见下面的 useEffect */
 const WORKTREE_NOTICE_POLL_MS = 60_000;
 
-// 手动接入的成员也可能和另一房间的本机配置同名。在线成员不能指向已停的同名进程。
-function matchesLocalMember(member: Participant | undefined, agent: LocalAgent, roomId: string) {
+// 同名手动接入时成员 ID 也会复用，必须有服务端核实的这次接入版本。
+function matchesLocalMember(
+  member: Participant | undefined,
+  agent: LocalAgent,
+  roomId: string,
+): member is Participant & { managedRevision: string } {
   return (
     member?.roomId === roomId &&
     member.type === "agent" &&
+    !!member.managedRevision &&
     !member.access &&
     !member.hidden &&
     !member.roomBlocked &&
@@ -251,8 +256,20 @@ function focusMember(id: string, trigger: HTMLElement) {
   const selector = trigger.classList.contains("member-more") ? ".member-more" : ".member";
   const target = row?.querySelector<HTMLElement>(selector);
   target?.focus({ preventScroll: true });
-  if (!target || document.activeElement !== target)
+  if (!row || !target || document.activeElement !== target) {
     returnFocus(document.getElementById("side-tab-members"));
+    return;
+  }
+  // 换组后入口可能移到长名单另一端。只滚动名单，保留页面和抽屉位置。
+  const list = target.closest<HTMLElement>(".member-list");
+  if (!list) return;
+  const bounds = list.getBoundingClientRect();
+  const entry = row.getBoundingClientRect();
+  // 触屏的「⋯」比成员行矮，换组时也要让名字和状态一同可见。
+  const item =
+    target !== trigger && entry.height <= bounds.height ? entry : target.getBoundingClientRect();
+  if (item.top < bounds.top) list.scrollTop += Math.floor(item.top - bounds.top);
+  else if (item.bottom > bounds.bottom) list.scrollTop += Math.ceil(item.bottom - bounds.bottom);
 }
 
 export function App({
@@ -3276,7 +3293,7 @@ export function App({
 
   async function removeMemberAgent(
     agent: LocalAgent,
-    member: Participant,
+    member: Participant & { managedRevision: string },
     trigger: HTMLElement,
     click?: ReactMouseEvent<HTMLButtonElement>,
   ) {
@@ -3284,12 +3301,15 @@ export function App({
     // 本房间有未结束的任务时，Server 会拒绝移出。别的房间在忙不影响这里。
     const busyHere =
       member.status === "busy" ||
-      [...activeInvocations.values(), ...room.invocations.values()].some(
-        (invocation) =>
+      [...activeInvocations.values(), ...room.invocations.values()].some((item) => {
+        const invocation = room.invocations.get(item.id) ?? item;
+        return (
           invocation.roomId === currentRoomId &&
-          invocation.agentName.toLocaleLowerCase() === member.username.toLocaleLowerCase() &&
-          isInFlight(room.invocations.get(invocation.id) ?? invocation),
-      );
+          invocation.agentId === member.id &&
+          (isInFlight(invocation) ||
+            (invocation.status === "waiting_human" && !invocation.finishedAt))
+        );
+      });
     const scope = await confirmChoice({
       title: t("移出或删除 {0}？", { 0: agent.name }),
       message: t("历史消息和白板都会保留。"),
@@ -3330,6 +3350,7 @@ export function App({
       ]);
       const sameMember = (item: Participant) =>
         item.id === member.id &&
+        item.managedRevision === member.managedRevision &&
         item.status === member.status &&
         matchesLocalMember(item, agent, currentRoomId);
       if (
@@ -3346,15 +3367,17 @@ export function App({
       ) {
         throw new Error(t("Agent 状态已变化，请重新打开成员菜单确认。"));
       }
-      if (roomOnly) {
-        // 只提交当前房间的一条变更，保留其他房间及是否跟随新房间的设置。
-        await roomRequest(`/api/rooms/${encodeURIComponent(currentRoomId)}`, "PATCH", {
-          agentChanges: [{ id: agent.id, join: false }],
-        });
-      } else {
-        // 删除接口会先下线，不另外发停止请求。
-        await local.remove(agent.id);
-      }
+      // GET 后仍可能发生重连。两种范围都让 Server 在真正操作时核对原确认。
+      await local.remove(agent.id, {
+        scope,
+        roomId: currentRoomId,
+        memberId: member.id,
+        revision: member.managedRevision,
+        memberStatus: member.status,
+        status: agent.status,
+        pid: agent.pid,
+        startedAt: agent.startedAt,
+      });
       if (document.activeElement === trigger || document.activeElement === document.body)
         returnFocus(document.getElementById("side-tab-members"));
       setGotoNotice(roomOnly ? t("已移出当前房间。") : t("Agent 已删除。"));

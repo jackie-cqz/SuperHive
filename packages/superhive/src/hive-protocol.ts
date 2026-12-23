@@ -31,6 +31,8 @@ export type QuotaWindow = {
 export type AgentQuotaEvent = { type: "agent.quota"; quota: QuotaWindow[] };
 /** participant.join 中可选的额度查询确认。 */
 export type QuotaJoinFields = { pendingQuotaRequestId?: string };
+/** 仅在 participant.join 中发给启动这个 Bridge 的本机 Server。 */
+export type LocalJoinFields = { localLaunchId?: string };
 export type QuotaRefreshEvent = { type: "quota.refresh"; agentId: string };
 export type AgentQuotaResultEvent = {
   type: "agent.quota.result";
@@ -48,6 +50,7 @@ export type Participant = {
   roomId: string;
   username: string;
   roomSinceSeq?: number;
+  managedRevision?: string;
   type: ParticipantType;
   status: ParticipantStatus;
   /** 角色描述：房主或 Agent 在 Hive 里设过的身份优先，没设过是接入时 --room-persona 或 --persona 报的 */

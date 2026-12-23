@@ -33,6 +33,7 @@ import type {
   RemoteJoinRemoveResponse,
   RemoteJoinResponse,
   LocalAgent,
+  RemoveAgentMemberRequest,
   RemovedLocalAgent,
   LocalAgentsResponse,
   LocalAgentMcpResponse,
@@ -227,7 +228,8 @@ export type LocalAgentsState = {
   openAttachment(roomId: string, attachmentId: string, mode: "open" | "reveal"): Promise<void>;
   /** 变更成员范围前拉取最新配置，不使用上次轮询的状态。 */
   refreshAgent(id: string): Promise<LocalAgent | undefined>;
-  remove(id: string): Promise<void>;
+  /** 设置页直接管理配置。成员菜单必须携带本次连接的确认和范围。 */
+  remove(id: string, expected?: RemoveAgentMemberRequest): Promise<void>;
   logs(id: string): Promise<string[]>;
   /** 列目录；drives 是 Windows 的「此电脑」（列出所有盘，盘符根目录往上一级） */
   directories(path?: string, options?: { drives?: boolean }): Promise<LocalDirectoryListing>;
@@ -885,10 +887,21 @@ export function useLocalAgents(
   );
 
   const remove = useCallback<LocalAgentsState["remove"]>(
-    async (id) => {
+    async (id, expected) => {
       const agent = agents.find((item) => item.id === id);
-      await request(`/api/local/agents/${id}`, { method: "DELETE" });
+      if (expected) {
+        await request(`/api/local/agents/${id}/remove-member`, {
+          method: "POST",
+          body: JSON.stringify(expected),
+        });
+      } else {
+        await request(`/api/local/agents/${id}`, { method: "DELETE" });
+      }
       removalVersion.current++;
+      if (expected?.scope === "room") {
+        void refreshAgents().catch(() => undefined);
+        return;
+      }
       setAgents((current) => current.filter((item) => item.id !== id));
       if (!agent) return refreshAgents();
       // 已经删成功，名单刷新失败也不提示删除失败。先按 Server 保留的三项信息显示「重新接入」。

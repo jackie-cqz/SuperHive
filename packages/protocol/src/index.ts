@@ -293,6 +293,8 @@ export const participantSchema = z.object({
   avatar: agentAvatarSchema.optional().catch(undefined),
   roomSinceSeq: z.number().int().nonnegative().optional(),
   roomBlocked: z.boolean().optional(),
+  /** 服务端核实由本机启动的成员，每次加入都会换一个版本。与进程的私有启动标记无关。 */
+  managedRevision: z.string().uuid().optional(),
   hidden: z.boolean().optional(),
 });
 
@@ -520,6 +522,8 @@ export const participantJoinEventSchema = z.object({
   participantType: participantTypeSchema,
   roomId: z.string().trim().min(1).max(64).default("general"),
   token: z.string().min(1).max(256),
+  /** 仅本机拉起的 Bridge 随加入发送。不得回传到成员、快照或日志。 */
+  localLaunchId: z.string().uuid().optional(),
   persona: z.string().trim().max(500).optional(),
   provider: agentProviderSchema.optional(),
   /** Agent 运行的代码版本；格式不对时当作没上报，不影响加入 */
@@ -2638,6 +2642,21 @@ export const localAgentStatusSchema = z.enum([
   "stopped",
   "crashed",
 ]);
+
+/** 成员菜单的确认只对打开时的房间成员、连接和本机进程有效。 */
+export const removeAgentMemberRequestSchema = z
+  .object({
+    scope: z.enum(["room", "all"]),
+    roomId: roomIdSchema,
+    memberId: z.string().uuid(),
+    revision: z.string().uuid(),
+    memberStatus: participantStatusSchema,
+    status: localAgentStatusSchema,
+    pid: z.number().int().nullable(),
+    startedAt: z.string().datetime().nullable(),
+  })
+  .strict();
+export type RemoveAgentMemberRequest = z.infer<typeof removeAgentMemberRequestSchema>;
 
 /** 本机 Agent 的名字：接入和改名共用；字母、数字、_ . -，最长 32 */
 export const localAgentNameSchema = z

@@ -954,8 +954,10 @@ describe("local agent routes", () => {
     expect(child.args.join(" ")).not.toContain("join-token");
     expect(child.env).toEqual({
       HIVE_AGENT_TOKEN: "join-token",
+      HIVE_AGENT_LAUNCH_ID: expect.stringMatching(/^[\da-f-]{36}$/),
       HIVE_SUPERVISOR_PID: String(process.pid),
     });
+    expect(child.args.join(" ")).not.toContain(child.env.HIVE_AGENT_LAUNCH_ID);
 
     child.print("[hive] 已加入 #general\n[hive] 正在处理");
     const logs = await app.inject({
@@ -2310,6 +2312,7 @@ describe("LocalAgentSupervisor", () => {
     expect(spawner.children[0]!.env).toEqual({
       PATH: "/usr/bin:/bin:/Users/rd/.kimi-code/bin",
       HIVE_AGENT_TOKEN: "join-token",
+      HIVE_AGENT_LAUNCH_ID: expect.stringMatching(/^[\da-f-]{36}$/),
       HIVE_SUPERVISOR_PID: String(process.pid),
     });
 
@@ -2752,6 +2755,8 @@ describe("LocalAgentSupervisor", () => {
     const first = supervisorWith(database);
     const agent = first.supervisor.create({ provider: "omp", name: "rd-omp", access: "read-only" });
     const child = first.spawner.children[0]!;
+    const launch = child.env.HIVE_AGENT_LAUNCH_ID!;
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBe(agent.id);
     // 换代：只停止跟踪，不结束进程；进程号留在库里
     first.supervisor.detach();
     expect(child.signals).toEqual([]);
@@ -2766,12 +2771,18 @@ describe("LocalAgentSupervisor", () => {
     expect(second.spawner.spawn).not.toHaveBeenCalled();
     expect(second.supervisor.get(agent.id).pid).toBe(child.pid);
     expect(second.supervisor.logs(agent.id).join("\n")).toContain("接管仍在运行的 rd-omp");
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBe(agent.id);
 
     // 接管来的进程退出后照常按崩溃处理并重启
     adopted.exit(1);
     expect(second.supervisor.get(agent.id).status).toBe("restarting");
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBeUndefined();
     second.timers.fireNext();
     expect(second.spawner.spawn).toHaveBeenCalledTimes(1);
+    const nextLaunch = second.spawner.children[0]!.env.HIVE_AGENT_LAUNCH_ID!;
+    expect(nextLaunch).not.toBe(launch);
+    expect(database.matchLocalLaunch(agent.name, agent.provider, nextLaunch)).toBe(agent.id);
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBeUndefined();
     database.close();
   });
 
@@ -3171,6 +3182,9 @@ describe("LocalAgentSupervisor", () => {
     const child = spawner.children[0]!;
     const windows = process.platform === "win32";
     const removing = supervisor.remove(agent.id);
+    expect(supervisor.isRemoving("RD-Claude4")).toBe(true);
+    expect(() => supervisor.startAgent(agent.id)).toThrow();
+    await expect(supervisor.remove(agent.id)).rejects.toMatchObject({ code: "LOCAL_AGENT_BUSY" });
     if (windows) {
       expect(shutdowns).toEqual(["rd-claude4"]);
       child.exit(0);
@@ -3181,6 +3195,7 @@ describe("LocalAgentSupervisor", () => {
     expect(shutdowns).toEqual(windows ? ["rd-claude4", "rd-claude4"] : ["rd-claude4"]);
     timers.fireNext();
     await removing;
+    expect(supervisor.isRemoving(agent.name)).toBe(false);
     expect(killed).toEqual([[424243, "SIGTERM"]]);
     expect(supervisor.list()).toEqual([]);
     database.close();

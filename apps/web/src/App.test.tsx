@@ -506,11 +506,18 @@ describe("App mention autocomplete", () => {
           }
           if (url.endsWith("/api/local/agents"))
             return jsonResponse({ agents: localApi.agents, removedAgents: localApi.removedAgents });
-          if (method === "DELETE" && /\/api\/local\/agents\/[^/]+$/.test(url)) {
+          const removal =
+            method === "POST" && url.endsWith("/remove-member")
+              ? (JSON.parse(String(init?.body)) as { scope: string })
+              : undefined;
+          if (removal || (method === "DELETE" && /\/api\/local\/agents\/[^/]+$/.test(url))) {
             if (localApi.deleteAgentFailure)
               return jsonResponse({ error: localApi.deleteAgentFailure }, 409);
-            const agent = localApi.agents.find((item) => url.endsWith(`/${item.id}`));
+            const agent = localApi.agents.find((item) =>
+              url.endsWith(`/${item.id}${removal ? "/remove-member" : ""}`),
+            );
             if (!agent) return jsonResponse({ error: "not found" }, 404);
+            if (removal?.scope === "room") return new Response(null, { status: 204 });
             const { name, provider, cwd } = agent;
             localApi.agents = localApi.agents.filter((item) => item !== agent);
             localApi.removedAgents.push({ name, provider, cwd });
@@ -2955,6 +2962,7 @@ describe("App mention autocomplete", () => {
   });
 
   describe("成员栏移出或删除本机 Agent", () => {
+    const revision = "00000000-0000-4000-8000-000000000081";
     async function setup(
       status: LocalAgent["status"],
       presence: Participant["status"],
@@ -2977,6 +2985,7 @@ describe("App mention autocomplete", () => {
       const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
       const helper = {
         ...participant("00000000-0000-4000-8000-000000000002", "helper", "agent"),
+        managedRevision: revision,
         status: presence,
         provider: provider ?? agent.provider,
       };
@@ -3035,10 +3044,19 @@ describe("App mention autocomplete", () => {
       await screen.findByText("已移出当前房间。");
       expect(writes()).toEqual([
         expect.objectContaining({
-          method: "PATCH",
-          url: expect.stringMatching(/\/api\/rooms\/general$/),
+          method: "POST",
+          url: expect.stringContaining(`/api/local/agents/${agent.id}/remove-member`),
           owner: "owner-secret",
-          body: { agentChanges: [{ id: agent.id, join: false }] },
+          body: {
+            scope: "room",
+            roomId: "general",
+            memberId: helper.id,
+            revision,
+            memberStatus: presence,
+            status,
+            pid: agent.pid,
+            startedAt: agent.startedAt,
+          },
         }),
       ]);
       act(() =>
@@ -3061,6 +3079,94 @@ describe("App mention autocomplete", () => {
       const submit = dialog.getByRole("button", { name: "移出本房间" });
       expect(submit).toHaveProperty("disabled", true);
       await user.click(submit);
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    });
+
+    it.each([true, false])("未结束的提问也阻止移出，结束后可移出，已结束=%s", async (finished) => {
+      const { open, socket, helper, user, writes } = await setup("running", "offline");
+      const now = new Date().toISOString();
+      act(() =>
+        socket.serverEvent({
+          type: "invocation.updated",
+          invocation: {
+            id: "00000000-0000-4000-8000-0000000000c1",
+            roomId: "general",
+            messageId: "00000000-0000-4000-8000-0000000000c2",
+            agentId: helper.id,
+            agentName: helper.username,
+            requesterName: "Alice",
+            requesterType: "human",
+            status: "waiting_human",
+            attempts: 1,
+            createdAt: now,
+            updatedAt: now,
+            ...(finished ? { finishedAt: now } : {}),
+          },
+        }),
+      );
+      const dialog = await open();
+      expect(dialog.getByRole("button", { name: "移出本房间" })).toHaveProperty(
+        "disabled",
+        !finished,
+      );
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(writes()).toEqual([]);
+    });
+
+    it.each(["online", "offline"] as const)(
+      "同名同运行时的手动接入或旧版成员没有入口 %s",
+      async (presence) => {
+        const { helper, socket, panel, writes, user } = await setup("running", presence);
+        const manual: Participant = { ...helper };
+        delete manual.managedRevision;
+        act(() => socket.serverEvent({ type: "presence.changed", participant: manual }));
+        fireEvent.contextMenu(panel.getByText("helper"));
+        expect(
+          within(screen.getByRole("menu")).queryByRole("menuitem", { name: "移出或删除…" }),
+        ).toBeNull();
+        await user.keyboard("{Escape}");
+        expect(writes()).toEqual([]);
+      },
+    );
+
+    it("换组后取消，回到新的更多按钮，只滚动成员列表直到整行可见", async () => {
+      const { user, open, socket, helper, writes } = await setup("running", "online");
+      await open(true);
+      act(() =>
+        socket.serverEvent({
+          type: "presence.changed",
+          participant: { ...helper, status: "offline" },
+        }),
+      );
+      const row = document.getElementById(`side-member-${helper.id}`)!;
+      const list = row.closest<HTMLElement>(".member-list")!;
+      const more = row.querySelector<HTMLElement>(".member-more")!;
+      vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 92, 280, 423));
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 806, 280, 52));
+      vi.spyOn(more, "getBoundingClientRect").mockReturnValue(new DOMRect(244, 816, 32, 32));
+      const outer = list.parentElement!;
+      const original = outer.scrollTop;
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(document.activeElement).toBe(more));
+      expect(list.scrollTop).toBe(858 - 515);
+      expect(outer.scrollTop).toBe(original);
+      expect(writes()).toEqual([]);
+    });
+
+    it.each(["room", "all"])("同 ID、同状态的重连也作废旧确认 %s", async (scope) => {
+      const { user, open, helper, writes } = await setup("running", "online");
+      const dialog = await open();
+      localApi.roomAgents = [
+        { ...helper, managedRevision: "00000000-0000-4000-8000-000000000082" },
+      ];
+      if (scope === "all") await user.click(dialog.getByRole("radio", { name: "从所有房间删除" }));
+      await user.click(
+        dialog.getByRole("button", { name: scope === "all" ? "下线并删除" : "移出本房间" }),
+      );
+      await screen.findByText(/Agent 状态已变化/);
       expect(writes()).toEqual([]);
       await user.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
@@ -3149,7 +3255,12 @@ describe("App mention autocomplete", () => {
       const failure = within(await screen.findByRole("alertdialog", { name: "没能移出 helper" }));
       expect(failure.getByText("房间服务暂时不可用")).toBeTruthy();
       await user.click(failure.getByRole("button", { name: "关闭" }));
-      expect(writes().map((write) => write.method)).toEqual(["PATCH"]);
+      expect(writes()).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          body: expect.objectContaining({ scope: "room", revision }),
+        }),
+      ]);
       expect(localApi.agents).toContain(agent);
       expect(panel.getByText("helper")).toBeTruthy();
       expect(document.activeElement).toBe(row);
@@ -3189,8 +3300,18 @@ describe("App mention autocomplete", () => {
         await screen.findByText("Agent 已删除。");
         expect(writes()).toEqual([
           expect.objectContaining({
-            method: "DELETE",
-            url: expect.stringMatching(new RegExp(`/api/local/agents/${agent.id}$`)),
+            method: "POST",
+            url: expect.stringMatching(new RegExp(`/api/local/agents/${agent.id}/remove-member$`)),
+            body: {
+              scope: "all",
+              roomId: "general",
+              memberId: helper.id,
+              revision,
+              memberStatus: presence,
+              status,
+              pid: agent.pid,
+              startedAt: agent.startedAt,
+            },
             owner: "owner-secret",
           }),
         ]);
@@ -3282,7 +3403,12 @@ describe("App mention autocomplete", () => {
       const failure = within(await screen.findByRole("alertdialog", { name: "没能删除 helper" }));
       expect(failure.getByText("请稍后重试")).toBeTruthy();
       await user.click(failure.getByRole("button", { name: "关闭" }));
-      expect(writes().map(({ method }) => method)).toEqual(["DELETE"]);
+      expect(writes()).toEqual([
+        expect.objectContaining({
+          method: "POST",
+          body: expect.objectContaining({ scope: "all", revision }),
+        }),
+      ]);
       expect(panel.getByRole("button", { name: "helper 的设置" })).toBeTruthy();
     });
   });
