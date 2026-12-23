@@ -15,7 +15,7 @@ async function expandDraft(rich, shown) {
   const deadline = Date.now() + 15000;
   while (
     !document.querySelector(editor) ||
-    document.querySelectorAll(".attention-toast.decide").length !== shown ||
+    document.querySelectorAll(".attention-toast-list > .attention-toast").length !== shown ||
     document.getElementById("boot-splash")
   ) {
     if (Date.now() > deadline) throw Error("等待输入框或任务提醒超时");
@@ -25,12 +25,15 @@ async function expandDraft(rich, shown) {
   document.querySelector(".composer-expand").click();
 }
 
-async function checkLayout() {
+async function checkLayout(mixed) {
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   const editor = document.querySelector(".composer-input");
   const { right, top } = editor.getBoundingClientRect();
-  const dock = document.querySelector(".corner-dock").getBoundingClientRect();
+  const container = document.querySelector(".corner-dock");
+  const dock = container.getBoundingClientRect();
   if (dock.bottom > top) throw Error(`悬浮提醒盖住了输入区 ${dock.bottom - top}px`);
+  if (container.scrollHeight > container.clientHeight + 1)
+    throw Error("计数或关闭按钮撑出了纵向滚动条");
   const panel = editor.closest(".chat-panel").getBoundingClientRect();
   for (const selector of [".composer-expand", ".composer-send"]) {
     const button = document.querySelector(selector);
@@ -55,11 +58,34 @@ async function checkLayout() {
   }
 
   const context = document.createElement("canvas").getContext("2d");
-  // 紧凑布局里「等你决定」不能把成员名挤没。即使长名省略，也要看得见首字。
-  for (const name of document.querySelectorAll(".attention-toast.decide bdi")) {
+  if (mixed) {
+    for (const [kind, icon, keyword] of [
+      ["question", "?", /回答|Answer/],
+      ["approval", "!", /放行|Approval/],
+    ]) {
+      const card = document.querySelector(`.attention-toast.${kind}`);
+      const symbol = card.querySelector(".attention-toast-icon");
+      if (symbol.textContent !== icon || !symbol.offsetWidth || !symbol.offsetHeight)
+        throw Error(`${kind} 提醒缺少图标 ${icon}`);
+      if (dock.height >= 112) continue;
+      const label = card.querySelector(".attention-toast-short");
+      if (
+        !label?.offsetWidth ||
+        !keyword.test(label.textContent) ||
+        label.scrollWidth > label.clientWidth
+      )
+        throw Error(`${kind} 紧凑提醒看不清状态`);
+    }
+  }
+
+  // Lin 全名比 L… 还窄。短名能放下全文即可，长名至少要保留首字和省略号。
+  const names = mixed && dock.height < 112 ? ".attention-toast bdi" : ".attention-toast.decide bdi";
+  for (const name of document.querySelectorAll(names)) {
     context.font = getComputedStyle(name).font;
     const first = Array.from(name.textContent)[0];
-    if (name.getBoundingClientRect().width < context.measureText(first + "…").width)
+    const full = context.measureText(name.textContent).width;
+    const minimum = mixed ? full : Math.min(full, context.measureText(first + "…").width);
+    if (name.getBoundingClientRect().width + 0.1 < minimum)
       throw Error(`提醒里看不清成员名 ${name.textContent}`);
   }
 
@@ -89,12 +115,17 @@ async function checkLayout() {
 const { cdp, close } = await launchChrome(findChrome());
 try {
   await cdp.send("Page.enable");
-  for (const mode of ["decide", "overflow"]) {
+  for (const mode of ["decide", "overflow", "mixed"]) {
     url.searchParams.set("alerts", mode);
     const shown = mode === "decide" ? 2 : 3;
     for (const rich of [false, true]) {
       const settings = {
-        ...initialStorage({ user: "rd", room: "general", theme: "light" }),
+        ...initialStorage({
+          user: "rd",
+          room: "general",
+          theme: rich ? "dark" : "light",
+          locale: rich ? "en" : "zh-CN",
+        }),
         "superhive.attention-delivery": "page",
         "superhive.members-collapsed": "true",
         "superhive.rich-composer": String(rich),
@@ -124,7 +155,7 @@ try {
           deviceScaleFactor: 1,
           mobile: false,
         });
-        await cdp.evaluate(`(${checkLayout})()`);
+        await cdp.evaluate(`(${checkLayout})(${mode === "mixed"})`);
       }
       await cdp.send("Page.navigate", { url: "about:blank" });
     }

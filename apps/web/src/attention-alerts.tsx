@@ -890,30 +890,39 @@ function AttentionToastItem({
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
 }) {
+  const { kind, invocation } = toast;
+  const title = attentionTitle(kind, invocation);
+  const body = attentionBody(invocation, roomName(invocation.roomId, invocation.sessionId));
+  const shortLabel =
+    kind === "question" ? t("等回答") : kind === "approval" ? t("等放行") : undefined;
   return (
-    <div className={`attention-toast ${toast.kind}`} role="status">
+    <div className={`attention-toast ${kind}`} role="status">
       {/* 整条提示都能点：跳到对应任务；只有右边的 × 是关闭 */}
       <Tooltip content={t("跳到这条任务")}>
-        <Pressable className="attention-toast-open" onClick={() => onOpen(toast.invocation)}>
+        <Pressable
+          className="attention-toast-open"
+          aria-label={shortLabel ? `${title} ${body}` : undefined}
+          onClick={() => onOpen(invocation)}
+        >
           <span className="attention-toast-icon" aria-hidden="true">
-            {toastIcons[toast.kind]}
+            {toastIcons[kind]}
           </span>
           <span className="attention-toast-text">
             <strong>
-              {toast.kind === "decide" ? (
+              {kind === "decide" ? (
                 <>
-                  <bdi>{toast.invocation.agentName}</bdi> {attentionLabels.decide}
+                  <bdi>{invocation.agentName}</bdi> {attentionLabels.decide}
                 </>
               ) : (
-                attentionTitle(toast.kind, toast.invocation)
+                title
               )}
             </strong>
-            <span>
-              {attentionBody(
-                toast.invocation,
-                roomName(toast.invocation.roomId, toast.invocation.sessionId),
-              )}
-            </span>
+            {shortLabel && (
+              <strong className="attention-toast-short" aria-hidden="true">
+                <bdi>{invocation.agentName}</bdi> {shortLabel}
+              </strong>
+            )}
+            <span>{body}</span>
           </span>
         </Pressable>
       </Tooltip>

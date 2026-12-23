@@ -231,14 +231,22 @@
   overflow-wrap: anywhere;
 }
 
-/* 长名字只省略名字，给「等你决定」和下一行的房间名留位置。 */
-.attention-toast.decide strong {
-  display: flex;
+.attention-toast-short {
+  display: none;
+}
+
+/* 姓名可以省略，状态要完整。 */
+.attention-toast.decide strong,
+.attention-toast-short {
   gap: 6px;
   white-space: nowrap;
 }
 
-.attention-toast.decide bdi {
+.attention-toast.decide strong {
+  display: flex;
+}
+
+.attention-toast-text bdi {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -368,6 +376,14 @@
   }
 }
 
+/* 把横向滚动条放进下方已有的 6px 留白，避免横滑时拦截详情上的点击。 */
+@container toast-space (height >= 112px) {
+  .attention-toast-list {
+    margin-bottom: -6px;
+    padding-bottom: 6px;
+  }
+}
+
 /* 常规提醒可能占去 82px。放不下它和一行正文时，把提醒压到 36px。 */
 @container toast-space (height < 112px) {
   .attention-toasts:has(.attention-toast-list) {
@@ -382,6 +398,8 @@
 
   .attention-toast-list {
     height: 100%;
+    /* 横滑时滚动条会盖住详情和关闭按钮。紧凑行仍可横滚和用键盘切换。 */
+    scrollbar-width: none;
   }
 
   .attention-toast-list > .attention-toast {
@@ -395,33 +413,23 @@
     padding: 0 0 0 6px;
   }
 
+  /* 保留问号和感叹号，把长句换成姓名和短状态，详情另起一行。 */
+  .attention-toast-list strong:has(+ .attention-toast-short) {
+    display: none;
+  }
+
+  .attention-toast-list .attention-toast-short {
+    display: flex;
+  }
+
   .attention-toast-list .attention-toast-text {
-    flex-direction: row;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .attention-toast-list strong {
-    flex-shrink: 0;
-    /* 给房间名和省略号留出空间，同时保住「等你决定」。 */
-    max-width: max(4.5em, 100% - 6em);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-}
-
-/* 「等你决定」还要显示成员姓名。能放下完整的 36px 卡片时，让房间和详情独占第二行。 */
-@container toast-space (36px <= height < 112px) {
-  .attention-toast-list .decide .attention-toast-text {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0;
     line-height: 1.2;
   }
 
-  .attention-toast-list .decide strong {
-    max-width: none;
+  .attention-toast-list strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
@@ -435,29 +443,60 @@
 
 @container toast-space (height < 112px) and (width < 400px) {
   .attention-toast-list .attention-toast-icon {
-    display: none;
+    width: 16px;
+    height: 16px;
   }
-}
 
-/* 窄屏展开长草稿后可能只剩一行。收紧计数和按钮的留白，给姓名和房间各留空间。 */
-@container toast-space (height < 36px) and (width < 400px) {
-  .attention-toasts-bar:has(+ .attention-toast-list .decide) > span:not(:empty) {
+  .attention-toasts-bar:has(+ .attention-toast-list) > span:not(:empty) {
     padding-inline: 2px;
   }
 
-  .attention-toasts-bar:has(+ .attention-toast-list .decide) .btn.btn-sm {
-    --btn-pad: 6px;
+  .attention-toasts-bar:has(+ .attention-toast-list) .btn.btn-sm {
+    --btn-pad: 4px;
+  }
+}
+
+/* 长草稿挤到只剩一行时，按钮和计数也要放得下，避免浮层出现纵向滚动条。 */
+@container toast-space (height < 36px) {
+  /* 单行要同时容纳图标、姓名、状态和房间，左右各留 6px。 */
+  .attention-toasts:has(.attention-toast-list) {
+    align-self: stretch;
+    width: auto;
+    margin-inline: -6px;
   }
 
-  .attention-toast-list > .attention-toast.decide {
-    min-width: min(180px, 100%);
+  .attention-toasts-bar:has(+ .attention-toast-list) > span:not(:empty) {
+    padding: 0;
   }
 
-  .attention-toast-list .decide :is(.attention-toast-text, strong) {
+  .attention-toasts:has(.attention-toast-list) .btn.btn-sm {
+    --btn-height: min(28px, 100cqh - 2px);
+  }
+
+  .attention-toast-list > .attention-toast {
+    min-width: min(200px, 100%);
+    padding-right: 2px;
+  }
+
+  .attention-toast-list .attention-toast-open {
+    padding-left: 2px;
     gap: 2px;
   }
 
-  .attention-toast-list .decide strong {
+  .attention-toast-list .attention-toast-icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  .attention-toast-list .attention-toast-text {
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .attention-toast-list strong {
+    flex-shrink: 0;
+    gap: 2px;
     max-width: calc(100% - 4.5em);
     font-size: var(--text-xs);
   }

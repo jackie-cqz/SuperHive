@@ -1243,6 +1243,8 @@
   "每一步都可以以后再做，在右侧栏和设置里都能找到。": "You can do any step later from the right sidebar or Settings.",
   "第一次使用 · 已完成 {0}/{1}": "First time here · {0}/{1} done",
   "等你放行": "Waiting for your approval",
+  "等回答": "Answer",
+  "等放行": "Approval",
   "系统通知": "System notifications",
   "继续上手引导（{0}/{1}）": "Continue setup ({0}/{1})",
   "跳过，以后再说": "Skip for now",
