@@ -1242,6 +1242,15 @@ describe("App mention autocomplete", () => {
     );
     const panel = document.querySelector<HTMLElement>("#side-panel-members")!;
     expect(await within(panel).findByRole("button", { name: "启动 stopped" })).toBeTruthy();
+    const gear = within(panel).getByRole("button", { name: "stopped 的设置" });
+    // 离线齿轮也独占操作列，避免被长名字裁掉。模拟 Safari 点按钮时没有自动聚焦。
+    expect(gear.closest(".member-shortcuts")?.parentElement).toBe(
+      within(panel).getByText("stopped").closest(".member-copy"),
+    );
+    fireEvent.click(gear);
+    const settings = await screen.findByRole("dialog", { name: "stopped 的设置" });
+    fireEvent.keyDown(settings, { key: "Escape" });
+    expect(document.activeElement).toBe(gear);
     expect(within(panel).getByText("Claude Code · 已移除")).toBeTruthy();
     expect(within(panel).queryByRole("button", { name: "启动 remote" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: "重新接入 remote" })).toBeNull();

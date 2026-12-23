@@ -899,7 +899,7 @@ export function App({
     participant: Participant;
     action: GuestMemberAction;
   }>();
-  /** 本机 Agent 名字旁的设置入口（悬停成员行时出现）；写成函数而非组件，避免每次渲染重建按钮 */
+  /** 成员行的设置入口。Safari 点按钮时不一定聚焦，打开设置前先记准回焦的齿轮。 */
   function agentSettingsButton(participant: Participant) {
     if (participant.access) return null;
     const agent = localAgentFor(participant.username);
@@ -913,6 +913,7 @@ export function App({
               aria-label={t("{0} 的设置", { 0: participant.username })}
               onClick={(event) => {
                 event.stopPropagation();
+                event.currentTarget.focus({ preventScroll: true });
                 setRemoteSettingsId(participant.id);
               }}
               onKeyDown={stopActivationKeys}
@@ -931,6 +932,7 @@ export function App({
             aria-label={t("{0} 的设置", { 0: agent.name })}
             onClick={(event) => {
               event.stopPropagation();
+              event.currentTarget.focus({ preventScroll: true });
               setSettingsAgentId(agent.id);
             }}
             onKeyDown={stopActivationKeys}

@@ -1945,16 +1945,23 @@ div.member[role="button"] {
   min-width: 0;
   display: grid;
   flex: 1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
 }
 
-.member[role="button"] .member-copy {
-  grid-template-columns: minmax(0, 1fr) auto;
+.member[role="button"] .member-copy,
+.member.muted .member-copy:has(.agent-settings-trigger) {
   grid-template-rows: minmax(22px, auto);
-  align-items: center;
 }
 
 .member[role="button"] .member-copy:has(.member-badge:nth-child(2)) {
   grid-template-rows: minmax(25px, auto);
+}
+
+/* 齿轮和提及按钮在整行居中。左侧最多有姓名、任务、详情三行，缺的行高度为 0。 */
+.member-shortcuts {
+  grid-column: 2;
+  grid-row: 1 / span 3;
 }
 
 .member-shortcuts:not(:empty) {
@@ -1967,8 +1974,8 @@ div.member[role="button"] {
   margin-left: 0;
 }
 
-.member[role="button"] .member-copy small {
-  grid-column: 1 / -1;
+.member-copy small {
+  grid-column: 1;
 }
 
 .member-copy strong,

@@ -662,9 +662,12 @@ export function SidePanel({
                                   <strong className="member-name-row">
                                     <MemberName name={participant.username} />
                                     {isLeadAgent(participant) && <LeadMark />}
-                                    {participant.type === "agent" &&
-                                      agentSettingsButton(participant)}
                                   </strong>
+                                  {participant.type === "agent" && (
+                                    <span className="member-shortcuts">
+                                      {agentSettingsButton(participant)}
+                                    </span>
+                                  )}
                                   <small>
                                     {participant.access ? (
                                       <>

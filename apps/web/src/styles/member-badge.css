@@ -213,8 +213,3 @@
   overflow: hidden;
   clip-path: inset(50%);
 }
-
-.member-name-row .guest-actions {
-  flex: none;
-  margin-left: 0;
-}
