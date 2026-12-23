@@ -2646,7 +2646,7 @@ describe("App mention autocomplete", () => {
     expect(within(memberMenu).getByRole("menuitem", { name: "查看 Agent 任务" })).toBeTruthy();
   });
 
-  async function renderRoomSessions(loadSource: boolean) {
+  async function renderRoomSessions(loadSource: boolean, withChildren = true) {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.send-shortcut", "enter");
     resetHardwareKeyboardForTest();
@@ -2689,16 +2689,19 @@ describe("App mention autocomplete", () => {
         participants: [self],
         messages: [
           ...(loadSource ? [message(1, "原始需求")] : []),
-          message(2, "设计正文", a),
-          message(3, "发布正文", b),
+          ...(withChildren ? [message(2, "设计正文", a), message(3, "发布正文", b)] : []),
         ],
-        latestSeq: 3,
+        latestSeq: withChildren ? 3 : 1,
       }),
     );
     act(() =>
       socket.serverEvent({
         type: "rooms.changed",
-        room: { ...roomSummary("general"), latestSeq: 3, sessions },
+        room: {
+          ...roomSummary("general"),
+          latestSeq: withChildren ? 3 : 1,
+          sessions: withChildren ? sessions : undefined,
+        },
       }),
     );
     // jsdom 没有布局和滚动实现。
@@ -2807,7 +2810,7 @@ describe("App mention autocomplete", () => {
       sessions: sessions.filter((item) => item.id !== b),
       latestSeq: 2,
     };
-    act(() => socket.serverEvent({ type: "rooms.changed", room }));
+    act(() => socket.serverEvent({ type: "rooms.changed", room, deletedSessionId: b }));
     expect(row("发布包")).toBeUndefined();
     expect(composer().value).toBe("核对草稿");
     fireEvent.click(row("主对话"));
@@ -2823,16 +2826,18 @@ describe("App mention autocomplete", () => {
   });
 
   it("另一窗口删除当前子话题自动回到主对话，最后一个删除后恢复房间高亮", async () => {
-    const { row, socket, a, sessions, draft, composer, list } = await renderRoomSessions(true);
+    const { row, socket, a, b, sessions, draft, composer, list } = await renderRoomSessions(true);
     draft("主对话草稿");
     fireEvent.click(row("设计稿"));
     draft("设计稿草稿");
     const parent = row("主对话").closest(".room-item")!;
     fireEvent.contextMenu(row("设计稿"));
     fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
+    composer().focus();
     act(() =>
       socket.serverEvent({
         type: "rooms.changed",
+        deletedSessionId: a,
         room: {
           ...roomSummary("general"),
           latestSeq: 3,
@@ -2841,13 +2846,18 @@ describe("App mention autocomplete", () => {
       }),
     );
     expect(composer().value).toBe("主对话草稿");
+    expect(document.activeElement).toBe(document.querySelector(".session-trigger"));
     expect(localStorage.getItem("superhive.draft.alice.general/" + a)).toBeNull();
     expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([]);
     expect(row("主对话").getAttribute("aria-current")).toBe("true");
     expect(list().textContent).toContain("原始需求");
     fireEvent.click(row("发布包"));
     act(() =>
-      socket.serverEvent({ type: "rooms.changed", room: roomSummary("general", { latestSeq: 1 }) }),
+      socket.serverEvent({
+        type: "rooms.changed",
+        deletedSessionId: b,
+        room: roomSummary("general", { latestSeq: 1 }),
+      }),
     );
     expect(parent.querySelector(".session-branch")).toBeNull();
     expect(parent.classList.contains("active")).toBe(true);
@@ -2856,12 +2866,13 @@ describe("App mention autocomplete", () => {
   });
 
   it("同名子话题单独标记，远端删除菜单目标或最后一项后仍能回焦", async () => {
-    const { row, socket, b, sessions } = await renderRoomSessions(true);
+    const { row, socket, a, b, sessions } = await renderRoomSessions(true);
     const same = sessions.map((item) => (item.id === b ? { ...item, title: "设计稿" } : item));
-    const publish = (kept: typeof sessions) =>
+    const publish = (kept: typeof sessions, deletedSessionId?: string) =>
       act(() =>
         socket.serverEvent({
           type: "rooms.changed",
+          deletedSessionId,
           room: { ...roomSummary("general"), latestSeq: kept.length, sessions: kept },
         }),
       );
@@ -2869,14 +2880,17 @@ describe("App mention autocomplete", () => {
     const main = row("主对话").closest(".room-item")!.querySelector(".room-item-main")!;
     fireEvent.contextMenu(row("设计稿 · #3"));
     expect(screen.getByRole("menu", { name: "设计稿 · #3" })).toBeTruthy();
-    publish(same.filter((item) => item.id !== b));
+    publish(
+      same.filter((item) => item.id !== b),
+      b,
+    );
     expect(screen.queryByRole("menu")).toBeNull();
     expect(document.activeElement).toBe(main);
     expect(row("设计稿").textContent).not.toContain("#");
     fireEvent.click(screen.getByText("查看全部会话"));
     const dialog = screen.getByRole("dialog", { name: "general 的会话" });
     fireEvent.click(within(dialog).getByLabelText("子话题「设计稿」的更多操作"));
-    publish([]);
+    publish([], a);
     expect(screen.queryByRole("menu")).toBeNull();
     expect(document.activeElement).toBe(within(dialog).getByRole("searchbox"));
     fireEvent.keyDown(dialog, { key: "Escape" });
@@ -2925,13 +2939,90 @@ describe("App mention autocomplete", () => {
     expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   });
 
+  it.each(["旧活动", "旧改名", "补查失败"])(
+    "首次创建后推送晚到（%s），草稿、置顶和 Enter 发送目标仍是新话题",
+    async (mode) => {
+      const { row, socket, a, sessions, draft, composer, message } = await renderRoomSessions(
+        true,
+        false,
+      );
+      draft("主对话旧稿");
+      const old = {
+        ...roomSummary("general"),
+        latestSeq: 2,
+        name: mode === "旧改名" ? "新名称" : "general",
+      };
+      const child = {
+        id: a,
+        title: "并行校对",
+        archived: false,
+        firstSeq: 0,
+        latestSeq: 0,
+        unreadSeq: 0,
+      };
+      const latest = { ...old, sessions: [{ ...sessions[0]!, latestSeq: 2, unreadSeq: 2 }, child] };
+      fireEvent.click(screen.getByRole("button", { name: "在 general 新建子会话" }));
+      fireEvent.change(screen.getByLabelText("会话名称"), { target: { value: child.title } });
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ id: a, sessions: latest.sessions }));
+      fireEvent.click(screen.getByRole("button", { name: "创建" }));
+      await waitFor(() => expect(row(child.title)?.getAttribute("aria-current")).toBe("true"));
+      fireEvent.contextMenu(row(child.title));
+      fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
+      composer().focus();
+      draft("新话题草稿");
+      const checkDraft = () => {
+        expect(row(child.title)?.getAttribute("aria-current")).toBe("true");
+        expect(composer().value).toBe("新话题草稿");
+        expect(document.activeElement).toBe(composer());
+        expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([a]);
+      };
+      act(() => socket.serverEvent({ type: "message.created", message: message(2, "旧活动") }));
+      let resolve!: (response: Response) => void;
+      vi.mocked(fetch).mockReturnValueOnce(
+        new Promise((done) => {
+          resolve = done;
+        }),
+      );
+      act(() =>
+        socket.serverEvent(
+          mode === "旧改名"
+            ? { type: "rooms.changed", room: old }
+            : { type: "room.activity", roomId: "general", latestSeq: 2, onlineCount: 1 },
+        ),
+      );
+      expect(String(vi.mocked(fetch).mock.calls.at(-1)?.[0])).toContain(
+        "/api/rooms?includeArchived=true",
+      );
+      checkDraft();
+      await act(async () =>
+        resolve(mode === "补查失败" ? jsonResponse({}, 503) : jsonResponse({ rooms: [latest] })),
+      );
+      checkDraft();
+      act(() => socket.serverEvent({ type: "rooms.changed", room: latest }));
+      act(() =>
+        socket.serverEvent({ type: "message.created", message: message(3, "新话题正文", a) }),
+      );
+      checkDraft();
+      fireEvent.keyDown(composer(), { key: "Enter", code: "Enter" });
+      expect(
+        socket.sent.map((raw) => JSON.parse(raw)).filter((e) => e.type === "message.send"),
+      ).toEqual([expect.objectContaining({ sessionId: a, content: "新话题草稿" })]);
+      fireEvent.click(row("主对话"));
+      expect(composer().value).toBe("主对话旧稿");
+      fireEvent.click(row(child.title));
+      expect(row(child.title).getAttribute("aria-current")).toBe("true");
+      expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    },
+  );
+
   it.each(["侧栏", "全部", "计数", "标题"])(
     "从%s打开删除确认，另一窗口删除最后一项后仍能逐层关闭并回焦",
     async (source) => {
-      const { row, socket, sessions } = await renderRoomSessions(true);
+      const { row, socket, a, b, sessions } = await renderRoomSessions(true);
       act(() =>
         socket.serverEvent({
           type: "rooms.changed",
+          deletedSessionId: b,
           room: { ...roomSummary("general"), sessions: sessions.slice(0, 2), latestSeq: 2 },
         }),
       );
@@ -2947,6 +3038,7 @@ describe("App mention autocomplete", () => {
       act(() =>
         socket.serverEvent({
           type: "rooms.changed",
+          deletedSessionId: a,
           room: roomSummary("general", { latestSeq: 1 }),
         }),
       );
@@ -2954,7 +3046,14 @@ describe("App mention autocomplete", () => {
       await user.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
       if (list) {
-        expect(document.activeElement).toBe(within(list).getByRole("searchbox"));
+        const search = within(list).getByRole("searchbox");
+        expect(document.activeElement).toBe(search);
+        // 即使系统默认跳过按钮，也要截住普通 Tab 和 Shift+Tab。
+        expect(fireEvent.keyDown(search, { key: "Tab" })).toBe(false);
+        expect(document.activeElement).not.toBe(search);
+        expect(list.contains(document.activeElement)).toBe(true);
+        await user.tab({ shift: true });
+        expect(document.activeElement).toBe(search);
         await user.tab();
         expect(list.contains(document.activeElement)).toBe(true);
         await user.keyboard("{Escape}");
@@ -2966,10 +3065,11 @@ describe("App mention autocomplete", () => {
   );
 
   it("与主对话同名的子话题在两处列表和确认时显示编号，删除最后一项后计数入口回退到标题", async () => {
-    const { row, socket, sessions, a } = await renderRoomSessions(true);
+    const { row, socket, sessions, a, b } = await renderRoomSessions(true);
     act(() =>
       socket.serverEvent({
         type: "rooms.changed",
+        deletedSessionId: b,
         room: {
           ...roomSummary("general"),
           sessions: [sessions[0]!, { ...sessions[1]!, title: "主对话" }],

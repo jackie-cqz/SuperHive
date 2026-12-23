@@ -620,7 +620,7 @@ describe("限时邀请与访客会话", () => {
           e.room.sessions?.[1]?.id === b &&
           e.room.sessions.length === 2,
       ),
-    ).toMatchObject({ room: removed.body.room });
+    ).toMatchObject({ room: removed.body.room, deletedSessionId: a });
     expect((await api("DELETE", path, body)).status).toBe(404);
     expect((await api("GET", "/api/rooms/general/messages?sessionId=" + a)).status).toBe(404);
     expect(
@@ -629,6 +629,9 @@ describe("限时邀请与访客会话", () => {
     expect(
       (await api("DELETE", url + "/" + b, { confirm: true, latestSeq: other })).body.room,
     ).not.toHaveProperty("sessions");
+    expect(
+      await owner.next((e) => e.type === "rooms.changed" && e.deletedSessionId === b),
+    ).toMatchObject({ room: { id: "general", latestSeq: main } });
     expect((await api("GET", "/api/rooms/general/messages")).body.messages).toMatchObject([
       { content: "main" },
     ]);

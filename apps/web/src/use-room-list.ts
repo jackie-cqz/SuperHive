@@ -9,7 +9,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import type { MetaResponse, RoomSummary, RoomsResponse } from "@superhive/protocol";
+import type { MetaResponse, RoomSummary, RoomsResponse, ServerEvent } from "@superhive/protocol";
 import {
   sortRoomsForSidebar,
   orderRooms,
@@ -27,6 +27,46 @@ import { t } from "./i18n";
 /** 没有别人的房间（浏览器里打开、或没加入过） */
 const NO_REMOTE: readonly RemoteGuestRoom[] = [];
 
+type RoomPush = Extract<ServerEvent, { type: "rooms.changed" | "room.activity" }>;
+type RoomList = { rooms: RoomSummary[]; recheck: number };
+
+// HTTP 创建可能先于整批推送到达。新建空话题不会推进 latestSeq，不能靠序号判断删除。
+// 只有带删除 ID 的通知才直接移除目标，其他缺项先保留，等下一次完整查询确认。
+function applyRoomPush(list: RoomList, event: RoomPush): RoomList {
+  const changed = event.type === "rooms.changed";
+  const id = changed ? event.room.id : event.roomId;
+  const live = list.rooms.find((item) => item.id === id);
+  if (!live) {
+    return changed ? { ...list, rooms: sortRooms([...list.rooms, event.room]) } : list;
+  }
+  const next = changed
+    ? event.room
+    : {
+        ...live,
+        latestSeq: event.latestSeq,
+        sessions: event.sessions,
+        ...(event.unreadSeq !== undefined ? { unreadSeq: event.unreadSeq } : {}),
+        onlineCount: event.onlineCount,
+        ...(event.lastActivityAt ? { lastActivityAt: event.lastActivityAt } : {}),
+      };
+  const deletedId = changed ? event.deletedSessionId : undefined;
+  const present = new Set(next.sessions?.map((item) => item.id));
+  const missing = live.sessions?.filter(
+    (item) => item.id !== "main" && item.id !== deletedId && !present.has(item.id),
+  );
+  let updated = next;
+  if (missing?.length) {
+    const main = live.sessions?.find((item) => item.id === "main");
+    const announced = next.sessions?.length ? next.sessions : main ? [main] : [];
+    updated = { ...next, sessions: [...announced, ...missing] };
+  }
+  const rooms = list.rooms.map((item) => (item === live ? updated : item));
+  return {
+    rooms: changed ? sortRooms(rooms) : rooms,
+    recheck: list.recheck + (missing?.length ? 1 : 0),
+  };
+}
+
 /**
  * 房间列表：各房间摘要、已读位置、侧栏排序与置顶。
  * @param remote 别人的服务器上你进得去的房间：并进房间列表，和本机房间一起按最近活跃排（见 sidebar-remote-rooms.ts）
@@ -40,6 +80,7 @@ export function useRoomList({
   username,
   latestSeqRef,
   readState,
+  sessionRemoved,
   setError,
   remote = NO_REMOTE,
   remoteReady = true,
@@ -51,19 +92,25 @@ export function useRoomList({
   username: string;
   latestSeqRef: RefObject<number>;
   readState: ReadStateApi;
+  sessionRemoved?: (id: string) => boolean;
   setError: Dispatch<SetStateAction<string | undefined>>;
   remote?: readonly RemoteGuestRoom[] | undefined;
   remoteReady?: boolean | undefined;
 }) {
-  const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const [{ rooms, recheck }, setList] = useState<RoomList>({ rooms: [], recheck: 0 });
+  const setRooms = useCallback<Dispatch<SetStateAction<RoomSummary[]>>>((value) => {
+    setList((list) => {
+      const next = typeof value === "function" ? value(list.rooms) : value;
+      return next === list.rooms ? list : { ...list, rooms: next };
+    });
+  }, []);
   const roomsRef = useRef(rooms);
   roomsRef.current = rooms;
   const refreshId = useRef(0);
   /** 本机房间到过一次（拉取回来、或重连后服务端推来整份；有没有房间都算，空列表也是到了） */
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   /**
-   * 交给连接用的 setRooms。只有整份（值）才算到了；连接里零星的事件（room.activity、room.deleted）都是函数式更新，
-   * 页面一连上自己的在线状态就会来一条 room.activity，它要是比 /api/rooms 的回应先到，列表还是空的，不能算到
+   * 只有整份（值）才算到了；连接里的增量通知、写请求的局部更新不能代替首次拉取。
    */
   const setRoomsFromServer = useCallback<Dispatch<SetStateAction<RoomSummary[]>>>((value) => {
     setRooms(value);
@@ -186,11 +233,19 @@ export function useRoomList({
     [advanceReadSeqs],
   );
 
-  const upsertRoom = useCallback((room: RoomSummary) => {
-    setRooms((current) =>
-      sortRooms([...current.filter((existing) => existing.id !== room.id), room]),
-    );
-  }, []);
+  function upsertRoom(event: RoomPush) {
+    // 反过来，删除响应也可能先于较早的推送到达，不能复活已确认删除的 UUID。
+    const source = event.type === "rooms.changed" ? event.room : event;
+    if (sessionRemoved && source.sessions?.some((item) => sessionRemoved(item.id))) {
+      const kept = source.sessions.filter((item) => !sessionRemoved(item.id));
+      const sessions = kept.length > 1 ? kept : undefined;
+      event =
+        event.type === "rooms.changed"
+          ? { ...event, room: { ...event.room, sessions } }
+          : { ...event, sessions };
+    }
+    setList((list) => applyRoomPush(list, event));
+  }
 
   // 写请求的响应可能比 rooms.changed 晚。它只确认本次写的字段，不是新的会话目录。
   // 这里用发起请求时的 rooms 比对，推送已经改过的字段也不回退。
@@ -266,6 +321,22 @@ export function useRoomList({
     ).catch(() => undefined);
   }, [authToken, base, meta, syncReadState]);
   refreshRoomsRef.current = refreshRooms;
+
+  // 积压通知分批到达时合并补查。一次最多一个在途请求，之后只为最后一批再查一次。
+  // 补查失败保留原选择和草稿，后续通知或重连仍会同步目录。
+  const checking = useRef<Promise<unknown>>(undefined);
+  useEffect(() => {
+    if (!recheck) return;
+    let superseded = false;
+    const check = () => {
+      if (!superseded) checking.current = refreshRoomsRef.current?.().catch(() => undefined);
+    };
+    if (checking.current) void checking.current.then(check);
+    else check();
+    return () => {
+      superseded = true;
+    };
+  }, [recheck]);
 
   useEffect(() => {
     if (!meta || !username) return;

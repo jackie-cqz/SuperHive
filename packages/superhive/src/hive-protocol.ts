@@ -449,7 +449,7 @@ export type ServerEvent =
   | { type: "invocation.usage-recorded"; usageId: string }
   | { type: "invocation.report-ack"; messageId: string; attempt: number }
   | { type: "presence.changed"; participant: Participant }
-  | { type: "rooms.changed"; room: RoomSummary }
+  | { type: "rooms.changed"; room: RoomSummary; deletedSessionId?: string | undefined }
   /** 房间被房主彻底删除：在这个房间的连接离开，不再重连 */
   | { type: "room.deleted"; roomId: string; fallbackRoomId: string }
   | {

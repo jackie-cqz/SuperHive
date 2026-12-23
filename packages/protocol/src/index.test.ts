@@ -38,6 +38,23 @@ const participant = {
   lastSeenAt: "2026-12-11T00:00:00.000Z",
 };
 
+it("房间变更兼容无删除信息的摘要，永久删除仅接受子话题 UUID", () => {
+  const event = {
+    type: "rooms.changed",
+    room: {
+      id: "general",
+      name: "general",
+      createdAt: participant.joinedAt,
+      onlineCount: 1,
+      latestSeq: 2,
+    },
+  };
+  expect(serverEventSchema.parse(event)).toEqual(event);
+  const removed = { ...event, deletedSessionId: "00000000-0000-4000-8000-000000000099" };
+  expect(serverEventSchema.parse(removed)).toEqual(removed);
+  expect(serverEventSchema.safeParse({ ...event, deletedSessionId: "main" }).success).toBe(false);
+});
+
 describe("feedback metadata wire compatibility", () => {
   const meta = {
     name: "SuperHive",

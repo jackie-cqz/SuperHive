@@ -520,6 +520,7 @@ export function App({
     username,
     latestSeqRef,
     readState,
+    sessionRemoved: room.sessionRemoved,
     setError,
     remote: remote.guest,
     remoteReady: remote.ready,
@@ -1986,7 +1987,7 @@ export function App({
     attentionRef,
     globalEventsRef,
   });
-  // 删除的通知、HTTP 响应和重连快照都走房间摘要。只处理实际消失的子话题，
+  // useRoomList 已保留待补查的缺项。只清理明确删除或完整查询确认消失的子话题，
   // 不因删除请求迟到把用户从已经切到的其它会话拉回主对话。
   const previousRooms = useRef(rooms);
   useLayoutEffect(() => {
@@ -2005,7 +2006,12 @@ export function App({
       }
     }
     if (!removed.size) return;
-    if (sessionId && removed.has(sessionId)) workspace.switchSession();
+    if (sessionId && removed.has(sessionId)) {
+      // 另一窗口确实删除了正在编辑的话题，别让下一次回车发出主对话保存的旧稿。
+      if (document.activeElement?.closest("#main-content .composer-input"))
+        sessionTitleButton(currentRoomId)?.focus({ preventScroll: true });
+      workspace.switchSession();
+    }
     if (sessionPanel?.source?.sessionId && removed.has(sessionPanel.source.sessionId))
       closeSessionPanel();
     if (currentRoom?.sessions !== before.find((item) => item.id === currentRoomId)?.sessions)
@@ -2664,11 +2670,18 @@ export function App({
       },
       write: async (change) => {
         const result = await saveSession(base, authToken, item, change);
+        if (room.sessionRemoved(result.id)) return result.id;
         setRooms((current) =>
           current.map((room) => {
             if (room.id !== item.id) return room;
             if (room.sessions !== item.sessions) {
-              // 写入期间有新通知时，保留新目录，只移除服务端已确认删除的目标。
+              // 写入期间有新通知时，只合并本次创建或删除的目标，不覆盖并发变动。
+              if ("title" in change && !room.sessions?.some((s) => s.id === result.id)) {
+                const created = result.sessions?.find((s) => s.id === result.id);
+                const main = result.sessions?.find((s) => s.id === "main");
+                if (created && main)
+                  return { ...room, sessions: [...(room.sessions ?? [main]), created] };
+              }
               if (!("confirm" in change) || !room.sessions?.some((s) => s.id === change.id))
                 return room;
               const kept = room.sessions.filter((s) => s.id !== change.id);

@@ -11230,7 +11230,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (trace.roomId === roomId && trace.sessionId === sessionId) traces.delete(invocationId);
       // 删除的可能正是全房间最新一条消息或最后一个子话题，重读摘要再通知所有窗口。
       const summary = withBranch(database.getRoom(roomId)!);
-      broadcastAll({ type: "rooms.changed", room: summary });
+      broadcastAll({ type: "rooms.changed", room: summary, deletedSessionId: sessionId });
       return { id: sessionId, room: summary };
     },
   );

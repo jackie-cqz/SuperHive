@@ -124,7 +124,7 @@ export function useRoomConnection({
   /** 房间名：别的房间里 @ 你的通知上写明是哪个房间；不给、查不到就写房间 ID */
   currentSessionId?: string | undefined;
   roomName?: (roomId: string, sessionId?: string) => string | undefined;
-  upsertRoom: (room: RoomSummary) => void;
+  upsertRoom: (event: Extract<ServerEvent, { type: "rooms.changed" | "room.activity" }>) => void;
   setRooms: Dispatch<SetStateAction<RoomSummary[]>>;
   onAccessLost: ((reason: "expired" | "revoked") => void) | undefined;
   setConnectionState: Dispatch<SetStateAction<"connecting" | "online" | "offline">>;
@@ -759,7 +759,7 @@ export function useRoomConnection({
             );
           }
         } else if (event.type === "rooms.changed") {
-          callbacksRef.current.upsertRoom(event.room);
+          callbacksRef.current.upsertRoom(event);
           if (
             event.room.id === currentRoomId &&
             event.room.archivedAt &&
@@ -813,20 +813,7 @@ export function useRoomConnection({
           globalEventsRef.current.onReadState(state);
         } else if (event.type === "room.activity") {
           globalEventsRef.current.onRoomActivity();
-          setRooms((current) =>
-            current.map((room) =>
-              room.id === event.roomId
-                ? {
-                    ...room,
-                    latestSeq: event.latestSeq,
-                    sessions: event.sessions,
-                    ...(event.unreadSeq !== undefined ? { unreadSeq: event.unreadSeq } : {}),
-                    onlineCount: event.onlineCount,
-                    ...(event.lastActivityAt ? { lastActivityAt: event.lastActivityAt } : {}),
-                  }
-                : room,
-            ),
-          );
+          callbacksRef.current.upsertRoom(event);
         } else if (event.type === "error") {
           if (event.code.startsWith("REMOTE_") && remoteCallbacksRef.current.onRemoteError) {
             remoteCallbacksRef.current.onRemoteError(event.code, event.message);

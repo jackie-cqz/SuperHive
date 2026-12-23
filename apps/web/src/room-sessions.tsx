@@ -543,6 +543,7 @@ export function SessionDialog({
       size="sm"
       className="session-dialog"
       initialFocus={input}
+      tabThroughButtons
       onClose={close}
       title={creating ? t("新建子会话") : t("{0} 的会话", { 0: room.name })}
       tools={

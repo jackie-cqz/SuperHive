@@ -1843,6 +1843,8 @@ export const roomPinsRequestSchema = z.object({
 export const roomsChangedEventSchema = z.object({
   type: z.literal("rooms.changed"),
   room: roomSummarySchema,
+  /** 仅永久删除成功时给出。旧的房间摘要可能比创建响应晚到，缺项本身不代表删除。 */
+  deletedSessionId: z.string().uuid().optional(),
 });
 
 /** mention 事件里正文最多带多少个字（按字数截，不切开 emoji） */
