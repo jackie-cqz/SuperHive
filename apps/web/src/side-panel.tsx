@@ -21,11 +21,11 @@ import { MemberWorkspaceBadge, memberWorkspaceCwdHint } from "./member-workspace
 import { LeadMark, MemberBusyDot, MemberElapsed, MemberName, MemberNameRow } from "./member-badge";
 import { MemberHiveToolsBadge } from "./member-hive-tools";
 import { MemberContextBadge, effectiveCompactWindow } from "./member-context";
-import { memberModel, useRuntimeModels, type RuntimeModelLists } from "./agent-models";
+import { memberModel, shortMemberModel, useRuntimeModels } from "./agent-models";
 import { MemberSandboxBadge } from "./member-sandbox";
 import { GuestAccessBadge } from "./invite-dialog";
 import { agentProviderLabel } from "./agent-setup";
-import type { Participant, WhiteboardEntry } from "@superhive/protocol";
+import { agentJoinsRoom, type Participant, type WhiteboardEntry } from "@superhive/protocol";
 import type {
   Dispatch,
   SetStateAction,
@@ -88,6 +88,7 @@ export function SidePanel({
   readOnly = false,
   setSidePanelTab,
   sidePanelTab,
+  viewerId,
   whiteboard,
   whiteboardEpochRef,
   pluginPanel,
@@ -166,6 +167,7 @@ export function SidePanel({
   readOnly?: boolean;
   setSidePanelTab: Dispatch<SetStateAction<SidePanelTab>>;
   sidePanelTab: SidePanelTab;
+  viewerId: string | undefined;
   whiteboard: ReadonlyMap<string, WhiteboardEntry>;
   whiteboardEpochRef: RefObject<number>;
 }) {
@@ -184,7 +186,17 @@ export function SidePanel({
       <Icon name="more" size={16} />
     </IconButton>
   );
-  // 每种运行时的模型列表：成员副标题把模型 id 换成名称，设置是「运行时默认」时找出默认的那个
+  // 只用本房间正在运行且设置已生效的配置补全模型。另一间房的同名配置不能用。
+  const roomAgents =
+    local.canManage && !readOnly
+      ? local.agents.filter(
+          (agent) =>
+            agent.status === "running" &&
+            !agent.settingsPendingRestart &&
+            !agent.profilePendingRestart &&
+            agentJoinsRoom(agent.roomScope, currentRoomId),
+        )
+      : [];
   const runtimeModels = useRuntimeModels(local.canManage ? local.agents : [], local.models);
   const progressCount = progressGroups.attention.length;
   const progressHint = progressCount ? t("需要你处理 {0} 件", { 0: progressCount }) : t("进展");
@@ -200,9 +212,9 @@ export function SidePanel({
     })
     .sort((a, b) => a.rank - b.rank);
   const activeCount = rows.filter(({ rank }) => rank < 2).length;
-  const hasDetails = online.some(
-    (participant) => participant.type === "agent" && !participant.access,
-  );
+  const hasDetails =
+    activeCount > 0 ||
+    online.some((participant) => participant.type === "agent" && !participant.access);
   const offlineGroups = [
     {
       label: "离线 · {0}",
@@ -422,6 +434,10 @@ export function SidePanel({
               >
                 {rows.map(({ participant, task, rank }, index) => {
                   const active = rank < 2;
+                  const model =
+                    participant.type === "agent" && !participant.access
+                      ? memberModel(participant, roomAgents, runtimeModels)
+                      : undefined;
                   const context = participant.type === "agent" && participant.context;
                   const limit = context && effectiveCompactWindow(context);
                   const nearLimit =
@@ -484,15 +500,10 @@ export function SidePanel({
                                   hint={memberWorkspaceCwdHint(participant)}
                                 />
                                 {isLeadAgent(participant) && <LeadMark />}
-                                {/* 正在处理的点挨着计时；空闲不画，这一行最右边也不再留空位 */}
-                                {participant.status === "busy" && <MemberBusyDot />}
-                                {task?.runningSince && <MemberElapsed since={task.runningSince} />}
-                                {nearLimit !== undefined && (
-                                  <span className="member-limit">
-                                    {t("上下文 {0}%", { 0: nearLimit })}
-                                  </span>
+                                {(participant.status === "busy" || task?.runningSince) && (
+                                  <MemberBusyDot />
                                 )}
-                                {/* 只放需要人看一眼的标签；正常状态什么都不挂。放不下时先藏计时、再收成小圆标，名字优先 */}
+                                {task?.runningSince && <MemberElapsed since={task.runningSince} />}
                                 <span className="member-badges">
                                   <OutdatedBadge participant={participant} />
                                   <MemberWorkspaceBadge
@@ -503,6 +514,19 @@ export function SidePanel({
                                   <MemberHiveToolsBadge participant={participant} />
                                   <MemberSandboxBadge participant={participant} />
                                 </span>
+                                {!showDetails && (
+                                  <MemberBrief
+                                    task={task}
+                                    active={active}
+                                    nearLimit={nearLimit}
+                                    model={model}
+                                    self={
+                                      participant.type === "human" && participant.id === viewerId
+                                    }
+                                  />
+                                )}
+                              </MemberNameRow>
+                              <span className="member-shortcuts">
                                 {participant.type === "agent" && agentSettingsButton(participant)}
                                 {task && (
                                   <span className="guest-actions">
@@ -520,8 +544,8 @@ export function SidePanel({
                                     </Pressable>
                                   </span>
                                 )}
-                              </MemberNameRow>
-                              {active && (
+                              </span>
+                              {showDetails && active && (
                                 <small
                                   className={
                                     task?.attention ? "member-work waiting" : "member-work"
@@ -564,7 +588,15 @@ export function SidePanel({
                                           </span>
                                         </Tooltip>
                                       ) : undefined,
-                                      memberModelLabel(participant, local.agents, runtimeModels),
+                                      model && (
+                                        <Tooltip
+                                          key="model"
+                                          content={model.id}
+                                          overflowOnly={model.name === model.id}
+                                        >
+                                          <span>{model.name}</span>
+                                        </Tooltip>
+                                      ),
                                       participant.context ? (
                                         <MemberContextBadge
                                           key="context"
@@ -749,7 +781,6 @@ export function SidePanel({
   );
 }
 
-/** 忙碌 Agent 行的悬停提示：它在做哪条、在哪个房间，并说明点击会跳过去 */
 /** 名字下面那一行：有内容的几项用「 · 」连起来 */
 function joinDots(items: Array<ReactNode | undefined>): ReactNode {
   const present = items.filter((item) => item !== undefined && item !== "");
@@ -761,18 +792,48 @@ function joinDots(items: Array<ReactNode | undefined>): ReactNode {
   ));
 }
 
-/** 副标题里的模型：显示名称，悬停看 id */
-function memberModelLabel(
-  participant: Participant,
-  localAgents: LocalAgentsState["agents"],
-  lists: RuntimeModelLists,
-): ReactNode {
-  const model = memberModel(participant, localAgents, lists);
-  if (!model) return undefined;
+/** 默认一行只显示最需要看的信息。展开详情仍能同时看到任务、计时和完整模型。 */
+function MemberBrief({
+  task,
+  active,
+  nearLimit,
+  model,
+  self,
+}: {
+  task: AgentTaskSummary | undefined;
+  active: boolean;
+  nearLimit: number | undefined;
+  model: ReturnType<typeof memberModel>;
+  self: boolean;
+}) {
+  if (task?.attention)
+    return (
+      <span className="member-brief warning" data-short={task.shortAttention}>
+        {task.attention}
+      </span>
+    );
+  if (nearLimit !== undefined)
+    return (
+      <span className="member-brief warning member-limit" data-short={`${nearLimit}%`}>
+        {t("上下文 {0}%", { 0: nearLimit })}
+      </span>
+    );
+  if (active) {
+    const status = task?.status ?? t("处理中");
+    return task?.runningSince ? (
+      <span className="member-brief optional">
+        <span>{status}</span>
+      </span>
+    ) : (
+      <span className="member-brief">{status}</span>
+    );
+  }
+  if (self) return <span className="member-brief">{t("你")}</span>;
+  if (!model) return null;
   return (
-    <Tooltip key="model" content={model.name === model.id ? undefined : model.id}>
-      <span>{model.name}</span>
-    </Tooltip>
+    <span className="member-brief optional member-model">
+      <span>{shortMemberModel(model)}</span>
+    </span>
   );
 }
 
@@ -830,6 +891,8 @@ export type AgentTaskSummary = {
   preview?: string | undefined;
   /** 停下在等人处理：「等你回答」「等你放行」「等你决定」，点了先跳过去 */
   attention?: string | undefined;
+  /** 窄栏只显示简短的待办种类，悬停与展开时仍说明在等谁。 */
+  shortAttention?: string | undefined;
   /** 正在执行的那一轮从什么时候开始 */
   runningSince?: string | undefined;
 };

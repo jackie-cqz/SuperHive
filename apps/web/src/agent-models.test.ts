@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LocalAgentModelsResponse } from "@superhive/protocol";
-import { memberModel, modelDisplayName } from "./agent-models";
+import { memberModel, modelDisplayName, shortMemberModel } from "./agent-models";
 
 const omp: LocalAgentModelsResponse = {
   source: "runtime",
@@ -24,6 +24,20 @@ const lists = new Map([
 ]);
 
 describe("agent models", () => {
+  it("keeps versions and custom names when shortening a model for the member list", () => {
+    const label = (id: string, name = id) => shortMemberModel({ id, name });
+    expect(label("openai/gpt-5.4-mini")).toBe("GPT-5.4-mini");
+    expect(label("anthropic/claude-sonnet-4-5-20250929")).toBe("Sonnet 4.5");
+    expect(label("opus", "Claude Opus 5.5 (1M)")).toBe("Opus 5.5 (1M)");
+    expect(label("opus", "Work / Opus")).toBe("Work / Opus");
+    expect(label("custom/")).toBe("custom/");
+  });
+
+  it("does not borrow a differently hosted namesake's model", () => {
+    const members = [{ name: "helper", provider: "claude" as const, model: "opus" }];
+    expect(memberModel({ username: "Helper", provider: "omp" }, members, lists)).toBeUndefined();
+  });
+
   it("uses the selected Claude profile for both aliases and defaults", () => {
     const profiles = new Map(lists).set("claude:work", {
       source: "runtime",

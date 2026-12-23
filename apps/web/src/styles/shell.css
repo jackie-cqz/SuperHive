@@ -1784,10 +1784,6 @@
   padding: 0;
 }
 
-.member-list[data-details] .member-limit {
-  display: none;
-}
-
 .member-section:not(:first-child) {
   margin-top: 8px;
 }
@@ -1848,20 +1844,13 @@ div.member[role="button"] {
   height: 27px;
 }
 
-.member.has-task {
+.member-list[data-details] .member.has-task {
   min-height: 56px;
 }
 
-.member.has-task .avatar {
+.member-list[data-details] .member.has-task .avatar {
   width: 30px;
   height: 30px;
-}
-
-.member-limit {
-  flex: none;
-  margin-left: auto;
-  font-size: var(--text-xs);
-  color: var(--warning);
 }
 
 .member-work {
@@ -1894,20 +1883,32 @@ div.member[role="button"] {
 
 /* 可以展开全员详情，桌面默认也能悬停或用键盘聚焦，原位查看单个成员。 */
 @media (hover: hover) {
-  .member-list:not([data-details]) .member:not(:hover, :focus-within) .member-info,
-  .member-list:not([data-details])
-    .member:is(:hover, :focus-within):has(.member-info:not(:empty))
-    .member-work {
+  .member-list:not([data-details]) .member:not(:hover, :focus-within) .member-info {
     height: 0;
-    margin-top: 0;
   }
 
-  .member-info,
-  .member .member-work {
+  /* 快捷操作仍能用 Tab 进入，隐藏时不占行尾。悬停时完整模型已在详情里。 */
+  .member:not(:hover, :focus-within) .member-shortcuts {
+    position: absolute;
+    right: 8px;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  .member:is(:hover, :focus-within) .member-model {
+    display: none;
+  }
+
+  .member[role="button"] .member-copy small {
     line-height: 16px;
   }
 
-  .member:not(.has-task):has(.member-info) {
+  /* 名称和异常标记最多 25px，详情 16px。悬停时也放在原来 42px 的行里。 */
+  .member-list:not([data-details]) .member[role="button"] {
+    padding-block: 0;
+  }
+
+  .member-list[data-details] .member:not(.has-task):has(.member-info) {
     padding-block: 2px;
   }
 }
@@ -1927,10 +1928,42 @@ div.member[role="button"] {
   }
 }
 
+/* 极窄抽屉里收紧头像周围的留白，给名字、提醒和触屏按钮留位置。 */
+@media (hover: none) and (max-width: 360px) {
+  .member-row > .member {
+    padding-inline: 2px;
+    gap: 6px;
+  }
+}
+
 .member-copy {
   min-width: 0;
   display: grid;
   flex: 1;
+}
+
+.member[role="button"] .member-copy {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(22px, auto);
+  align-items: center;
+}
+
+.member[role="button"] .member-copy:has(.member-badge:nth-child(2)) {
+  grid-template-rows: minmax(25px, auto);
+}
+
+.member-shortcuts:not(:empty) {
+  display: flex;
+  gap: 2px;
+  margin-left: 4px;
+}
+
+.member-shortcuts .guest-actions {
+  margin-left: 0;
+}
+
+.member[role="button"] .member-copy small {
+  grid-column: 1 / -1;
 }
 
 .member-copy strong,

@@ -959,12 +959,15 @@ describe("App mention autocomplete", () => {
         latestSeq: 0,
       });
     const memberNames = () =>
-      [...document.querySelectorAll("#side-panel-members .member-copy strong")].map(
+      [...document.querySelectorAll("#side-panel-members .member-name")].map(
         (element) => element.textContent,
       );
 
     act(() => snapshot([busy, self, recent, offline, offlineRecent]));
     expect(memberNames()).toEqual(["alpha", "zulu", "Alice", "offline-new", "offline-old"]);
+    expect(
+      [...document.querySelectorAll(".member-list .member-brief")].map((el) => el.textContent),
+    ).toEqual(["处理中", "你"]);
     const sidebar = within(screen.getByLabelText("成员列表"));
     expect(sidebar.getByRole("tab", { name: "成员 3 位在线" })).toBeTruthy();
     expect(sidebar.getByRole("heading", { name: "当前任务 1" })).toBeTruthy();
@@ -1032,6 +1035,72 @@ describe("App mention autocomplete", () => {
     expect(memberNames()).toEqual(expected);
     act(() => snapshot([activeSelf, recent, disconnected, newcomer, offlineRecent, reconnected]));
     expect(memberNames()).toEqual(expected);
+  });
+
+  it("uses only this room's models and gives context warnings priority in compact rows", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localApi.enabled = true;
+    const members = ["picker", "external", "stopped", "guest", "pending"].map((name, i) => ({
+      ...participant(`00000000-0000-4000-8000-00000000000${i + 2}`, name, "agent"),
+      provider: "claude" as const,
+    }));
+    localApi.agents = members.map(({ username, id }) =>
+      localAgent({
+        id,
+        name: username,
+        provider: "claude",
+        status: username === "stopped" ? "stopped" : "running",
+        profilePendingRestart: username === "pending",
+        model: "claude-sonnet-4-5",
+        ...(username === "external"
+          ? { roomScope: { mode: "selected", rooms: ["elsewhere"] } }
+          : {}),
+      }),
+    );
+    members[3]!.access = { kind: "guest", sessionId: members[3]!.id, expiresAt: null };
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, ...members],
+        messages: [],
+        latestSeq: 0,
+      }),
+    );
+    const models = () =>
+      [...document.querySelectorAll(".member-list .member-model")].map((el) => el.textContent);
+    await waitFor(() => expect(models()).toEqual(["Sonnet 4.5"]));
+    const at = new Date().toISOString();
+    const update = (contextTokens: number) =>
+      act(() =>
+        socket.serverEvent({
+          type: "presence.changed",
+          participant: {
+            ...members[0]!,
+            lastModel: { id: "openai/gpt-5.4", at },
+            context: { contextTokens, compactWindow: 400_000, contextWindow: 200_000, at },
+          },
+        }),
+      );
+    update(159_999);
+    expect(models()).toEqual(["GPT-5.4"]);
+    update(160_000);
+    expect(models()).toEqual([]);
+    expect(document.querySelector(".member-limit")?.textContent).toBe("上下文 80%");
+    update(100_000);
+    expect(models()).toEqual(["GPT-5.4"]);
+    const details = screen.getByRole("button", { name: "显示详情" });
+    fireEvent.click(details);
+    expect(models()).toEqual([]);
+    const row = within(screen.getByLabelText("成员列表")).getByText("picker").closest(".member")!;
+    expect(row.querySelector(".member-info")?.textContent).toContain("openai/gpt-5.4");
+    fireEvent.click(details);
+    expect(models()).toEqual(["GPT-5.4"]);
   });
 
   it("distinguishes stopped local, removed local and remote agents and prefills recovery", async () => {
@@ -6452,6 +6521,13 @@ describe("App mention autocomplete", () => {
 
     // 名字旁写着正在执行的这一轮跑了多久
     expect(row.querySelector(".member-elapsed")?.textContent).toMatch(/^\d+ 秒$/);
+    expect(row.querySelector(".member-brief")?.textContent).toBe("执行中");
+    expect(row.querySelector(".member-work")).toBeNull();
+    const details = screen.getByRole("button", { name: "显示详情" });
+    fireEvent.click(details);
+    expect(row.querySelector(".member-work")?.textContent).toContain("正在做的那件");
+    expect(row.querySelector(".member-brief")).toBeNull();
+    fireEvent.click(details);
     expect(memberRow("idle-bot").querySelector(".member-elapsed")).toBeNull();
     // 正在处理的点在名字这一行、紧挨着计时左边（原来是这一行最右边的橙点）；空闲的不画点
     const runningDot = row.querySelector(".member-name-row > .status-dot.busy");
@@ -6498,6 +6574,7 @@ describe("App mention autocomplete", () => {
     const helper = { ...participant("00000000-0000-4000-8000-000000000002", "helper", "agent") };
     helper.status = "busy";
     const now = new Date().toISOString();
+    helper.context = { contextTokens: 170_000, compactWindow: 200_000, at: now };
     const message = (seq: number, content: string, extra: Partial<ChatMessage> = {}) =>
       ({
         id: `00000000-0000-4000-8000-0000000004${String(seq).padStart(2, "0")}`,
@@ -6568,6 +6645,8 @@ describe("App mention autocomplete", () => {
     expect(document.getElementById(row.getAttribute("aria-describedby")!)?.textContent).toBe(
       "等你回答 #1 等 2 条 · 点击跳过去",
     );
+    expect(row.querySelector(".member-brief.warning")?.textContent).toBe("等你回答");
+    expect(row.querySelector(".member-limit")).toBeNull();
     expect(row.querySelector(".member-elapsed")).toBeTruthy();
     const shadow = () => document.querySelector(".message-list")!.shadowRoot!;
     // 先跳到等你回答的那条提问并高亮

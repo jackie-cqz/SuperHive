@@ -68,6 +68,13 @@ export function modelDisplayName(id: string, list?: LocalAgentModelsResponse): s
   return entry?.label?.trim() || claudeName(id) || entry?.catalog?.name.trim() || id;
 }
 
+/** 成员行只省去重复的厂商前缀。保留版本、变体和网关起的名字，详情仍用完整名称。 */
+export function shortMemberModel({ id, name }: { id: string; name: string }): string {
+  if (name !== id) return name.replace(/^Claude (?=Opus\b|Sonnet\b|Haiku\b)/i, "");
+  const model = id.split("/").at(-1) || id;
+  return claudeName(model) ?? model.replace(/^gpt-(?=\d)/i, "GPT-");
+}
+
 /**
  * 成员在用的模型：这个房间上一轮实际用的（运行时报的，Hive 重启后也在）；没回复过就用本机 Agent 设置里选的；
  * 设置是「运行时默认」就用运行时列出的默认模型；都不知道返回 undefined
@@ -78,7 +85,11 @@ export function memberModel(
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {
   const name = participant.username.toLocaleLowerCase();
-  const local = localAgents.find((agent) => agent.name.toLocaleLowerCase() === name);
+  const local = localAgents.find(
+    (agent) =>
+      agent.name.toLocaleLowerCase() === name &&
+      (!participant.provider || participant.provider === agent.provider),
+  );
   const provider = local ? modelSource(local) : participant.provider;
   const list = provider ? lists.get(provider) : undefined;
   const id =
