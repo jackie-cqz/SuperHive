@@ -234,18 +234,18 @@ export function CornerDock({
 
   useLayoutEffect(() => {
     if (!messageList || overlay || beside !== undefined) return;
-    // 草稿、附件、状态栏和终端都会改变消息列表的高度。只量列表，不改它的布局。
+    // 子会话导航占用列表上方的空间，草稿和终端从下方挤压。提醒只用列表的可见范围。
     const measure = () => {
-      host.style.setProperty(
-        "--message-list-height",
-        `${messageList.getBoundingClientRect().height}px`,
-      );
+      const { top, height } = messageList.getBoundingClientRect();
+      host.style.setProperty("--message-list-top", `${top}px`);
+      host.style.setProperty("--message-list-height", `${height}px`);
     };
     measure();
     const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     resize?.observe(messageList, { box: "border-box" });
     return () => {
       resize?.disconnect();
+      host.style.removeProperty("--message-list-top");
       host.style.removeProperty("--message-list-height");
     };
   }, [messageList, host, overlay, beside]);
