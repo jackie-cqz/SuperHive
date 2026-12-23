@@ -31,6 +31,19 @@ async function checkLayout() {
   const { right, top } = editor.getBoundingClientRect();
   const dock = document.querySelector(".corner-dock").getBoundingClientRect();
   if (dock.bottom > top) throw Error(`悬浮提醒盖住了输入区 ${dock.bottom - top}px`);
+  const panel = editor.closest(".chat-panel").getBoundingClientRect();
+  for (const selector of [".composer-expand", ".composer-send"]) {
+    const button = document.querySelector(selector);
+    const box = button.getBoundingClientRect();
+    if (
+      box.bottom > panel.bottom + 1 ||
+      !button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    )
+      throw Error(`${selector} 被长草稿挤出了对话区`);
+  }
+  const field = editor.querySelector("textarea, .rich-composer");
+  if (field.scrollHeight > field.clientHeight + 1 && getComputedStyle(field).overflowY === "hidden")
+    throw Error("长草稿无法在输入框内滚动");
   const points = [
     [right - 120, top + 12],
     [right - 40, top + 36],
@@ -87,6 +100,7 @@ try {
       await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
       for (const [width, height] of [
         [1280, 720],
+        [960, 640],
         [844, 390],
         [390, 844],
         [720, 375],
