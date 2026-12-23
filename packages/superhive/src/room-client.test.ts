@@ -511,6 +511,34 @@ describe("RoomClient reports", () => {
     await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
   });
 
+  it("keeps saved terminal reports replayable when an old Bridge stored oversized usage labels", () => {
+    client = new RoomClient(
+      { serverUrl: "http://hive.test", roomId: "general", username: "agent", token: "test" },
+      { onSnapshot: vi.fn(), onMention: vi.fn(), onError: vi.fn() },
+    );
+    const counts = {
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const saved = {
+      messageId: "silent",
+      status: "completed" as const,
+      attempt: 2,
+      usageId: "ledger",
+      usage: { ...counts, model: "m".repeat(111) + "[redacted]", effort: "high" },
+    };
+    client.report(saved);
+    expect(client.undeliveredReports()).toEqual([
+      { ...saved, type: "invocation.report", usage: { ...counts, effort: "high" } },
+    ]);
+    expect(saved.usage.model).toHaveLength(121);
+  });
+
   it("keeps an OPEN socket's terminal report through usage and stale acknowledgements until its own retry is confirmed", async () => {
     server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
@@ -1248,6 +1276,34 @@ describe("RoomClient with an older server", () => {
     room.start();
     return room;
   };
+
+  it("只补发旧用量时也省略超长强度，保留原账目编号、模型和计数", async () => {
+    const { received } = snapshotServer([], ["usage-ack"]);
+    client = await startClient();
+    await vi.waitFor(() => expect(client!.supportsUsageReceipts).toBe(true));
+    const usage = {
+      model: "m".repeat(120),
+      inputTokens: 42,
+      cacheReadTokens: 6,
+      cacheWriteTokens: 3,
+      outputTokens: 11,
+      requests: 1,
+      peakContextTokens: 51,
+      peakCacheWriteTokens: 3,
+    };
+    const entry = {
+      messageId: "completed",
+      status: "received" as const,
+      usageOnly: true,
+      usageId: "ledger",
+    };
+    client.report({ ...entry, usage: { ...usage, effort: "e".repeat(23) + "[redacted]" } });
+    await vi.waitFor(() =>
+      expect(received.filter((event) => event.type === "invocation.report")).toEqual([
+        { type: "invocation.report", ...entry, usage },
+      ]),
+    );
+  });
 
   it("连着的时候生效、恰好断了：生效通知重连后补发一次，再断一次不重复", async () => {
     const { received, joining, afterJoin } = snapshotServer([]);

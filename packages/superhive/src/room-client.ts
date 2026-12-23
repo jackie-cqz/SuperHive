@@ -22,6 +22,7 @@ import type {
 } from "./hive-protocol.js";
 import WebSocket from "ws";
 import { runningCodeVersion, type AgentCodeVersion } from "./code-version.js";
+import { omitOversizedUsageLabels } from "./usage.js";
 
 /**
  * 读房间数据（消息、白板、成员）的 HTTP 请求最多等多久：和按序号、按 ID 读一条消息用的是同一个接口、同一个时限。
@@ -240,6 +241,8 @@ export class RoomClient {
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
   report(report: Omit<InvocationReport, "type">): void {
     if (this.joined && !this.serverTracksInvocations) return;
+    // 旧 Bridge 落盘的终态和单独补报的用量都会走这里，补发前也要校验标签。
+    if (report.usage) report = { ...report, usage: omitOversizedUsageLabels(report.usage) };
     const event: InvocationReport = { type: "invocation.report", ...report };
     const online = this.joined && this.socket?.readyState === WebSocket.OPEN;
     if (event.usageOnly) {

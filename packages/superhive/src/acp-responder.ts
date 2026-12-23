@@ -4,6 +4,7 @@ import path from "node:path";
 import { acpHiveMcpServer, type HiveMcpConnection } from "./hive-mcp-config.js";
 import type { AgentUsage, QuotaWindow, TraceStep } from "./hive-protocol.js";
 import { ThinkingTrace } from "./trace.js";
+import { omitOversizedUsageLabels } from "./usage.js";
 import { classifyAcp, classifyText } from "./failure.js";
 import {
   AgentCancelledError,
@@ -998,7 +999,7 @@ export class AcpResponder implements AgentResponder {
       lastRequestAt: new Date().toISOString(),
     };
     try {
-      turn.onUsage(usage);
+      turn.onUsage(omitOversizedUsageLabels(usage));
     } catch {
       // 用量回调异常不影响回合
     }

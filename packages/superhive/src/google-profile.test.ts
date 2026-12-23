@@ -270,6 +270,58 @@ describe.each(["agy", "gemini"] as const)("%s fixed authentication boundaries", 
       responder.close();
     }
   });
+  it.each([
+    [120, 32],
+    [121, 32],
+    [120, 33],
+    [121, 33],
+  ])(
+    "checks model and effort lengths after redaction (%i, %i)",
+    async (modelLength, effortLength) => {
+      setup();
+      const marker = "abcdef";
+      vi.stubEnv("GEMINI_API_KEY", marker);
+      const label = (length: number) => "x".repeat(length - "[redacted]".length) + marker;
+      const model = label(modelLength);
+      const effort = label(effortLength);
+      fake(undefined, undefined, false, {
+        session: {
+          models: { currentModelId: model, availableModels: [{ modelId: model }] },
+          configOptions: [
+            {
+              id: "effort",
+              category: "thought_level",
+              currentValue: effort,
+              options: [{ value: effort }],
+            },
+          ],
+        },
+        promptResult: {
+          usage: { inputTokens: 51, cachedReadTokens: 6, cachedWriteTokens: 3, outputTokens: 11 },
+        },
+      });
+      const onUsage = vi.fn();
+      const responder = create();
+      try {
+        await responder.reply({ ...turn, onUsage });
+        expect(onUsage).toHaveBeenCalledOnce();
+        const usage = onUsage.mock.calls[0]![0];
+        expect(usage).toMatchObject({
+          inputTokens: 42,
+          cacheReadTokens: 6,
+          cacheWriteTokens: 3,
+          outputTokens: 11,
+          requests: 1,
+        });
+        if (modelLength > 120) expect(usage).not.toHaveProperty("model");
+        else expect(usage.model).toBe(model.replace(marker, "[redacted]"));
+        if (effortLength > 32) expect(usage).not.toHaveProperty("effort");
+        else expect(usage.effort).toBe(effort.replace(marker, "[redacted]"));
+      } finally {
+        responder.close();
+      }
+    },
+  );
   it("redacts short markers from terminal errors outside RPC message fields", async () => {
     setup();
     const marker = "abcdef";
