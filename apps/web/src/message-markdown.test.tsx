@@ -4,6 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageMarkdown } from "./message-markdown";
+import { MentionMembers } from "./message-mention";
 
 afterEach(() => {
   cleanup();
@@ -49,6 +50,22 @@ describe("MessageMarkdown", () => {
     );
     const marks = [...container.querySelectorAll("mark")].map((mark) => mark.textContent);
     expect(marks).toEqual(["@Alice"]);
+    expect(container.querySelector(".message-mention")).toBeNull();
+  });
+
+  it("正文只装饰原有提及，跳过代码、链接、邮箱、引号和引用，执行过程不装饰", () => {
+    const content =
+      "**@Alice** `@Alice` [@Alice](https://example.com) hi@Alice.com 「@Alice」\n\n> @Alice\n\n```\n@Alice\n```";
+    const markdown = (inert: boolean) => (
+      <MentionMembers.Provider value={new Map()}>
+        <MessageMarkdown content={content} inert={inert} />
+      </MentionMembers.Provider>
+    );
+    const { container, rerender } = render(markdown(false));
+    expect(container.querySelectorAll(".message-mention")).toHaveLength(1);
+    expect(container.querySelector("strong .message-mention")?.textContent).toBe("@Alice");
+    rerender(markdown(true));
+    expect(container.querySelector(".message-mention")).toBeNull();
   });
 
   it("引号里举例的、引用块里转述的 @ 不高亮，和服务端是否唤醒一致", () => {

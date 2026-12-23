@@ -68,6 +68,7 @@ import { foldExpanded, foldTimeline } from "./chatter-fold";
 import { ChatterFold } from "./chatter-fold-row";
 import type { PendingMessage } from "./pending-messages";
 import { MessageMarkdown } from "./message-markdown-lazy";
+import { MentionMembers } from "./message-mention";
 import type { MessageScroll } from "./use-message-scroll";
 import type { useMessageJump, useMessageWindow } from "./use-message-timeline";
 import {
@@ -318,17 +319,10 @@ export function MessageList({
   const earlierLoadable =
     hiddenCount > 0 || (earlierTopicCount === 0 && Boolean(earlier?.moreOnServer));
   const { textareaRef } = composer;
-  const agentNames = useMemo(
-    () =>
-      new Set(
-        participants
-          .filter((participant) => participant.type === "agent")
-          .map((participant) => participant.username.toLocaleLowerCase()),
-      ),
+  const membersByName = useMemo(
+    () => new Map(participants.map((member) => [member.username.toLocaleLowerCase(), member])),
     [participants],
   );
-  const isMachine = (message: ChatMessage) =>
-    isMachineMessage(message, (name) => agentNames.has(name.toLocaleLowerCase()));
   const invocationsByMessage = useMemo(() => groupInvocationsByMessage(invocations), [invocations]);
   const recalledMessageIds = useMemo(
     () => new Set(messages.filter((message) => message.deletedAt).map((message) => message.id)),
@@ -692,7 +686,7 @@ export function MessageList({
             message={message}
             readOnly={readOnly}
             grouped={grouped}
-            isMachine={isMachine}
+            membersByName={membersByName}
             timeOptions={timeOptions}
             invocationsByMessage={invocationsByMessage}
             choiceAnswers={choiceAnswers}
@@ -995,7 +989,7 @@ function MessageItem({
   message,
   readOnly,
   grouped,
-  isMachine,
+  membersByName,
   timeOptions,
   invocationsByMessage,
   choiceAnswers,
@@ -1038,7 +1032,7 @@ function MessageItem({
 }: {
   message: ChatMessage;
   grouped: boolean;
-  isMachine: (message: ChatMessage) => boolean;
+  membersByName: ReadonlyMap<string, Participant>;
   timeOptions: TimeOptions;
   invocationsByMessage: ReadonlyMap<string, Invocation[]>;
   choiceAnswers: ReadonlyMap<string, QuestionAnswer>;
@@ -1083,6 +1077,10 @@ function MessageItem({
   openWorkspaceFor: (agent: string) => void;
 }) {
   const formatMessageTime = (iso: string) => messageTimeLabel(iso, timeOptions);
+  const isMachine = isMachineMessage(
+    message,
+    (name) => membersByName.get(name.toLocaleLowerCase())?.type === "agent",
+  );
   const {
     highlightedMessageId,
     pendingJumpId,
@@ -1523,7 +1521,7 @@ function MessageItem({
         message.kind === "question"
           ? `question${message.withdrawn ? " withdrawn" : ""}${waiting ? " awaiting" : ""}`
           : ""
-      } ${message.kind === "progress" ? "progress-update" : ""} ${isMachine(message) ? "machine" : ""} ${
+      } ${message.kind === "progress" ? "progress-update" : ""} ${isMachine ? "machine" : ""} ${
         textSelect.selecting ? "text-selecting" : ""
       }`}
       data-message-id={message.id}
@@ -1663,7 +1661,7 @@ function MessageItem({
               ? t("你撤回了一条消息")
               : t("{0} 撤回了一条消息", { 0: message.senderName })}
           </p>
-        ) : isMachine(message) && !openMachineIds.has(message.id) ? (
+        ) : isMachine && !openMachineIds.has(message.id) ? (
           (() => {
             const preview = machinePreview(message);
             return (
@@ -1698,7 +1696,7 @@ function MessageItem({
         ) : (
           message.content && (
             <div className={`message-body ${mailNotice && !quoteState ? "mail-notice-body" : ""}`}>
-              {isMachine(message) && (
+              {isMachine && (
                 <Pressable
                   className="message-machine-collapse"
                   aria-expanded={true}
@@ -1763,10 +1761,12 @@ function MessageItem({
                         </p>
                       }
                     >
-                      <MessageMarkdown
-                        content={quoteState?.body ?? displayContent}
-                        onLocateMessage={locateMessageFromMarkdown}
-                      />
+                      <MentionMembers.Provider value={membersByName}>
+                        <MessageMarkdown
+                          content={quoteState?.body ?? displayContent}
+                          onLocateMessage={locateMessageFromMarkdown}
+                        />
+                      </MentionMembers.Provider>
                     </Suspense>
                   </CollapsibleMessage>
                 )

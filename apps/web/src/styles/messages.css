@@ -603,6 +603,46 @@
   font-weight: var(--weight-medium);
 }
 
+/* 提及随正文基线排版。短名字整体换行，超过一行的长名字在标签内折行。 */
+.message-body .message-mention {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-weight: var(--weight-semibold);
+  line-height: 1.32;
+}
+
+.message-mention:has(> .mention-avatar) {
+  position: relative;
+  padding-inline-start: 22px;
+}
+
+.message-mention .mention-avatar {
+  position: absolute;
+  inset-inline-start: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 14px;
+  height: 14px;
+  border: 0;
+  font-size: 9px;
+}
+
+.message-mention .mention-avatar.agent {
+  font-size: 8px;
+}
+
+.message-mention .provider-logo {
+  width: 75%;
+  height: 75%;
+}
+
+.message-mention [data-avatar-label]::before {
+  content: attr(data-avatar-label);
+}
+
 .message-body .code-block {
   overflow: hidden;
   border-radius: var(--radius-lg);

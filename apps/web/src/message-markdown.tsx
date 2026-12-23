@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { copyTextToClipboard } from "./clipboard";
 import { t } from "./i18n";
 import { maskQuotePairs } from "./mention-mask";
+import { MessageMention } from "./message-mention";
 import { RefLink, remarkWorkspaceRefs } from "./workspace-refs";
 import { ExternalImage, useRemoteContent } from "./remote-content";
 import { Checkbox } from "./checkbox";
@@ -313,6 +314,10 @@ export const MessageMarkdown = memo(function MessageMarkdown({
           ? inertComponents
           : {
               ...markdownComponents,
+              mark({ node, children }) {
+                const name = node ? collectNodeText(node).slice(1) : "";
+                return <MessageMention name={name}>{children}</MessageMention>;
+              },
               ...(remote
                 ? {
                     img(props) {
