@@ -3736,6 +3736,7 @@ export function App({
         )}
         {/* 提醒悬浮在工作区上，不参与网格排版。桌面端嵌入别人的房间时见 corner-dock.tsx。 */}
         <CornerDock
+          messageList={attention.toasts.length > 0 && !awayFromLocal ? scroll.shadowHost : null}
           over={remoteFrame && remoteDock ? reportDock : undefined}
           besideWidth={remoteFrame && !roomsCollapsed ? panelWidths.rooms - 24 : undefined}
         >

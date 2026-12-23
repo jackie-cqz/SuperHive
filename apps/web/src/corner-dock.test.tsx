@@ -126,6 +126,31 @@ describe("CornerDock", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
+  it("输入区变高时跟随消息列表的可用高度，提醒关闭后撤掉高度限制", () => {
+    const list = document.createElement("div");
+    let height = 300;
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 52, 800, height),
+    );
+    const { container, rerender } = render(
+      <CornerDock messageList={list}>
+        <Counter />
+      </CornerDock>,
+    );
+    const dock = container.querySelector<HTMLElement>(".corner-dock")!;
+    const limit = () => dock.style.getPropertyValue("--message-list-height");
+    expect(limit()).toBe("300px");
+    height = 26;
+    observed[0]!();
+    expect(limit()).toBe("26px");
+    rerender(
+      <CornerDock messageList={null}>
+        <Counter />
+      </CornerDock>,
+    );
+    expect(limit()).toBe("");
+  });
+
   it("老版本桌面端（挪不上去）：右边放着别人的房间时放到左下角的侧栏上，宽度不超过侧栏", () => {
     const { container, rerender } = render(
       <CornerDock besideWidth={236}>

@@ -280,8 +280,9 @@
 .corner-dock-anchor > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
   inset: calc(var(--header-height) + env(safe-area-inset-top)) 0 auto auto;
   width: min(384px, 100%);
-  max-height: 40dvh;
-  padding: 6px 12px 12px;
+  container: toast-space / size;
+  height: min(var(--message-list-height, 40dvh), 40dvh);
+  padding: 0 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
   --shadow-popover: 0 3px 10px rgb(0 0 0 / 0.16);
@@ -291,13 +292,17 @@
   flex: none;
 }
 
-@media (width > 1100px) {
+@media (width > 1100px) and (height > 480px) {
   /* 右栏展开时保持原来的右下角悬浮位置，给底部的邀请按钮和状态栏留空。 */
   .workspace:not(.members-collapsed)
     > .corner-dock-anchor
     > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
+    container-type: normal;
     top: auto;
     bottom: 84px;
+    height: auto;
+    max-height: 40dvh;
+    padding-block: 6px 12px;
     width: min(384px, var(--panel-width));
   }
 }
@@ -310,25 +315,23 @@
   }
 }
 
-/* 窄屏或矮窗口只浮一排，保留横滑和键盘逐条查看。 */
-@media (max-width: 1100px), (max-height: 480px) {
-  .corner-dock-anchor
-    > .corner-dock:not(.beside-remote)
-    > .attention-toasts:has(.attention-toast-list) {
+/* 浮在消息区时只占一排，保留横滑和键盘逐条查看。 */
+@container toast-space (height > 0px) {
+  .attention-toasts:has(.attention-toast-list) {
     flex-direction: row;
     align-items: center;
     gap: 4px;
+    padding-block: 6px;
   }
 
-  :where(.corner-dock-anchor > .corner-dock:not(.beside-remote))
-    .attention-toasts-bar:has(+ .attention-toast-list) {
+  .attention-toasts-bar:has(+ .attention-toast-list) {
     flex: none;
     flex-direction: column;
     gap: 0;
     padding: 0;
   }
 
-  :where(.corner-dock-anchor > .corner-dock:not(.beside-remote)) .attention-toast-list {
+  .attention-toast-list {
     display: flex;
     flex: 1;
     min-width: 0;
@@ -339,9 +342,7 @@
     pointer-events: auto;
   }
 
-  :where(.corner-dock-anchor > .corner-dock:not(.beside-remote))
-    .attention-toast-list
-    > .attention-toast {
+  .attention-toast-list > .attention-toast {
     flex: 1 0 calc(100% - 24px);
     box-shadow: none;
     scroll-snap-align: start;
@@ -356,10 +357,48 @@
     scroll-snap-align: none;
   }
 
-  :where(.corner-dock-anchor > .corner-dock:not(.beside-remote))
-    .attention-toast-list
-    .attention-toast-open {
+  .attention-toast-list .attention-toast-open {
     padding-block: 5px;
+  }
+}
+
+/* 横屏展开长草稿后可能只剩一行字的高度。房间名和标题并排，按钮的中心仍能点。 */
+@container toast-space (height < 62px) {
+  .attention-toasts:has(.attention-toast-list) {
+    height: min(100cqh, 40px);
+    padding-block: 0;
+  }
+
+  /* 「还有 n 条」和「全部关闭」上下叠放会把按钮挤出这一行。 */
+  .attention-toasts-bar:has(+ .attention-toast-list) {
+    flex-direction: row;
+  }
+
+  .attention-toast-list {
+    height: 100%;
+  }
+
+  .attention-toast-list > .attention-toast {
+    align-items: center;
+  }
+
+  .attention-toast-list .attention-toast-open {
+    height: 100%;
+    padding-block: 0;
+  }
+
+  .attention-toast-list .attention-toast-text {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .attention-toast-list strong {
+    flex-shrink: 0;
+    max-width: 75%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 }
 
