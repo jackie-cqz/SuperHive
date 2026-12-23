@@ -268,6 +268,47 @@ describe("attention message navigation", () => {
     expect(document.activeElement).toBe(screen.getByText(trigger.content));
   });
 
+  it("回底按钮挤小列表时重新对准被裁的原消息，用户开始翻阅后不再跟随", () => {
+    let resize!: ResizeObserverCallback;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = callback;
+        }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    );
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      callback(0);
+      return 1;
+    });
+    render(<Harness snapshot={[trigger]} />);
+    const target = screen.getByText(trigger.content);
+    const list = target.parentElement!;
+    let height = 115;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, height);
+    target.getBoundingClientRect = () => new DOMRect(0, 115, 710, 54.5);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(observe).toHaveBeenCalledWith(list);
+    const before = scrollIntoView.mock.calls.length;
+    const notify = () => act(() => resize([], {} as ResizeObserver));
+    notify();
+    height = 100;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before);
+    height = 67;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before + 1);
+    expect(scrollIntoView.mock.instances.at(-1)).toBe(target);
+    fireEvent.wheel(list);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
   it("keeps options centered through delayed layout and stops tracking on user input", async () => {
     let resize!: ResizeObserverCallback;
     const disconnect = vi.fn();

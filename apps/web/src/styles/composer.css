@@ -73,6 +73,8 @@
   width: 100%;
   min-height: 54px;
   max-height: 40vh;
+  /* 会话导航、附件等也会压缩草稿，交给浏览器随实际可用高度切换滚动。 */
+  overflow-y: auto;
   display: block;
   border: 0;
   background: transparent;

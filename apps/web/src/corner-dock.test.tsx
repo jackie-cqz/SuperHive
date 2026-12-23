@@ -157,6 +157,38 @@ describe("CornerDock", () => {
     expect(offset()).toBe("");
   });
 
+  it("首个会话出现或最后一个归档时，列表即使一直是 26px 高也要移动提醒", async () => {
+    const panel = document.createElement("div");
+    const list = document.createElement("div");
+    const summary = document.createElement("div");
+    panel.append(list);
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, summary.parentNode ? 85 : 52, 700, 26),
+    );
+    const { container, rerender } = render(
+      <CornerDock messageList={list}>
+        <Counter />
+      </CornerDock>,
+    );
+    const dock = container.querySelector<HTMLElement>(".corner-dock")!;
+    const offset = () => dock.style.getPropertyValue("--message-list-top");
+    expect(offset()).toBe("52px");
+    panel.prepend(summary);
+    await Promise.resolve();
+    expect(offset()).toBe("85px");
+    summary.remove();
+    await Promise.resolve();
+    expect(offset()).toBe("52px");
+    rerender(
+      <CornerDock messageList={null}>
+        <Counter />
+      </CornerDock>,
+    );
+    panel.prepend(summary);
+    await Promise.resolve();
+    expect(offset()).toBe("");
+  });
+
   it("老版本桌面端（挪不上去）：右边放着别人的房间时放到左下角的侧栏上，宽度不超过侧栏", () => {
     const { container, rerender } = render(
       <CornerDock besideWidth={236}>

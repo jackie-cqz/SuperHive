@@ -386,26 +386,43 @@ export function useMessageJump({
     const root = list?.shadowRoot ?? list;
     const target = root?.querySelector<HTMLElement>(`[data-message-id="${highlightedMessageId}"]`);
     const anchor = target && jumpAnchor(target, decisionId);
-    const align = () => anchor?.scrollIntoView({ block: "center", behavior: "auto" });
+    const align = () => {
+      if (!target || !list || !root?.contains(target)) return;
+      if (!anchor) {
+        const viewport = list.getBoundingClientRect();
+        const message = target.getBoundingClientRect();
+        if (message.top >= viewport.top && message.bottom <= viewport.bottom) return;
+      }
+      (anchor ?? target).scrollIntoView({ block: "center", behavior: "auto" });
+    };
     let observer: ResizeObserver | undefined;
     let frame = 0;
     const stop = () => {
       observer?.disconnect();
       cancelAnimationFrame(frame);
     };
-    if (anchor && target) {
-      align();
+    if (list && target) {
+      if (anchor) align();
       if (typeof ResizeObserver !== "undefined") {
+        let height = list.clientHeight;
         observer = new ResizeObserver(() => {
+          // 定位时「回到最新」可能刚出现，挤掉一行正文。普通消息只在列表
+          // 变矮时复查，避免初次观察或内容更新打断平滑滚动。
+          const previous = height;
+          height = list.clientHeight;
+          if (!anchor && (!height || height >= previous)) return;
           cancelAnimationFrame(frame);
           frame = requestAnimationFrame(align);
         });
-        observer.observe(target);
-        if (target.parentElement) observer.observe(target.parentElement);
+        observer.observe(list);
+        if (anchor) {
+          observer.observe(target);
+          if (target.parentElement) observer.observe(target.parentElement);
+        }
       }
-      list?.addEventListener("wheel", stop, { passive: true });
-      list?.addEventListener("touchstart", stop, { passive: true });
-      list?.addEventListener("pointerdown", stop);
+      list.addEventListener("wheel", stop, { passive: true });
+      list.addEventListener("touchstart", stop, { passive: true });
+      list.addEventListener("pointerdown", stop);
       document.addEventListener("keydown", stop);
     }
     const timer = window.setTimeout(() => setHighlightedMessageId(undefined), 2200);

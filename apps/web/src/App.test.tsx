@@ -2714,16 +2714,23 @@ describe("App mention autocomplete", () => {
   }
 
   it("从贴底的主对话切到子会话再定位原文，恢复位置的滚动事件不能打断定位", async () => {
-    let resizeList!: () => void;
+    // 贴底跟随与高亮定位分别观察同一个列表，尺寸变化须通知所有仍在监听的观察者。
+    const listeners = new Set<() => void>();
+    const resizeList = () => listeners.forEach((notify) => notify());
     vi.stubGlobal(
       "ResizeObserver",
       class {
         constructor(private notify: ResizeObserverCallback) {}
+        private onResize = () => this.notify([], this);
         observe(target: Element) {
-          if (target.matches(".message-list")) resizeList = () => this.notify([], this);
+          if (target.matches(".message-list")) listeners.add(this.onResize);
         }
-        unobserve() {}
-        disconnect() {}
+        unobserve(target: Element) {
+          if (target.matches(".message-list")) listeners.delete(this.onResize);
+        }
+        disconnect() {
+          listeners.delete(this.onResize);
+        }
       },
     );
     const { row, list, message } = await renderRoomSessions(false);

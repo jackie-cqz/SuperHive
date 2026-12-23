@@ -243,7 +243,12 @@ export function CornerDock({
     measure();
     const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
     resize?.observe(messageList, { box: "border-box" });
+    // 长草稿可能已把列表压到最小高度。首个会话出现或最后一个归档时，
+    // 列表只移动、不变高。只看同层的增删，不监听消息内容或输入。
+    const siblings = new MutationObserver(measure);
+    if (messageList.parentElement) siblings.observe(messageList.parentElement, { childList: true });
     return () => {
+      siblings.disconnect();
       resize?.disconnect();
       host.style.removeProperty("--message-list-top");
       host.style.removeProperty("--message-list-height");
