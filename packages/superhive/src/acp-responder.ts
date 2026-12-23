@@ -77,7 +77,7 @@ export type AcpResponderOptions = {
   /** 启用时取代原始日志及 stderr 透传。错误要先按原文分类、处理完认证和会话恢复，再交给 Bridge。 */
   diagnostics?: {
     report: (observation: AcpObservation) => void;
-    redact: (error: unknown, rpcError?: Error) => Error;
+    redact: (error: unknown, stage: string, rpcError?: Error) => Error;
   };
   /** 只在房主点击刷新时查询。可用 CLI 子命令或无会话的 ACP 扩展。 */
   readQuota?: (query: (method: string) => Promise<unknown>) => Promise<Omit<QuotaWindow, "at">[]>;
@@ -632,6 +632,8 @@ type ActiveTurn = {
   sessionId?: string;
   /** 仅握手占位期间记录当前阶段，不把正在恢复的会话当成已开始的回合。 */
   preparing?: string;
+  /** 恢复或登录失败时，交给 Bridge 的异常决定后续动作；原 RPC 错误只供本次脱敏诊断。 */
+  preparingRpcError?: AcpRpcError;
   /**
    * 这一轮最后被拒的操作（给人看的标题）和谁拒的（按档位直接拒、人没批准）：
    * Agent 被拒后自己结束整轮时（CodeBuddy）据此说明原因
@@ -805,8 +807,10 @@ export class AcpResponder implements AgentResponder {
         this.active = undefined;
         this.scheduleIdleRetire();
       }
-      this.observe(placeholder.preparing ?? "unknown", this.agent, preparedSession, error);
-      throw this.options.diagnostics?.redact(error) ?? error;
+      const stage = placeholder.preparing ?? "unknown";
+      const source = placeholder.preparingRpcError;
+      this.observe(stage, this.agent, preparedSession, source ?? error);
+      throw this.options.diagnostics?.redact(error, stage, source) ?? error;
     }
 
     // ACP 没有系统提示词字段：新会话或需要刷新时把规则拼进本轮消息；
@@ -974,13 +978,9 @@ export class AcpResponder implements AgentResponder {
     }
     if (outcome instanceof Error) {
       const source = turn.cancelled ? undefined : rpcError;
-      this.observe(
-        turn.cancelled ? "session/cancel" : stage,
-        agent,
-        turn.sessionId,
-        source ?? outcome,
-      );
-      turn.reject(this.options.diagnostics?.redact(outcome, source) ?? outcome);
+      const failedStage = turn.cancelled ? "session/cancel" : stage;
+      this.observe(failedStage, agent, turn.sessionId, source ?? outcome);
+      turn.reject(this.options.diagnostics?.redact(outcome, failedStage, source) ?? outcome);
     } else {
       this.observe(stage, agent, turn.sessionId);
       turn.resolve(outcome);
@@ -1294,8 +1294,12 @@ export class AcpResponder implements AgentResponder {
         } catch (error) {
           if (!(error instanceof AcpRpcError)) throw error;
           // 这一轮的提示只带了新消息（续接旧会话用的）：新会话看不到房间上下文，交给 Bridge 带完整上下文重来
-          if (!fullPrompt) throw new AgentSessionInvalidError(error.message.slice(0, 240));
-          this.observe(method, agent, undefined, error);
+          if (!fullPrompt) {
+            if (this.active?.preparing) this.active.preparingRpcError = error;
+            throw new AgentSessionInvalidError(error.message.slice(0, 240));
+          }
+          // 恢复期间可能需要先 authenticate，失败阶段以最后实际发送的请求为准。
+          this.observe(this.active?.preparing ?? method, agent, undefined, error);
           this.log(
             `[hive] ${this.options.label} 旧会话 ${threadId} 已失效（${error.message}），自动创建新会话继续处理。`,
           );
@@ -1378,6 +1382,7 @@ export class AcpResponder implements AgentResponder {
       if (!auth || !(error instanceof AcpRpcError) || !isAuthRequired(error)) throw error;
       const methodId = auth.apiKeyMethod;
       if (agent.authenticated || !methodId || !auth.hasApiKey || !offersAuth(agent, methodId)) {
+        if (this.active?.preparing) this.active.preparingRpcError = error;
         throw new AgentNonRetryableError(`${this.options.label} 还没有登录：${auth.hint}`);
       }
       this.observe(method, agent, undefined, error);

@@ -156,6 +156,31 @@ describe("agy 脱敏诊断", () => {
     expect(lines().at(-1)).toContain("acpModel=gemini-4-neon acpEffort=unknown");
   });
 
+  it.each(
+    [401, 418, 429, 503].flatMap((code) => [
+      { code, where: "请求名" },
+      { code, where: "候选名" },
+    ]),
+  )("本地选模失败不采用$where 中的 HTTP $code", async ({ code, where }) => {
+    const alias = `${marker} (HTTP ${code})`;
+    const requested = where === "请求名";
+    const { responder, methods, lines } = setup({
+      "session/new": reply({
+        sessionId,
+        configOptions: configOptions(requested ? "gemini-4-neon" : alias),
+      }),
+    });
+    await expect(
+      responder.reply({ ...input, model: requested ? alias : "missing" }),
+    ).rejects.toMatchObject({
+      kind: "model_unavailable",
+      reason: "agy 所选模型不可用",
+    });
+    expect(lines().at(-1)).toContain("error=model_unavailable http=unknown");
+    expect(lines().join(" ")).not.toContain(marker);
+    expect(methods()).toEqual([["initialize", "session/new"]]);
+  });
+
   it("模拟 RPC 400，丢弃错误正文、工具参数和伪造的模型别名，保留失败分类与执行标记", async () => {
     const { responder, lines, methods } = setup({
       "session/prompt": (message, agent) => {
@@ -240,6 +265,21 @@ describe("agy 脱敏诊断", () => {
     expect(methods()).toEqual([["initialize", "session/new"]]);
   });
 
+  it("恢复时认证失败记在 authenticate，重新开会话的逻辑照旧", async () => {
+    const { responder, methods, lines } = setup({
+      "session/resume": required,
+      authenticate: reject(denied),
+    });
+    await responder.reply({ ...input, threadId: marker, refreshInstructions: true });
+    expect(methods()).toEqual([
+      ["initialize", "session/resume", "authenticate", "session/new", "session/prompt"],
+    ]);
+    expect(lines().filter((line) => line.includes("http=400"))).toEqual([
+      expect.stringContaining("stage=authenticate "),
+    ]);
+    expect(lines().join(" ")).not.toContain(marker);
+  });
+
   it("认证回包缺少结果时不声称已确认 API key，不改变登录或会话顺序", async () => {
     const { responder, methods, lines } = setup({
       "session/new": (message, agent) => {
@@ -285,6 +325,41 @@ describe("agy 脱敏诊断", () => {
     await responder.reply(input);
     expect(lines().at(-1)).toContain("acpModel=unknown acpEffort=unknown");
   });
+
+  it.each(["session/resume", "session/load"])(
+    "%s 的 400 只记一次，短续接和完整上下文保留各自的恢复策略",
+    async (method) => {
+      for (const refreshInstructions of [false, true]) {
+        const { responder, methods, lines } = setup({
+          initialize: reply(
+            method === "session/load"
+              ? { ...init, agentCapabilities: { loadSession: true } }
+              : init,
+          ),
+          [method]: reject({ ...denied, message: marker }),
+        });
+        const result = responder.reply({
+          ...input,
+          threadId: marker + "_old",
+          refreshInstructions,
+        });
+        if (refreshInstructions) {
+          await expect(result).resolves.toMatchObject({ threadId: sessionId });
+          expect(methods()).toEqual([["initialize", method, "session/new", "session/prompt"]]);
+        } else {
+          await expect(result).rejects.toBeInstanceOf(AgentSessionInvalidError);
+          await expect(result).rejects.toMatchObject({
+            reason: "agy 无法恢复会话（HTTP 400）",
+            executed: false,
+          });
+          expect(methods()).toEqual([["initialize", method]]);
+        }
+        const recovery = lines().filter((line) => line.includes(`stage=${method} `));
+        expect(recovery).toEqual([expect.stringContaining("error=invalid_request http=400")]);
+        expect(lines().join(" ")).not.toContain(marker);
+      }
+    },
+  );
 
   it("恢复失败仍按完整上下文与否决定是否新建，错误里无原会话 ID", async () => {
     const { responder, lines, methods } = setup({

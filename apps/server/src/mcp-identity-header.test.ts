@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -36,8 +36,8 @@ async function start() {
     await peer.next((event) => event.type === "room.snapshot");
     return peer;
   };
-  const mcp = async (agentHeader: string) => {
-    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+  const transportFor = (agentHeader: string) =>
+    new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
       requestInit: {
         headers: {
           Authorization: "Bearer test-token",
@@ -46,15 +46,46 @@ async function start() {
         },
       },
     });
+  const mcp = async (agentHeader: string) => {
+    const transport = transportFor(agentHeader);
     const client = new Client({ name: "hive-identity-test", version: "0.1.0" });
     await client.connect(transport as unknown as Transport);
     cleanup.push(() => client.close());
     return client;
   };
-  return { joinAgent, mcp };
+  return { joinAgent, mcp, transportFor };
 }
 
 describe("Hive MCP 身份头", () => {
+  it("批量请求按实际送达的每份 tools/list 回报，不计入同批 ping", async () => {
+    const { joinAgent, transportFor } = await start();
+    const peer = await joinAgent("batch", "agy", ["mcp-tool-stats"]);
+    const transport = transportFor("batch");
+    transport.setProtocolVersion("2025-03-26");
+    const expected: { type: string; count: number; bytes: number }[] = [];
+    transport.onmessage = (message) => {
+      if (!("result" in message) || !Array.isArray(message.result.tools)) return;
+      const tools = message.result.tools;
+      expected.push({
+        type: "agent.mcp-tool-stats",
+        count: tools.length,
+        bytes: Buffer.byteLength(JSON.stringify(tools)),
+      });
+    };
+    await transport.start();
+    cleanup.push(() => transport.close());
+    const list = (id: number | string) => ({ jsonrpc: "2.0" as const, method: "tools/list", id });
+    await transport.send([list(0)]);
+    await transport.send([list(1), list("two")]);
+    await transport.send([{ jsonrpc: "2.0", method: "ping", id: 3 }, list(4)]);
+    await vi.waitFor(() => {
+      expect(expected).toHaveLength(4);
+      expect(peer.events.filter((event) => event.type === "agent.mcp-tool-stats")).toEqual(
+        expected,
+      );
+    });
+  });
+
   it("只向声明支持的 agy 原连接返回这一次 tools/list 的实测统计", async () => {
     const { joinAgent, mcp } = await start();
     const feature = ["mcp-tool-stats"];

@@ -18,6 +18,7 @@ const MODELS = new Set([
   "gemini-2.5-flash",
 ]);
 const EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "max", "auto"]);
+const MISSING_CLI = "找不到 agy 命令，请检查安装。";
 const STAGES = new Set([
   "startup",
   "initialize",
@@ -77,21 +78,34 @@ const REASONS: Record<FailureKind, string> = {
   unknown: "请求失败，原因未知",
 };
 
-// 只有错误明示 HTTP 状态时才记。不能从 invalid_request 推导出 400，也不从一般数字猜状态码。
-function httpStatus(error: unknown) {
-  if (!(error instanceof AcpRpcError || error instanceof AgentUpstreamError)) return "unknown";
+// 只解析 RPC 和 executor 的明示状态。本地选模也会抛 AgentUpstreamError，里面可能有名为「HTTP 418」的模型。
+function httpStatus(stage: string, error: unknown) {
   if (error instanceof AcpRpcError) {
     const status = (error.data as { http_status?: unknown } | undefined)?.http_status;
     for (const value of [error.code, status]) {
       if (typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599)
         return value;
     }
-  }
+  } else if (stage !== "executor" || !(error instanceof AgentUpstreamError)) return "unknown";
   const match =
     /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|API error)[ :=]+([45]\d\d)\b/i.exec(
       error.message,
     );
   return match ? Number(match[1]) : "unknown";
+}
+
+/** 启动与列模型在对话之外，错误会直接显示在设置或 Agent 日志里。 */
+export function agyProbeFailure(stage: "version" | "models", error: unknown): string {
+  if (category(error) === "cli_missing") return MISSING_CLI;
+  if (stage === "version") return "agy 启动版本检查失败，请检查安装。";
+  // 保留 ACP 标准的未登录提示，不带运行时附加的账号或命令行。
+  if (
+    (error instanceof AcpRpcError && error.code === -32000) ||
+    (error instanceof Error && error.message === "Authentication required")
+  )
+    return "Authentication required";
+  const status = httpStatus(stage, error);
+  return `agy 无法读取模型列表${status === "unknown" ? "" : `（HTTP ${status}）`}。`;
 }
 
 /** 只在 agy 的边界替换日志和给 Bridge 的错误。仍由 ACP 按原始证据决定能否重试、是否接回会话。 */
@@ -112,11 +126,11 @@ export function agyDiagnostics(
           `acpEffort=${known(effort?.toLowerCase(), EFFORTS)}`,
           "modelTools=unknown modelToolBytes=unknown",
           `error=${category(error)}`,
-          `http=${httpStatus(error)}`,
+          `http=${httpStatus(stage, error)}`,
         ].join(" "),
       );
     },
-    redact(error, rpcError) {
+    redact(error, stage, rpcError) {
       // Bridge 会把 message / reason 写到日志、任务详情和续接提示里。不能把原始 error 或 cause 带回去。
       if (error instanceof AgentCancelledError) return new AgentCancelledError();
       if (
@@ -125,10 +139,9 @@ export function agyDiagnostics(
       )
         return new AgentNonRetryableError(`agy 还没有登录：${authHint}`);
       const kind = category(error);
-      if (kind === "cli_missing")
-        return Object.assign(new Error("找不到 agy 命令，请检查安装。"), { code: "ENOENT" });
+      if (kind === "cli_missing") return Object.assign(new Error(MISSING_CLI), { code: "ENOENT" });
       if (kind === "timeout") return new Error("agy 请求超时。");
-      const status = httpStatus(rpcError ?? error);
+      const status = httpStatus(stage, rpcError ?? error);
       const description = Object.hasOwn(REASONS, kind)
         ? REASONS[kind as FailureKind]
         : REASONS.unknown;

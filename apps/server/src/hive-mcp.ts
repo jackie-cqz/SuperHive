@@ -376,12 +376,20 @@ export function observeMcpToolList(
   body: unknown,
   report: (count: number, bytes: number) => void,
 ) {
-  const request = body as { method?: unknown; id?: unknown } | null;
-  if (request?.method !== "tools/list" || request.id == null) return;
+  // 旧版 MCP 允许一个 POST 混发多项。SDK 逐条回包，顺序不一定与请求一致。
+  const listIds = new Set<string | number>();
+  for (const request of Array.isArray(body) ? body : [body]) {
+    if (
+      request?.method === "tools/list" &&
+      (typeof request.id === "string" || typeof request.id === "number")
+    )
+      listIds.add(request.id);
+  }
+  if (!listIds.size) return;
   const send = transport.send.bind(transport);
   transport.send = async (message, options) => {
     await send(message, options);
-    if (!("result" in message) || message.id !== request.id) return;
+    if (!("result" in message) || !listIds.has(message.id)) return;
     try {
       const tools = message.result.tools;
       if (Array.isArray(tools)) report(tools.length, Buffer.byteLength(JSON.stringify(tools)));

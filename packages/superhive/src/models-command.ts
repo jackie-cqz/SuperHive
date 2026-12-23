@@ -6,10 +6,12 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import {
   ACP_PROTOCOL_VERSION,
+  AcpRpcError,
   configOptionValues,
   sessionModelChoices,
   type AcpModelIds,
 } from "./acp-responder.js";
+import { agyProbeFailure } from "./agy-diagnostics.js";
 import { DSH_MODEL_IDS, dshArgs, dshEnv, writeDshHivePatch } from "./dsh-client.js";
 import { QWEN_MODEL_IDS, qwenArgs } from "./qwen-client.js";
 import {
@@ -296,6 +298,7 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
                   : ["acp"];
     const transport = spawnStdioTransport(command, args, {
       cwd,
+      ...(provider === "agy" ? { forwardStderr: false } : {}),
       ...(Object.keys(env).length ? { env } : {}),
     });
     const pending = new Map<number, (message: any) => void>();
@@ -320,15 +323,24 @@ const defaultAcpLister: AcpModelLister = (provider, command) =>
     const call = (method: string, params: unknown) =>
       new Promise<any>((done, fail) => {
         const id = nextId++;
-        pending.set(id, (message) =>
-          message.error
-            ? fail(
-                Object.assign(new Error(String(message.error.message ?? `${method} 失败`)), {
-                  code: message.error.code,
-                }),
-              )
-            : done(message.result),
-        );
+        pending.set(id, ({ error, result }) => {
+          if (!error) return done(result);
+          // 先保留认证回退需要的错误码。对外只输出脱敏后的错误类型和状态。
+          if (provider === "agy")
+            return fail(
+              new AcpRpcError(
+                method,
+                typeof error.code === "number" ? error.code : undefined,
+                typeof error.message === "string" ? error.message : "",
+                error.data,
+              ),
+            );
+          fail(
+            Object.assign(new Error(String(error.message ?? `${method} 失败`)), {
+              code: error.code,
+            }),
+          );
+        });
         transport.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
       });
     transport.onExit((exit) =>
@@ -935,13 +947,12 @@ export async function listModels(options: {
     if (!models.some((model) => model.isDefault)) models = withDefault(models, fallback());
     return { provider, source: "runtime", models, efforts };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
     return {
       provider,
       source: "preset",
       models: [],
       efforts,
-      error: reason.replace(/\s+/g, " ").slice(0, 300),
+      error: provider === "agy" ? agyProbeFailure("models", error) : errorText(error),
     };
   }
 }

@@ -61,6 +61,34 @@ async function connect(overrides: Partial<HiveMcpContext>) {
 }
 
 describe("Hive MCP 取表诊断", () => {
+  it("混合批次按原始 ID 匹配乱序回包，区分数字、字符串和通知", async () => {
+    const send = vi.fn<Transport["send"]>().mockResolvedValue(undefined);
+    const transport = { send };
+    const report = vi.fn();
+    observeMcpToolList(
+      transport,
+      [
+        { method: "tools/list", id: 0 },
+        { method: "ping", id: "0" },
+        { method: "tools/list" },
+        { method: "tools/list", id: "two" },
+        { method: "tools/list", id: 3 },
+      ],
+      report,
+    );
+    const tools = [{ name: "工具" }];
+    const message = { jsonrpc: "2.0" as const, result: { tools } };
+    await transport.send({ ...message, id: "0" });
+    await transport.send({ ...message, id: "two" });
+    await transport.send({ jsonrpc: "2.0", id: 3, error: { code: -32603, message: "error" } });
+    await transport.send({ ...message, id: 0, result: { tools: [] } });
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(report.mock.calls).toEqual([
+      [1, Buffer.byteLength(JSON.stringify(tools))],
+      [0, 2],
+    ]);
+  });
+
   it("只计算同一请求发出的 tools 数组，空表不是未知，诊断失败不影响发送", async () => {
     const send = vi.fn<Transport["send"]>().mockResolvedValue(undefined);
     const transport = { send };
