@@ -980,9 +980,17 @@ describe("failure taxonomy: wording rules", () => {
       "thread not found",
       "failed to load rollout: unexpected end of file",
       "corrupted session file",
+      "Failed to rebuild agent: session history corrupted",
+      "⚠ agent executor error: Failed to rebuild agent: missing session state",
     ]) {
       expect(classifyText(text), text).toBe("session_invalid");
     }
+    expect(
+      classifyAcp({
+        code: -32603,
+        message: "Internal error: Failed to rebuild agent: conversation not found",
+      }),
+    ).toBe("session_invalid");
   });
 
   it("recognizes a model that is missing or retired, but not quota or auth problems", () => {
@@ -1031,6 +1039,12 @@ describe("failure taxonomy: wording rules", () => {
       ["Please sign in to continue", "auth"],
       ["Not authenticated. Run agy login first", "auth"],
       ["No credentials found for provider zhipu", "auth"],
+      ["⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials.", "auth"],
+      ["API key not valid. Please pass a valid API key.", "auth"],
+      [
+        "Agent execution error: failed to create Gemini client: oauth2: token expired and refresh token is not set",
+        "auth",
+      ],
     ] as const) {
       expect(classifyText(text), text).toBe(expected);
     }

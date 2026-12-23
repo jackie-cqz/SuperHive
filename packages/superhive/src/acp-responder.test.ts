@@ -1539,6 +1539,75 @@ describe("AcpResponder extension requests and agents without session restore", (
     expect(agents[0]!.methods()).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(agents[0]!.request("session/prompt")?.params.prompt[0].text).toBe("rules\n\n---\n\nhi");
   });
+
+  it("drops cached session state after AgentSessionInvalidError and sanitizes noisy pre-tool text", async () => {
+    let promptCount = 0;
+    const traces: unknown[] = [];
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/resume": ok({}),
+        "session/prompt": (message, agent) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            agent.update(message.params.sessionId, text("⚠ Model produced invalid output.\n"));
+            agent.update(message.params.sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "t1",
+              title: "Read a.ts",
+              kind: "read",
+            });
+            agent.update(
+              message.params.sessionId,
+              text("⚠ Model produced invalid output.\n真实结果"),
+            );
+            agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+            return;
+          }
+          if (promptCount === 2) {
+            agent.emit({
+              id: message.id,
+              error: { code: -32603, message: "Failed to rebuild agent: missing state" },
+            });
+            return;
+          }
+          agent.update(message.params.sessionId, text("recovered"));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/, ""),
+      },
+    );
+
+    await expect(
+      responder.reply({
+        instructions: "rules",
+        prompt: "first",
+        onTrace: (step) => traces.push(step),
+      }),
+    ).resolves.toEqual({ text: "真实结果", threadId: "ses-new" });
+    // 工具调用前的内部重试提示不能进 trace
+    expect(traces.filter((step: any) => step.kind === "text")).toEqual([]);
+
+    // 第二轮在同一进程里返回 Failed to rebuild agent -> 会话失效并清掉 loadedSessions 缓存
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "second", threadId: "ses-new" }),
+    ).rejects.toBeInstanceOf(AgentSessionInvalidError);
+
+    // 同一进程随后如果再传这个旧 threadId，不会直接 session/reuse，而是尝试 session/resume
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "third", threadId: "ses-new" }),
+    ).resolves.toEqual({ text: "recovered", threadId: "ses-new" });
+    expect(agents[0]!.methods()).toEqual([
+      "initialize",
+      "session/new",
+      "session/prompt",
+      "session/prompt",
+      "session/resume",
+      "session/prompt",
+    ]);
+  });
 });
 
 describe("decideAcpPermission", () => {

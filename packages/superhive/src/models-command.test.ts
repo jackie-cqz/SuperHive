@@ -2,11 +2,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+// 这个包不依赖 protocol；测试直接读源码核对两边的思考强度白名单一致
+import {
+  RUNTIME_REASONING_EFFORTS,
+  reasoningEffortSchema,
+} from "../../protocol/src/reasoning-effort.js";
+import { PI_EFFORTS } from "./pi-client.js";
 import {
   COPILOT_MODEL_EFFORTS,
   RUNTIME_EFFORTS,
   claudeConfiguredModel,
   listModels,
+  parseAcpSession,
   probeCopilotEfforts,
   removeDshProbeSession,
   type AcpModelLister,
@@ -670,5 +677,71 @@ describe("runtime default model from config files", () => {
     );
     expect(ompConfiguredModel(root)).toBe("zhipu-coding-plan/glm-5.3");
     expect(ompConfiguredModel(path.join(root, "none"))).toBeUndefined();
+  });
+});
+
+describe("reasoning effort consistency and default ACP thought_level discovery", () => {
+  it("keeps RUNTIME_EFFORTS in sync with @superhive/protocol RUNTIME_REASONING_EFFORTS", () => {
+    expect(Object.keys(RUNTIME_EFFORTS).sort()).toEqual(
+      Object.keys(RUNTIME_REASONING_EFFORTS).sort(),
+    );
+    for (const [provider, protocolEfforts] of Object.entries(RUNTIME_REASONING_EFFORTS)) {
+      const bridgeEfforts = RUNTIME_EFFORTS[provider as keyof typeof RUNTIME_EFFORTS];
+      expect(bridgeEfforts, provider).toEqual([...protocolEfforts]);
+      for (const level of protocolEfforts) {
+        expect(reasoningEffortSchema.safeParse(level).success, `${provider}:${level}`).toBe(true);
+      }
+    }
+    expect([...PI_EFFORTS]).toEqual([...RUNTIME_REASONING_EFFORTS.bee]);
+    expect([...PI_EFFORTS]).toEqual([...RUNTIME_REASONING_EFFORTS.picli]);
+  });
+
+  it("reads ACP thought_level configOptions by default without per-provider hardcoding", async () => {
+    const session = {
+      sessionId: "s-generic",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-3-pro",
+          options: [
+            { value: "gemini-3-pro", name: "Gemini 3 Pro" },
+            { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+          ],
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          currentValue: "medium",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ],
+    };
+    expect(parseAcpSession(session)).toEqual([
+      {
+        id: "gemini-3-pro",
+        label: "Gemini 3 Pro",
+        isDefault: true,
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+    ]);
+    // 即使 provider 尚未加入静态特判，只要 ACP 返回 thought_level 也能自动读到当前模型的档位
+    const listed = await listModels({ provider: "gemini", listAcp: async () => session });
+    expect(listed.models).toEqual([
+      {
+        id: "gemini-3-pro",
+        label: "Gemini 3 Pro",
+        isDefault: true,
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      { id: "gemini-3-flash", label: "Gemini 3 Flash" },
+    ]);
   });
 });

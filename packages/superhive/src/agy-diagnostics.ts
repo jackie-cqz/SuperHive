@@ -116,7 +116,7 @@ function httpStatus(stage: string, error: unknown) {
     }
   } else if (stage !== "executor" || !(error instanceof AgentUpstreamError)) return "unknown";
   const match =
-    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|API error)[ :=]+([45]\d\d)\b/i.exec(
+    /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|API error)[ :=]+|\(code\s+)([45]\d\d)\b/i.exec(
       error.message,
     );
   return match ? Number(match[1]) : "unknown";

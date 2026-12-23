@@ -571,6 +571,29 @@ describe("agy fixed profiles", () => {
       ]);
     },
   );
+  it.each([
+    `⚠ UNAUTHENTICATED (code 401): bad token ${key}`,
+    `API key not valid. Please pass a valid API key. (${key})`,
+    `Agent execution error: failed to create Gemini client: oauth2: token expired ${key}`,
+  ])(
+    "maps non-executor agy auth reply %s back to the fixed profile hint without leaking keys",
+    async (replyText) => {
+      setup();
+      fake(undefined, undefined, false, { chunks: [replyText] });
+      const responder = agy("agy:" + gateway);
+      try {
+        const failure = responder.reply(turn);
+        await expect(failure).rejects.toMatchObject({
+          name: "AgentUpstreamError",
+          kind: "auth",
+          reason: expect.stringContaining("指定的 API 配置"),
+        });
+        await expect(failure).rejects.not.toThrow(key);
+      } finally {
+        responder.close();
+      }
+    },
+  );
   it("redacts echoed credentials and rejects a model list containing the key", async () => {
     setup();
     fake(undefined, undefined, true);

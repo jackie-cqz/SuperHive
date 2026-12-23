@@ -441,11 +441,10 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =
       if (
         profile?.auth &&
         key &&
-        parseAcpSession(session, undefined, provider === "agy").some(
-          ({ id, label, description, efforts, defaultEffort }) =>
-            [id, label, description, defaultEffort, ...(efforts ?? [])].some((value) =>
-              value?.includes(key),
-            ),
+        parseAcpSession(session).some(({ id, label, description, efforts, defaultEffort }) =>
+          [id, label, description, defaultEffort, ...(efforts ?? [])].some((value) =>
+            value?.includes(key),
+          ),
         )
       )
         throw new Error(profile.auth.hint);
@@ -669,9 +668,10 @@ function configOptionItems(option: unknown): Array<{ value?: unknown; name?: unk
 
 /**
  * ACP session/new 的结果：configOptions 的 model 或 models.availableModels。给了 ids 时模型名按 Hive 的写法（dsh）。
- * withEffort：会话里的思考强度只对当前模型，标在当前模型上（Kimi Code、dsh）
+ * 默认自动读取会话 configOptions 里自带的 thought_level / reasoning_effort（以及逐模型探测到的档位），
+ * 避免新接入 ACP CLI 时因硬编码开关漏读思考强度
  */
-function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false): ModelEntry[] {
+export function parseAcpSession(result: unknown, ids?: AcpModelIds): ModelEntry[] {
   const found = sessionModelChoices(result, ids);
   if (!found) return [];
   const names = new Map<string, string>();
@@ -695,11 +695,10 @@ function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false)
       if (value && name) names.set(value, name);
     }
   }
-  const perModelEfforts = withEffort
-    ? ((result as Record<string, unknown> | undefined)?.[COPILOT_MODEL_EFFORTS] as
-        CopilotModelEfforts | undefined)
-    : undefined;
-  const effort = withEffort ? reasoningOption(record.configOptions) : undefined;
+  const perModelEfforts = (result as Record<string, unknown> | undefined)?.[
+    COPILOT_MODEL_EFFORTS
+  ] as CopilotModelEfforts | undefined;
+  const effort = reasoningOption(record.configOptions);
   return found.options.map((id) => {
     const model = entry(id, names.get(id), id === found.current);
     const known = perModelEfforts?.[id];
@@ -710,7 +709,7 @@ function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false)
         ...(known.defaultEffort ? { defaultEffort: known.defaultEffort } : {}),
       };
     }
-    return effort && id === found.current && effort.efforts.length
+    return id === found.current && effort.efforts.length
       ? withEfforts(model, effort.efforts, effort.defaultEffort)
       : model;
   });
@@ -994,8 +993,6 @@ export async function listModels(options: {
               options.googleProfile,
               ...(provider === "gemini" && options.cwd ? [options.cwd] : []),
             )),
-        undefined,
-        provider === "agy",
       );
     else if (
       provider === "qoder" ||
@@ -1009,7 +1006,6 @@ export async function listModels(options: {
       models = parseAcpSession(
         await (options.listAcp ?? defaultAcpLister)(provider, command),
         provider === "dsh" ? DSH_MODEL_IDS : provider === "qwen" ? QWEN_MODEL_IDS : undefined,
-        true,
       );
     else if (provider === "kiro") models = parseKiroModels(await run(command, KIRO_MODEL_ARGS));
     else if (provider === "codebuddy") models = parseCodebuddyHelp(await run(command, ["--help"]));

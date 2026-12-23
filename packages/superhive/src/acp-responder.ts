@@ -83,8 +83,10 @@ export type AcpResponderOptions = {
   };
   /** 只在房主点击刷新时查询。可用 CLI 子命令或无会话的 ACP 扩展。 */
   readQuota?: (query: (method: string) => Promise<unknown>) => Promise<Omit<QuotaWindow, "at">[]>;
+  /** 个别 CLI 会把内部重试提示（如 agy 的空回复重试提示）混进 agent_message_chunk，拼好每段正文前先过滤。 */
+  sanitizeReply?: (text: string) => string;
   /** 个别 CLI 会把执行错误当作正常回复发来，在拼好最后一段文本后识别。 */
-  replyError?: (text: string, sessionId: string) => Error | undefined;
+  replyError?: (text: string, sessionId: string, executed?: boolean) => Error | undefined;
   /** 日志与错误里显示的名称，如 "OpenCode" */
   label: string;
   command: string;
@@ -988,6 +990,13 @@ export class AcpResponder implements AgentResponder {
       agent.transport.kill();
     }
     if (outcome instanceof Error) {
+      // 会话失效后立刻清掉本进程里的缓存：同一进程后续再带这个旧 ID 时必须走恢复/重建，不能继续 session/reuse
+      if (outcome instanceof AgentSessionInvalidError && turn.sessionId && agent) {
+        agent.loadedSessions.delete(turn.sessionId);
+        agent.sessionModels.delete(turn.sessionId);
+        agent.sessionEfforts.delete(turn.sessionId);
+        agent.sessionInstructions.delete(turn.sessionId);
+      }
       const source = turn.cancelled ? undefined : rpcError;
       const failedStage = turn.cancelled ? "session/cancel" : stage;
       this.observe(failedStage, agent, turn.sessionId, source ?? outcome);
@@ -1010,12 +1019,8 @@ export class AcpResponder implements AgentResponder {
       this.finishTurn(turn, this.cancelledError(turn));
       return;
     }
-    const text = this.redact(
-      turn.segments
-        .filter((segment) => segment.trim())
-        .at(-1)
-        ?.trim() ?? "",
-    );
+    const clean = (segment: string) => (this.options.sanitizeReply?.(segment) ?? segment).trim();
+    const text = this.redact(turn.segments.map(clean).filter(Boolean).at(-1) ?? "");
     if (stopReason === "cancelled") {
       // grok 在权限请求被拒后直接结束整轮，原因写在 _meta.cancellationContext；
       // CodeBuddy 被拒后也直接结束整轮、不给原因，就说明是 Hive 拒绝了哪一步
@@ -1044,7 +1049,7 @@ export class AcpResponder implements AgentResponder {
       this.finishTurn(turn, new Error(`${label} 没有返回可发送的文本${reason}。`));
       return;
     }
-    const error = this.options.replyError?.(text, turn.sessionId!);
+    const error = this.options.replyError?.(text, turn.sessionId!, turn.toolTitles.size > 0);
     if (error) {
       this.finishTurn(turn, error, "executor");
       return;
@@ -1903,8 +1908,9 @@ export class AcpResponder implements AgentResponder {
         return;
       case "tool_call": {
         this.endThinking(turn);
-        // 工具调用前说的那段话是中途的话，放进执行过程
-        const said = turn.segments.at(-1)?.trim();
+        // 工具调用前说的那段话是中途的话，放进执行过程（先过滤内部重试提示，避免噪声进 trace）
+        const rawSaid = turn.segments.at(-1) ?? "";
+        const said = (this.options.sanitizeReply?.(rawSaid) ?? rawSaid).trim();
         if (said) {
           const at = new Date().toISOString();
           this.traceStep(turn, {
@@ -1914,8 +1920,11 @@ export class AcpResponder implements AgentResponder {
             startedAt: at,
             endedAt: at,
           });
+          turn.segments.push("");
+        } else if (rawSaid.trim()) {
+          // 这一段只有被过滤掉的内部提示：清空以免污染后续回复
+          turn.segments[turn.segments.length - 1] = "";
         }
-        if (turn.segments.at(-1)?.trim()) turn.segments.push("");
         const id = typeof update.toolCallId === "string" ? update.toolCallId : "";
         if (typeof update.title === "string") turn.toolTitles.set(id, update.title);
         if (id && turn.toolCalls.size < 1024) {

@@ -239,6 +239,51 @@ describe("agy 脱敏诊断", () => {
     expect(lines().join(" ")).not.toContain(marker);
   });
 
+  it.each([
+    [
+      `⚠ UNAUTHENTICATED (code 401): invalid credentials ${marker}`,
+      "AgentUpstreamError",
+      "auth",
+      "401",
+      "agy 认证失败（HTTP 401）",
+    ],
+    [
+      `API key not valid. Please pass a valid API key. ${marker}`,
+      "AgentUpstreamError",
+      "auth",
+      "unknown",
+      "agy 认证失败",
+    ],
+    [
+      `Agent execution error: failed to create Gemini client: oauth2: token expired ${marker}`,
+      "AgentUpstreamError",
+      "auth",
+      "unknown",
+      "agy 认证失败",
+    ],
+    [
+      `Failed to rebuild agent: corrupted session ${marker}`,
+      "AgentSessionInvalidError",
+      "session_invalid",
+      "unknown",
+      "agy 无法恢复会话",
+    ],
+  ])(
+    "end_turn 前的非 executor 前缀故障正文脱敏并保留分类 %s",
+    async (replyText, errorName, errorKind, status, reason) => {
+      const { responder, lines } = setup({ "session/prompt": promptWith([], replyText) });
+      const failure = responder.reply(input);
+      await expect(failure).rejects.toMatchObject({
+        name: errorName,
+        reason,
+      });
+      await expect(failure).rejects.not.toThrow(marker);
+      expect(lines().at(-1)).toContain("stage=executor");
+      expect(lines().at(-1)).toContain(`error=${errorKind} http=${status}`);
+      expect(lines().join(" ")).not.toContain(marker);
+    },
+  );
+
   it.each(["initialize", "authenticate", "session/new", "session/set_config_option"])(
     "定位 %s 失败，不额外发送 prompt",
     async (stage) => {
