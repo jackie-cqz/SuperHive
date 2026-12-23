@@ -30,10 +30,10 @@ async function checkLayout(mixed) {
   const editor = document.querySelector(".composer-input");
   const { right, top } = editor.getBoundingClientRect();
   const container = document.querySelector(".corner-dock");
-  const dock = container.getBoundingClientRect();
-  if (dock.bottom > top) throw Error(`悬浮提醒盖住了输入区 ${dock.bottom - top}px`);
   if (container.scrollHeight > container.clientHeight + 1)
     throw Error("计数或关闭按钮撑出了纵向滚动条");
+  const dock = container.getBoundingClientRect();
+  if (dock.bottom > top) throw Error(`悬浮提醒盖住了输入区 ${dock.bottom - top}px`);
   const panel = editor.closest(".chat-panel").getBoundingClientRect();
   for (const selector of [".composer-expand", ".composer-send"]) {
     const button = document.querySelector(selector);
