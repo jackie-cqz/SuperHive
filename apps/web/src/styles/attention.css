@@ -368,7 +368,7 @@
   }
 }
 
-/* 提醒换行后可能占去 82px。放不下它和一行正文时，房间名与标题改为并排。 */
+/* 常规提醒可能占去 82px。放不下它和一行正文时，把提醒压到 36px。 */
 @container toast-space (height < 112px) {
   .attention-toasts:has(.attention-toast-list) {
     height: 36px;
@@ -411,6 +411,20 @@
   }
 }
 
+/* 「等你决定」还要显示成员姓名。能放下完整的 36px 卡片时，让房间和详情独占第二行。 */
+@container toast-space (36px <= height < 112px) {
+  .attention-toast-list .decide .attention-toast-text {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    line-height: 1.2;
+  }
+
+  .attention-toast-list .decide strong {
+    max-width: none;
+  }
+}
+
 /* 展开长草稿后连一行正文也放不下，仍让提醒用满浮层宽度。 */
 @container toast-space (height < 62px) {
   .attention-toasts:has(.attention-toast-list) {
@@ -422,6 +436,30 @@
 @container toast-space (height < 112px) and (width < 400px) {
   .attention-toast-list .attention-toast-icon {
     display: none;
+  }
+}
+
+/* 窄屏展开长草稿后可能只剩一行。收紧计数和按钮的留白，给姓名和房间各留空间。 */
+@container toast-space (height < 36px) and (width < 400px) {
+  .attention-toasts-bar:has(+ .attention-toast-list .decide) > span:not(:empty) {
+    padding-inline: 2px;
+  }
+
+  .attention-toasts-bar:has(+ .attention-toast-list .decide) .btn.btn-sm {
+    --btn-pad: 6px;
+  }
+
+  .attention-toast-list > .attention-toast.decide {
+    min-width: min(180px, 100%);
+  }
+
+  .attention-toast-list .decide :is(.attention-toast-text, strong) {
+    gap: 2px;
+  }
+
+  .attention-toast-list .decide strong {
+    max-width: calc(100% - 4.5em);
+    font-size: var(--text-xs);
   }
 }
 

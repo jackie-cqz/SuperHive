@@ -54,8 +54,16 @@ async function checkLayout() {
       throw Error(`点击 (${x}, ${y}) 未命中编辑区`);
   }
 
-  // 几条提醒来自同一个 Agent。横滑到每张卡片时，要能从「# 房间 · 详情」里认出房间。
   const context = document.createElement("canvas").getContext("2d");
+  // 紧凑布局里「等你决定」不能把成员名挤没。即使长名省略，也要看得见首字。
+  for (const name of document.querySelectorAll(".attention-toast.decide bdi")) {
+    context.font = getComputedStyle(name).font;
+    const first = Array.from(name.textContent)[0];
+    if (name.getBoundingClientRect().width < context.measureText(first + "…").width)
+      throw Error(`提醒里看不清成员名 ${name.textContent}`);
+  }
+
+  // 几条提醒来自同一个 Agent。横滑到每张卡片时，要能从「# 房间 · 详情」里认出房间。
   for (const body of document.querySelectorAll(
     ".attention-toast-list .attention-toast-text > span",
   )) {
@@ -104,7 +112,9 @@ try {
         [844, 390],
         [390, 844],
         [720, 375],
+        [320, 568],
         [320, 480],
+        [320, 420],
         [1280, 550],
       ]) {
         console.log(`${mode} ${rich ? "富文本" : "纯文本"} ${width}×${height}`);
