@@ -1045,6 +1045,14 @@ describe("failure taxonomy: wording rules", () => {
         "Agent execution error: failed to create Gemini client: oauth2: token expired and refresh token is not set",
         "auth",
       ],
+      ["Agent execution error: failed to create Gemini client: oauth2: token revoked", "auth"],
+      ["Agent execution error: failed to create Gemini client: refresh token revoked", "auth"],
+      [
+        'Agent execution error: failed to create Gemini client: oauth2: cannot fetch token: 400 Bad Request\nResponse: {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}',
+        "auth",
+      ],
+      ["Agent execution error: failed to create Gemini client: invalid oauth2 token", "auth"],
+      ["⚠ agent executor error: request failed (code 401): bad key", "auth"],
     ] as const) {
       expect(classifyText(text), text).toBe(expected);
     }
@@ -1057,6 +1065,8 @@ describe("failure taxonomy: wording rules", () => {
       ["TypeError: fetch failed", "network"],
       ["API Error: 529 overloaded", "overloaded"],
       ["https response error StatusCode: 503", "overloaded"],
+      ["⚠ agent executor error: UNAVAILABLE (code 503): try later", "overloaded"],
+      ["⚠ agent executor error: INVALID_ARGUMENT (code 400): schema rejected", "invalid_request"],
       ["stream disconnected before completion", "provider_error"],
       ["API Error: 502", "provider_error"],
     ] as const) {

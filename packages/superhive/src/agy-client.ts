@@ -51,7 +51,7 @@ export function agyEagerHiveMcpMeta(): Record<string, unknown> {
 
 /** agy 1.5+ 重试空回复时会把这段提示写进 agent_message_chunk；只剥离段首，不碰正文中间的引用 */
 const AGY_RETRY_NOTICE =
-  /^(?:\s*⚠\s*Model produced invalid output\.(?:\s*Retrying(?:\.\.\.|…))?\s*)+/;
+  /^(?:\s*⚠\s*Model produced invalid output\.(?:\s*Retrying(?:\.\.\.|…))?\s*)+/i;
 
 /**
  * agy 会把部分执行器、会话重建和鉴权失败直接写进 agent_message_chunk 并返回 end_turn；
@@ -59,6 +59,13 @@ const AGY_RETRY_NOTICE =
  */
 const AGY_REPLY_ERROR =
   /^(?:⚠\s*agent executor error:|⚠\s*UNAUTHENTICATED\b|(?:⚠\s*)?Failed to rebuild agent:|(?:⚠\s*)?API key not valid\.|(?:⚠\s*)?Agent execution error:)/i;
+
+/** 段首明确是认证拒绝：优先于正文里可能出现的 Session not found 等会话失效字样 */
+const AGY_AUTH_PREFIX = /^(?:⚠\s*UNAUTHENTICATED\b|(?:⚠\s*)?API key not valid\.)/i;
+
+/** 正文里明示的 401/403 状态码：认证拒绝优先于旧会话失效文案，避免丢弃会话重试或绕过固定认证提示 */
+const AGY_EXPLICIT_AUTH_STATUS =
+  /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:[ _]?code)?|API error)[ :=]+|Request rejected \(|\(code\s+)(401|403)\b/i;
 
 const AGY_CONTEXT_OVERFLOW =
   /maxMessageTokens must be positive|no messages fit within the context token budget/;
@@ -74,10 +81,19 @@ export function classifyAgyReplyError(
 ): Error | undefined {
   if (!AGY_REPLY_ERROR.test(text)) return undefined;
   const executed = Boolean(options.executed);
+  if (AGY_AUTH_PREFIX.test(text)) {
+    return new AgentUpstreamError(options.authHint ?? text, sessionId, "auth", executed);
+  }
   const kind = classifyText(text);
-  if (kind === "session_invalid") return new AgentSessionInvalidError(text, executed);
-  if (options.authHint && kind === "auth")
+  if (kind === "session_invalid") {
+    if (AGY_EXPLICIT_AUTH_STATUS.test(text)) {
+      return new AgentUpstreamError(options.authHint ?? text, sessionId, "auth", executed);
+    }
+    return new AgentSessionInvalidError(text, executed);
+  }
+  if (options.authHint && (kind === "auth" || AGY_EXPLICIT_AUTH_STATUS.test(text))) {
     return new AgentUpstreamError(options.authHint, sessionId, "auth", executed);
+  }
   if (AGY_CONTEXT_OVERFLOW.test(text))
     return new AgentUpstreamError(text, sessionId, "context_overflow", executed);
   return new AgentUpstreamError(text, sessionId, isUpstreamKind(kind) ? kind : undefined, executed);

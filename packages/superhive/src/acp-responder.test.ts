@@ -1608,6 +1608,32 @@ describe("AcpResponder extension requests and agents without session restore", (
       "session/prompt",
     ]);
   });
+
+  it("does not fall back to pre-tool transition text when post-tool output is only a stripped retry notice", async () => {
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, text("我先读一下文件。"));
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "t1",
+            title: "Read a.ts",
+            kind: "read",
+          });
+          agent.update(message.params.sessionId, text("⚠ Model produced invalid output."));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/i, ""),
+      },
+    );
+
+    await expect(responder.reply({ instructions: "rules", prompt: "hi" })).rejects.toThrow(
+      "没有返回可发送的文本",
+    );
+  });
 });
 
 describe("decideAcpPermission", () => {

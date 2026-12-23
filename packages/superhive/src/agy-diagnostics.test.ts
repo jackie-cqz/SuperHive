@@ -268,6 +268,34 @@ describe("agy 脱敏诊断", () => {
       "unknown",
       "agy 无法恢复会话",
     ],
+    [
+      `⚠ UNAUTHENTICATED (code 401): Session not found ${marker}`,
+      "AgentUpstreamError",
+      "auth",
+      "401",
+      "agy 认证失败（HTTP 401）",
+    ],
+    [
+      `⚠ agent executor error: request failed (code 401): bad key ${marker}`,
+      "AgentUpstreamError",
+      "auth",
+      "401",
+      "agy 认证失败（HTTP 401）",
+    ],
+    [
+      `⚠ agent executor error: INVALID_ARGUMENT (code 400): schema rejected ${marker}`,
+      "AgentUpstreamError",
+      "invalid_request",
+      "400",
+      "agy 请求被拒绝（HTTP 400）",
+    ],
+    [
+      `⚠ agent executor error: UNAVAILABLE (code 503): try later ${marker}`,
+      "AgentUpstreamError",
+      "overloaded",
+      "503",
+      "agy 模型服务繁忙（HTTP 503）",
+    ],
   ])(
     "end_turn 前的非 executor 前缀故障正文脱敏并保留分类 %s",
     async (replyText, errorName, errorKind, status, reason) => {

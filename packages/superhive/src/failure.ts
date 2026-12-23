@@ -158,7 +158,7 @@ const CONTEXT_OVERFLOW =
   /prompt (?:is )?too long|maximum prompt length|context_length_exceeded|exceeds the context window|maximum context length|context (?:window|length) exceeded|context exceeds model limit|ContextOverflowError|上下文(?:长度)?超(?:出|过|长)/i;
 /** 凭证本身不对：写明是 key 无效、没登录 */
 const AUTH_CREDENTIAL =
-  /invalid[ _-]?(?:x-)?api[ _-]?key|incorrect api key|api key (?:is )?(?:missing|invalid|not valid)|(?:missing|no) api key|authentication_error|authentication required|not (?:logged|signed) in|not authenticated|please (?:run \/login|log ?in|sign ?in)|(?:log|sign) ?in required|(?:missing|no|invalid|expired) credentials?|credentials? (?:are |is )?(?:missing|required|invalid|expired|not found)|(?:oauth2?:?\s+|access\s+|refresh\s+|auth\s+)?token\s+(?:has\s+)?(?:expired|been revoked)|(?:expired|invalid)\s+(?:oauth|access|refresh|auth)\s+token|UNAUTHENTICATED|令牌已过期|未登录/i;
+  /invalid[ _-]?(?:x-)?api[ _-]?key|incorrect api key|api key (?:is )?(?:missing|invalid|not valid)|(?:missing|no) api key|authentication_error|authentication required|not (?:logged|signed) in|not authenticated|please (?:run \/login|log ?in|sign ?in)|(?:log|sign) ?in required|(?:missing|no|invalid|expired) credentials?|credentials? (?:are |is )?(?:missing|required|invalid|expired|not found)|(?:oauth2?:?\s+|access\s+|refresh\s+|auth\s+)?token\s+(?:(?:has\s+)?(?:been\s+)?|is\s+)?(?:expired|revoked)|(?:expired|invalid|revoked)\s+(?:oauth2?|access|refresh|auth)\s+token|\binvalid_grant\b|UNAUTHENTICATED|令牌已过期|未登录/i;
 /** xAI 额度用完时回 429：「used all available credits or reached its monthly spending limit」，是付费上限不是限流 */
 const BILLING =
   /billing|credit balance|payment required|used all (?:available|of (?:its|your|their)) credits|spending limit|余额不足|欠费|账户余额/i;
@@ -181,9 +181,9 @@ const OVERLOADED = /overloaded|server overload|service unavailable|服务繁忙/
 const PROVIDER_ERROR =
   /bad gateway|gateway time-?out|internal server error|stream (?:error|disconnected)|response stream was interrupted|upstream error|server had an error/i;
 const INVALID_REQUEST = /invalid_request_error/i;
-/** 带上下文的状态码：「API Error: 429」「status 503」「HTTP 502」「Request rejected (429)」 */
+/** 带上下文的状态码：「API Error: 429」「status 503」「HTTP 502」「Request rejected (429)」「(code 401)」 */
 const STATUS_IN_TEXT =
-  /(?:API Error:?\s*|(?:status|statusCode|status_code|HTTP)[\s:=/]*|Request rejected \()(\d{3})\b/i;
+  /(?:API Error:?\s*|(?:status|statusCode|status_code|HTTP)[\s:=/]*|Request rejected \(|\(code\s+)(\d{3})\b/i;
 
 /** 只看原文的明确写法；说不清返回 undefined */
 function textKind(text: string): FailureKind | undefined {

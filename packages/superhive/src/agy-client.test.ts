@@ -292,6 +292,38 @@ describe("agy ACP profile", () => {
       "agy 认证失败",
     ],
     [
+      "Agent execution error: failed to create Gemini client: oauth2: token revoked",
+      "auth",
+      "agy 认证失败",
+    ],
+    [
+      'Agent execution error: failed to create Gemini client: oauth2: cannot fetch token: 400 Bad Request\nResponse: {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}',
+      "auth",
+      "agy 认证失败",
+    ],
+    [
+      "Agent execution error: failed to create Gemini client: invalid oauth2 token",
+      "auth",
+      "agy 认证失败",
+    ],
+    [
+      "⚠ agent executor error: request failed (code 401): bad key",
+      "auth",
+      "agy 认证失败（HTTP 401）",
+    ],
+    [
+      "⚠ agent executor error: INVALID_ARGUMENT (code 400): schema rejected",
+      "invalid_request",
+      "agy 请求被拒绝（HTTP 400）",
+    ],
+    [
+      "⚠ agent executor error: UNAVAILABLE (code 503): try later",
+      "overloaded",
+      "agy 模型服务繁忙（HTTP 503）",
+    ],
+    ["⚠ UNAUTHENTICATED (code 401): Session not found", "auth", "agy 认证失败（HTTP 401）"],
+    ["⚠ agent executor error: HTTP 401: Session not found", "auth", "agy 认证失败（HTTP 401）"],
+    [
       'Agent execution error: failed to create Gemini client: Post "https://api.example": dial tcp 1.2.3.4:443: i/o timeout',
       "network",
       "agy 无法连接模型服务",
@@ -362,6 +394,25 @@ describe("agy ACP profile", () => {
     });
     expect(sessionErr).toBeInstanceOf(AgentSessionInvalidError);
     expect(sessionErr).toMatchObject({ executed: true });
+
+    // 明确认证前缀或 401/403 状态码不得被正文里的 Session not found 抢先判为会话失效
+    for (const authConflict of [
+      "⚠ UNAUTHENTICATED (code 401): Session not found",
+      "⚠ agent executor error: HTTP 401: Session not found",
+      "⚠ agent executor error: request failed (code 403): Session not found",
+    ]) {
+      const fixed = classifyAgyReplyError(authConflict, "ses-1", {
+        authHint: "请检查当前 API 配置",
+      });
+      expect(fixed, authConflict).toBeInstanceOf(AgentUpstreamError);
+      expect(fixed, authConflict).toMatchObject({
+        kind: "auth",
+        reason: "请检查当前 API 配置",
+      });
+      const plain = classifyAgyReplyError(authConflict, "ses-1");
+      expect(plain, authConflict).toBeInstanceOf(AgentUpstreamError);
+      expect(plain, authConflict).toMatchObject({ kind: "auth" });
+    }
   });
 
   it("only skips permission prompts in full access", () => {

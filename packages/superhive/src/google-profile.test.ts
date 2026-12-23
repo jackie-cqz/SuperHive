@@ -573,8 +573,13 @@ describe("agy fixed profiles", () => {
   );
   it.each([
     `⚠ UNAUTHENTICATED (code 401): bad token ${key}`,
+    `⚠ UNAUTHENTICATED (code 401): Session not found ${key}`,
+    `⚠ agent executor error: HTTP 401: Session not found ${key}`,
+    `⚠ agent executor error: request failed (code 401): bad key ${key}`,
     `API key not valid. Please pass a valid API key. (${key})`,
     `Agent execution error: failed to create Gemini client: oauth2: token expired ${key}`,
+    `Agent execution error: failed to create Gemini client: oauth2: token revoked ${key}`,
+    `Agent execution error: failed to create Gemini client: oauth2: cannot fetch token: 400 Bad Request\nResponse: {"error": "invalid_grant", "error_description": "Token has been expired or revoked."} ${key}`,
   ])(
     "maps non-executor agy auth reply %s back to the fixed profile hint without leaking keys",
     async (replyText) => {

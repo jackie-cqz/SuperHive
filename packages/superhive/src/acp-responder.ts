@@ -1000,6 +1000,10 @@ export class AcpResponder implements AgentResponder {
       const source = turn.cancelled ? undefined : rpcError;
       const failedStage = turn.cancelled ? "session/cancel" : stage;
       this.observe(failedStage, agent, turn.sessionId, source ?? outcome);
+      // 记完本次失败诊断后再清掉失效会话的诊断缓存，避免同进程残留旧条目
+      if (outcome instanceof AgentSessionInvalidError && turn.sessionId && agent) {
+        agent.observed?.settings.delete(turn.sessionId);
+      }
       turn.reject(
         this.options.diagnostics?.redact(outcome, failedStage, source) ??
           this.redactFailure(outcome),
@@ -1020,7 +1024,9 @@ export class AcpResponder implements AgentResponder {
       return;
     }
     const clean = (segment: string) => (this.options.sanitizeReply?.(segment) ?? segment).trim();
-    const text = this.redact(turn.segments.map(clean).filter(Boolean).at(-1) ?? "");
+    // 先定位最后一个非空原始段再清洗：工具后仅输出被剥离的无效重试提示时，绝不静默回退发出工具前的过渡话
+    const lastRaw = turn.segments.filter((segment) => segment.trim()).at(-1) ?? "";
+    const text = this.redact(clean(lastRaw));
     if (stopReason === "cancelled") {
       // grok 在权限请求被拒后直接结束整轮，原因写在 _meta.cancellationContext；
       // CodeBuddy 被拒后也直接结束整轮、不给原因，就说明是 Hive 拒绝了哪一步
