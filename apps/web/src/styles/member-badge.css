@@ -99,23 +99,17 @@
   font-size: var(--short-size, 0px);
 }
 
-/* 展开后按扣除齿轮和提及按钮的实际行宽判断。英文放行状态和间距约占 151px，给摘要留约 80px。 */
-.member-work.waiting:lang(en) {
-  container: member-work / inline-size;
+/* 展开后的状态按实际占宽切换，原文保留给读屏和悬停提示。 */
+.member-work > [data-compact] {
+  font-size: 0;
 }
 
-@container member-work (max-width: 230px) {
-  .member-work > [data-short] {
-    font-size: 0;
-  }
-
-  .member-work > [data-short]::before {
-    content: attr(data-short);
-    content: attr(data-short) / "";
-    font-size: var(--text-xs);
-    /* 按行顶对齐，避免和零字号原文的基线差撑高任务行。 */
-    vertical-align: top;
-  }
+.member-work > [data-compact]::before {
+  content: attr(data-short);
+  content: attr(data-short) / "";
+  font-size: var(--text-xs);
+  /* 按行顶对齐，避免和零字号原文的基线差撑高任务行。 */
+  vertical-align: top;
 }
 
 /* 有提醒就让出计时的位置。异常标签、名字和计时都排好后，才用余宽放模型或「执行中」。 */

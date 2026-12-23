@@ -145,7 +145,7 @@ export function fitMemberNameRow(metrics: MemberNameRowMetrics): MemberNameRowFi
 }
 
 /** 元素里内容的完整宽度：被省略号截掉、被外面裁掉的也算上 */
-function contentWidth(element: HTMLElement): number {
+export function contentWidth(element: Element): number {
   const range = document.createRange();
   if (typeof range.getBoundingClientRect !== "function") return element.scrollWidth;
   range.selectNodeContents(element);

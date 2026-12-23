@@ -8318,8 +8318,7 @@ describe("App mention autocomplete", () => {
     expect(screen.getByRole("button", { name: "Agent 任务，1 个进行中，3 个排队" })).toBeTruthy();
   });
 
-  it("shows only a guest's own attention items and remembers the Agent filter locally", async () => {
-    const user = userEvent.setup();
+  function guestAttentionRoom(otherRequester = "Alice") {
     // 侧栏「需要你处理」默认不显示，这里看的是分组里的条目
     localStorage.setItem("superhive.attention-group", "true");
     const originalFetch = globalThis.fetch;
@@ -8359,7 +8358,7 @@ describe("App mention autocomplete", () => {
       messageId: `00000000-0000-4000-8000-00000000020${index}`,
       agentId: agent.id,
       agentName: agent.username,
-      requesterName: agent === other ? "Alice" : guest.username,
+      requesterName: agent === other ? otherRequester : guest.username,
       requesterType: "human",
       status: "waiting_human",
       attempts: 1,
@@ -8383,6 +8382,72 @@ describe("App mention autocomplete", () => {
       });
       return view;
     };
+    return { other, openRoom };
+  }
+
+  it("访客查看他人待答任务时，姓名挤掉摘要就用短标签，变宽后恢复全名", async () => {
+    const { other, openRoom } = guestAttentionRoom("产品设计组负责人小满");
+    const task = crossRoom.invocations.find((item) => item.agentId === other.id)!;
+    crossRoom.invocationMessages = [
+      {
+        id: task.messageId,
+        roomId: "general",
+        seq: 1,
+        senderId: "00000000-0000-4000-8000-000000000104",
+        senderName: task.requesterName,
+        senderType: "human",
+        content: "@agent-other 整理上线说明",
+        mentions: ["agent-other"],
+        traceId: "00000000-0000-4000-8000-000000000450",
+        hopCount: 0,
+        createdAt: task.createdAt,
+      },
+    ];
+    await openRoom();
+    const row = await screen.findByText("agent-other", { selector: ".member-name" });
+    const member = row.closest(".member")!;
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: () => void) {}
+        observe(target: Element) {
+          observers.set(target, this.notify);
+        }
+        disconnect() {}
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "显示详情" }));
+    const work = member.querySelector(".member-work.waiting")!;
+    const label = work.firstElementChild!;
+    const preview = work.lastElementChild!;
+    // jsdom 不排版。中文 268px 栏里，状态后只剩约 2px，切换短标签后能放下整段摘要。
+    let room = 2;
+    Object.defineProperty(preview, "scrollWidth", { value: 72 });
+    vi.spyOn(preview, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 0, label.hasAttribute("data-compact") ? 116 : room, 16),
+    );
+    const resize = observers.get(work)!;
+    expect(resize).toBeTypeOf("function");
+    resize();
+    expect(label.getAttribute("data-short")).toBe("等待回复");
+    expect(label.hasAttribute("data-compact")).toBe(true);
+    expect(preview.textContent).toBe("整理上线说明");
+    expect(
+      document.getElementById(member.getAttribute("aria-describedby")!)?.textContent,
+    ).toContain("等 产品设计组负责人小满 回答 #1");
+    room = 71.6;
+    resize();
+    expect(label.hasAttribute("data-compact")).toBe(true);
+    room = 72;
+    resize();
+    expect(label.hasAttribute("data-compact")).toBe(false);
+    expect(label.textContent).toBe("等 产品设计组负责人小满 回答");
+  });
+
+  it("shows only a guest's own attention items and remembers the Agent filter locally", async () => {
+    const user = userEvent.setup();
+    const { openRoom } = guestAttentionRoom();
     const openFilter = async () => {
       await user.click(screen.getByRole("button", { name: "设置" }));
       const settings = await screen.findByRole("dialog", { name: /设置/ });

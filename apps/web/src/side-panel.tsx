@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { t } from "./i18n";
 import { PanelResizer, type CollapsiblePanel, type ResizablePanel } from "./panel-resizer";
 import { FilePreview } from "./attachments";
@@ -18,7 +18,14 @@ import { WhiteboardPanel } from "./whiteboard";
 import { avatarHueStyle, AvatarGlyph } from "./avatar";
 import { OutdatedBadge } from "./local-agent-updates";
 import { MemberWorkspaceBadge, memberWorkspaceCwdHint } from "./member-workspace";
-import { LeadMark, MemberBusyDot, MemberElapsed, MemberName, MemberNameRow } from "./member-badge";
+import {
+  contentWidth,
+  LeadMark,
+  MemberBusyDot,
+  MemberElapsed,
+  MemberName,
+  MemberNameRow,
+} from "./member-badge";
 import { MemberHiveToolsBadge } from "./member-hive-tools";
 import { MemberContextBadge, effectiveCompactWindow } from "./member-context";
 import { memberModel, shortMemberModel, useRuntimeModels } from "./agent-models";
@@ -547,18 +554,7 @@ export function SidePanel({
                                   </span>
                                 )}
                               </span>
-                              {showDetails && active && (
-                                <small
-                                  className={
-                                    task?.attention ? "member-work waiting" : "member-work"
-                                  }
-                                >
-                                  <span data-short={task?.shortAttention}>
-                                    {task?.attention ?? task?.status ?? t("正在处理")}
-                                  </span>
-                                  {task?.preview && <span>{task.preview}</span>}
-                                </small>
-                              )}
+                              {showDetails && active && <MemberWork task={task} />}
                               <small className={participant.access ? undefined : "member-info"}>
                                 {participant.access ? (
                                   <>
@@ -798,6 +794,42 @@ function joinDots(items: Array<ReactNode | undefined>): ReactNode {
       {item}
     </Fragment>
   ));
+}
+
+/** 访客看到的待答状态可能带姓名。先排完整状态，若放不下或被截断的摘要不足 80px，改用短标签。 */
+function MemberWork({ task }: { task: AgentTaskSummary | undefined }) {
+  const { attention, shortAttention, status, preview } = task ?? {};
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const row = ref.current;
+    const label = row?.firstElementChild;
+    if (!row || !label || !shortAttention) return;
+    const fit = () => {
+      label.removeAttribute("data-compact");
+      const text = label.nextElementSibling;
+      // 和成员名一样保留小数像素，避免短摘要差不到 1px 时误判为能放下。
+      if (
+        contentWidth(label) > label.getBoundingClientRect().width + 0.01 ||
+        (text && Math.min(80, contentWidth(text)) > text.getBoundingClientRect().width + 0.01)
+      ) {
+        label.setAttribute("data-compact", "");
+      }
+    };
+    fit();
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
+    resize?.observe(row);
+    return () => {
+      resize?.disconnect();
+      label.removeAttribute("data-compact");
+    };
+  }, [attention, shortAttention, preview]);
+
+  return (
+    <small ref={ref} className={attention ? "member-work waiting" : "member-work"}>
+      <span data-short={shortAttention}>{attention ?? status ?? t("正在处理")}</span>
+      {preview && <span>{preview}</span>}
+    </small>
+  );
 }
 
 /** 默认一行只显示最需要看的信息。展开详情仍能同时看到任务、计时和完整模型。 */
