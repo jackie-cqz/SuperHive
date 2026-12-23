@@ -32,6 +32,8 @@ export interface ConfirmOptions {
   cancelLabel?: string;
   /** 删除、撤销、断开这类收不回的操作 */
   danger?: boolean;
+  /** 菜单项和确认按钮可能出现在同一个位置，别让打开弹窗的连点直接确认。 */
+  openingClick?: Pick<MouseEvent, "clientX" | "clientY" | "timeStamp">;
   /** 只是说明、没有可取消的动作：只留确认那一个按钮（Esc、点遮罩照样关） */
   acknowledge?: boolean;
 }
@@ -82,6 +84,7 @@ function ConfirmDialog({
   confirmLabel,
   cancelLabel,
   danger = false,
+  openingClick,
   acknowledge = false,
   isTop,
   onConfirm,
@@ -143,7 +146,25 @@ function ConfirmDialog({
               {cancelLabel ?? t("取消")}
             </Button>
           )}
-          <Button ref={confirmRef} variant={danger ? "danger" : "primary"} onClick={onConfirm}>
+          <Button
+            ref={confirmRef}
+            variant={danger ? "danger" : "primary"}
+            onClick={(event) => {
+              if (
+                openingClick &&
+                event.detail > 0 &&
+                event.timeStamp - openingClick.timeStamp < 400 &&
+                Math.hypot(
+                  event.clientX - openingClick.clientX,
+                  event.clientY - openingClick.clientY,
+                ) < 12
+              ) {
+                cancelRef.current?.focus({ preventScroll: true });
+                return;
+              }
+              onConfirm();
+            }}
+          >
             {confirmLabel}
           </Button>
         </div>

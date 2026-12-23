@@ -2331,7 +2331,15 @@ body.room-dragging * {
   white-space: nowrap;
 }
 
-/* 消息的「更多」贴着按钮展开。矮窗口只滚选项，保留消息编号和作者。 */
+/* 成员菜单可能有长名字和十几项操作，靠近屏幕边缘时也按完整宽度定位。 */
+.context-menu-scrollable {
+  width: max-content;
+  max-width: min(280px, 100vw - 16px);
+  max-height: calc(100dvh - 8px);
+  overflow-wrap: anywhere;
+}
+
+/* 矮窗口只滚选项，保留菜单标题。 */
 .context-menu:has(> .context-menu-options) {
   grid-template-rows: max-content minmax(0, 1fr);
 }

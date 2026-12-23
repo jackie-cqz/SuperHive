@@ -18,6 +18,7 @@ import { DiagnosticsContext, type DiagnosticsActions } from "./diagnostics-conte
 import { sendContribution } from "./contribution-send";
 import { installErrorReporter } from "./error-report";
 import { WorkspaceRefsContext } from "./workspace-refs";
+import { agentJoinsRoom } from "@superhive/protocol";
 import type {
   AgentCliTool,
   Attachment,
@@ -758,6 +759,7 @@ export function App({
     [roomLocalAgents],
   );
   const [settingsAgentId, setSettingsAgentId] = useState<string | undefined>();
+  const removingAgents = useRef(new Set<string>());
   /** 从报错的「查看日志」打开设置：日志先展开 */
   const [settingsLogsOpen, setSettingsLogsOpen] = useState(false);
   /** 「换个模型重试」正在选模型的那条调用 */
@@ -3245,6 +3247,51 @@ export function App({
     ];
   }
 
+  async function removeMemberAgent(
+    agent: LocalAgent,
+    live: boolean,
+    trigger: HTMLElement,
+    click?: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    const confirmed = await confirmAction({
+      title: t("删除 {0}？", { 0: agent.name }),
+      message: live
+        ? t("会中断正在执行的任务，退出所有房间并删除接入配置。历史消息和白板会保留。")
+        : t("会退出所有房间并删除接入配置。历史消息和白板会保留。"),
+      confirmLabel: live ? t("下线并删除") : t("删除"),
+      danger: true,
+      ...(click && (click.clientX || click.clientY) ? { openingClick: click } : {}),
+    });
+    trigger.focus({ preventScroll: true });
+    if (
+      !confirmed ||
+      currentRoomIdRef.current !== currentRoomId ||
+      removingAgents.current.has(agent.id)
+    )
+      return;
+    removingAgents.current.add(agent.id);
+    setGotoNotice(t("正在删除…"));
+    try {
+      // 删除接口会先下线，不另外发停止请求。
+      await local.remove(agent.id, { name: agent.name, roomId: currentRoomId, stop: live });
+      // 成员转到「已移除」会卸载原来的行。期间用户没去别处时，焦点留在成员栏。
+      if (document.activeElement === trigger || document.activeElement === document.body)
+        returnFocus(document.getElementById("side-tab-members"));
+      setGotoNotice(t("Agent 已删除。"));
+    } catch (reason) {
+      setGotoNotice(undefined);
+      // 窄屏上成员抽屉盖着聊天区的错误条。
+      await confirmAction({
+        title: t("没能删除 {0}", { 0: agent.name }),
+        message: reason instanceof Error ? reason.message : String(reason),
+        confirmLabel: t("关闭"),
+        acknowledge: true,
+      });
+    } finally {
+      removingAgents.current.delete(agent.id);
+    }
+  }
+
   /**
    * 成员右键：@ 它、复制名字；Agent 还能设为主 Agent、看任务、打开设置、重启 / 停止 / 启动；
    * 房主对访客还能续期、让他进别的房间、暂停、移出。
@@ -3258,10 +3305,40 @@ export function App({
     // 预览弹窗等 portal 里的右击会冒泡到这里，那不是在对它右击
     if (isPortalBubble(event)) return;
     event.preventDefault();
+    if (anchor && contextMenu?.anchor === anchor) {
+      closeContextMenu();
+      return;
+    }
+    const trigger = anchor ?? event.currentTarget.querySelector<HTMLElement>(".member");
+    const items = memberMenuItems(participant, participant.username);
+    // 只从成员栏删除，聊天记录里点头像不提供跨房间的删除操作。
+    const agent =
+      isOwner && !guest && local.canManage && participant.type === "agent" && !participant.access
+        ? localAgentFor(participant.username)
+        : undefined;
+    if (trigger && agent && agentJoinsRoom(agent.roomScope, currentRoomId)) {
+      const live =
+        participant.status !== "offline" ||
+        (agent.status !== "stopped" && agent.status !== "crashed");
+      const removing = removingAgents.current.has(agent.id);
+      items.push("separator", {
+        label: removing ? t("正在删除…") : t("删除 Agent…"),
+        danger: true,
+        disabled: removing,
+        onSelect: (click) => void removeMemberAgent(agent, live, trigger, click),
+      });
+    }
     setContextMenu({
-      ...(anchor ? anchoredMenuPoint(anchor) : contextMenuPoint(event)),
+      ...(anchor
+        ? {
+            ...anchoredMenuPoint(anchor),
+            onTriggerExpanded: (open: boolean) =>
+              anchor.setAttribute("aria-expanded", String(open)),
+          }
+        : contextMenuPoint(event)),
       title: participant.username,
-      items: memberMenuItems(participant, participant.username),
+      items,
+      scrollable: true,
     });
   }
 

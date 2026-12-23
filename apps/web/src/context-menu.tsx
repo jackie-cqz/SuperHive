@@ -7,7 +7,8 @@ import { containsAcrossShadow } from "./ui-utils";
 export type ContextMenuItem =
   | {
       label: string;
-      onSelect: () => void;
+      /** 鼠标和触屏带上点击位置，键盘选择没有落点。 */
+      onSelect: (click?: MouseEvent<HTMLButtonElement>) => void;
       disabled?: boolean;
       danger?: boolean;
       /** 右侧的说明 */
@@ -22,6 +23,8 @@ export type ContextMenuState = {
   y: number;
   title?: string;
   items: ContextMenuItem[];
+  /** 长菜单限制在窗口内，标题固定，只滚动选项。 */
+  scrollable?: boolean;
   /** end：菜单右边对齐 x（从按钮弹出的下拉菜单靠右对齐按钮）；默认左边对齐 x */
   align?: "start" | "end";
   /** 菜单底边对齐 y，往上弹：按钮贴着窗口底部（输入框上方）时用；默认顶边对齐 y */
@@ -158,7 +161,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
         Math.min(menu.above ? menu.y - height : menu.y, window.innerHeight - height - 4),
       ),
     });
-    element.focus();
+    element.focus({ preventScroll: true });
   }, [menu]);
 
   useLayoutEffect(() => {
@@ -194,11 +197,11 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
     };
   }, [menu.anchor, menu.onTriggerExpanded, onClose]);
 
-  const run = (index: number) => {
+  const run = (index: number, click?: MouseEvent<HTMLButtonElement>) => {
     const item = actions[index];
     if (!item || item.disabled) return;
     onClose();
-    item.onSelect();
+    item.onSelect(click);
   };
   const step = (direction: 1 | -1) => {
     if (!actions.some((item) => !item.disabled)) return;
@@ -228,7 +231,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
         disabled={item.disabled}
         tabIndex={-1}
         onPointerEnter={() => !item.disabled && setActive(current)}
-        onClick={() => run(current)}
+        onClick={(event) => run(current, event)}
       >
         <span>{item.label}</span>
         {item.hint && <small>{item.hint}</small>}
@@ -240,7 +243,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
   return createPortal(
     <div
       ref={ref}
-      className="context-menu"
+      className={`context-menu${menu.scrollable ? " context-menu-scrollable" : ""}`}
       role="menu"
       aria-label={menu.title}
       tabIndex={-1}
@@ -257,7 +260,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       }}
     >
       {menu.title && <div className="context-menu-title">{menu.title}</div>}
-      {menu.onTriggerExpanded ? (
+      {menu.onTriggerExpanded || menu.scrollable ? (
         <div ref={itemsRef} className="context-menu-options">
           {items}
         </div>
