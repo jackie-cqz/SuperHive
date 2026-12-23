@@ -1377,6 +1377,61 @@ describe("local agent routes", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
+  it("saves and clears reasoning effort for local agy agents in the settings file without restarting", async () => {
+    const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agy-effort-"));
+    const listModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+      ],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+    }));
+    try {
+      const { app, owner, spawner } = await setup({ settingsDir, listModels });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider: "agy", name: "rd-agy-test", access: "read-only" },
+      });
+      const id = created.json().agent.id as string;
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(1));
+      const file = spawner.children[0]!.args.find((arg) =>
+        arg.startsWith("--agent-settings="),
+      )!.slice("--agent-settings=".length);
+
+      const updated = await app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${id}/settings`,
+        headers: owner,
+        payload: { effort: "xhigh" },
+      });
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json().agent.effort).toBe("xhigh");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ mcpDisabled: [], effort: "xhigh" });
+      expect(spawner.children).toHaveLength(1);
+
+      const cleared = await app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${id}/settings`,
+        headers: owner,
+        payload: { effort: null },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().agent.effort).toBeNull();
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ mcpDisabled: [] });
+    } finally {
+      rmSync(settingsDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the model in the settings file so a change applies on the next turn without a restart", async () => {
     const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agent-settings-"));
     const listModels = vi.fn(async () => ({

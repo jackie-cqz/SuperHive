@@ -140,6 +140,8 @@ describe("agy 脱敏诊断", () => {
     [{}, "unknown", "unknown"],
     [{ configOptions: configOptions() }, "gemini-4-neon", "high"],
     [{ configOptions: configOptions("gemini-3.1-pro", "low") }, "gemini-3.1-pro", "low"],
+    [{ configOptions: configOptions("gemini-4-neon", "xhigh") }, "gemini-4-neon", "xhigh"],
+    [{ configOptions: configOptions("gemini-4-neon", "none") }, "gemini-4-neon", "none"],
   ] as const)("切模型后以回包为准，没有确认不猜 %j", async (response, model, effort) => {
     const { responder, lines, methods } = setup({ "session/set_config_option": reply(response) });
     await responder.reply({ ...input, model: "gemini-3.1-pro" });

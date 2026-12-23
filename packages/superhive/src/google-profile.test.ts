@@ -631,6 +631,207 @@ describe("agy fixed profiles", () => {
       expect(JSON.stringify(result)).not.toContain(key);
     },
   );
+  it("probes agy per-model efforts, closes the probe session, and rejects leaked keys in thought_level", async () => {
+    setup();
+    const sent: Array<{ method: string; params: any }> = [];
+    const mockAgyProbe = (leakedEffort?: string) => {
+      sent.length = 0;
+      spawn.mockImplementation(() => {
+        let receive: (raw: string) => void;
+        const send = (message: unknown) => receive(JSON.stringify(message));
+        return {
+          onLine(cb) {
+            receive = cb;
+          },
+          onExit() {},
+          kill: vi.fn(),
+          write(raw) {
+            const { id, method, params } = JSON.parse(raw);
+            sent.push({ method, params });
+            if (method === "initialize") {
+              send({
+                id,
+                result: {
+                  protocolVersion: 1,
+                  authMethods: [{ id: "gemini-api-key" }, { id: "oauth-personal" }],
+                  agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { resume: {}, close: {} },
+                  },
+                },
+              });
+            } else if (method === "authenticate" || method === "session/close") {
+              send({ id, result: {} });
+            } else if (method === "session/new") {
+              send({
+                id,
+                result: {
+                  sessionId: "s-probe",
+                  configOptions: [
+                    {
+                      id: "model",
+                      category: "model",
+                      currentValue: "gemini-4-neon",
+                      options: [
+                        { value: "gemini-4-neon", name: "Gemini Neon" },
+                        { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                      ],
+                    },
+                    {
+                      id: "thought_level",
+                      category: "thought_level",
+                      currentValue: "high",
+                      options: [
+                        { value: "low" },
+                        { value: "high" },
+                        { value: leakedEffort ?? "xhigh" },
+                      ],
+                    },
+                  ],
+                },
+              });
+            } else if (method === "session/set_config_option") {
+              send({
+                id,
+                result: {
+                  configOptions: [
+                    {
+                      id: "model",
+                      category: "model",
+                      currentValue: params.value,
+                      options: [
+                        { value: "gemini-4-neon", name: "Gemini Neon" },
+                        { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                      ],
+                    },
+                  ],
+                },
+              });
+            }
+          },
+        };
+      });
+    };
+
+    mockAgyProbe();
+    const ok = await listModels({ provider: "agy", googleProfile: "agy:" + gateway });
+    expect(ok.models).toEqual([
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        isDefault: true,
+        efforts: ["low", "high", "xhigh"],
+        defaultEffort: "high",
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        label: "Orchestrator (Neon)",
+        efforts: [],
+      },
+    ]);
+    expect(sent.map((m) => m.method)).toEqual([
+      "initialize",
+      "authenticate",
+      "session/new",
+      "session/set_config_option",
+      "session/close",
+    ]);
+
+    // 短密钥出现在 thought_level 选项值里时也必须拦截，不能泄漏到返回列表
+    vi.stubEnv("GEMINI_API_KEY", "abcdef");
+    mockAgyProbe("abcdef");
+    const leaked = await listModels({ provider: "agy", googleProfile: "agy:" + gateway });
+    expect(leaked.models).toEqual([]);
+    expect(leaked.error).toContain("API 配置");
+    expect(JSON.stringify(leaked)).not.toContain("abcdef");
+
+    // 非固定配置触发 -32000 回退到 gemini-api-key 后，同样探测各模型档位并关闭探测会话
+    setup();
+    sent.length = 0;
+    let needsAuth = true;
+    spawn.mockImplementation(() => {
+      let receive: (raw: string) => void;
+      const send = (message: unknown) => receive(JSON.stringify(message));
+      return {
+        onLine(cb) {
+          receive = cb;
+        },
+        onExit() {},
+        kill: vi.fn(),
+        write(raw) {
+          const { id, method, params } = JSON.parse(raw);
+          sent.push({ method, params });
+          if (method === "initialize") {
+            send({
+              id,
+              result: {
+                protocolVersion: 1,
+                authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }],
+                agentCapabilities: { sessionCapabilities: { close: {} } },
+              },
+            });
+          } else if (method === "session/new" && needsAuth) {
+            needsAuth = false;
+            send({ id, error: { code: -32000, message: "Authentication required" } });
+          } else if (method === "authenticate" || method === "session/close") {
+            send({ id, result: {} });
+          } else if (method === "session/new") {
+            send({
+              id,
+              result: {
+                sessionId: "s-fallback",
+                configOptions: [
+                  {
+                    id: "model",
+                    category: "model",
+                    currentValue: "gemini-4-neon",
+                    options: [
+                      { value: "gemini-4-neon", name: "Gemini Neon" },
+                      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                    ],
+                  },
+                  {
+                    id: "thought_level",
+                    category: "thought_level",
+                    currentValue: "high",
+                    options: [{ value: "low" }, { value: "high" }, { value: "xhigh" }],
+                  },
+                ],
+              },
+            });
+          } else if (method === "session/set_config_option") {
+            send({
+              id,
+              result: {
+                configOptions: [
+                  { id: "model", category: "model", currentValue: params.value, options: [] },
+                ],
+              },
+            });
+          }
+        },
+      };
+    });
+    const fallback = await listModels({ provider: "agy" });
+    expect(fallback.models).toEqual([
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        isDefault: true,
+        efforts: ["low", "high", "xhigh"],
+        defaultEffort: "high",
+      },
+      { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+    ]);
+    expect(sent.map((m) => m.method)).toEqual([
+      "initialize",
+      "session/new",
+      "authenticate",
+      "session/new",
+      "session/set_config_option",
+      "session/close",
+    ]);
+  });
 });
 
 describe("Gemini CLI fixed profiles", () => {

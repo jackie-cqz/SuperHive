@@ -61,7 +61,7 @@ bee（内置）用随包的模型表：默认服务商的在前，再列其它�
 自定义地址请求它的 /models。
 picli（你自己装的 pi）起一个不存会话、不连 MCP 的 pi --mode rpc，问它能用的模型（照你 ~/.pi 里配的 key、models.json
 和扩展登记的服务商），写成 服务商/模型，你在 pi 里的默认模型排最前。
-同时列出能选的思考强度（claude、codex、copilot、omp、grok、kimi、dsh、picli、bee 支持；codex、omp、grok、picli、bee 按模型列出）。
+同时列出能选的思考强度（claude、codex、copilot、omp、agy、grok、kimi、dsh、picli、bee 支持；codex、copilot、omp、agy、grok、picli、bee 按模型列出）。
 `;
 
 export type ModelProvider =
@@ -186,6 +186,7 @@ export const RUNTIME_EFFORTS: Partial<Record<ModelProvider, string[]>> = {
   codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  agy: ["none", "low", "medium", "high", "xhigh", "max"],
   grok: ["low", "medium", "high", "xhigh"],
   kimi: ["off", "low", "medium", "high", "max"],
   mcode: ["default", "low", "medium", "high", "xhigh", "max"],
@@ -400,44 +401,9 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =
         );
       }
       const params = { cwd, mcpServers: [] };
+      let session: any;
       try {
-        const session = await call("session/new", params);
-        // 仅检查实际展示和保存的值。即使是短密钥也不能漏掉，也不能误匹配协议字段名。
-        const key = profile?.env?.GEMINI_API_KEY;
-        if (
-          profile?.auth &&
-          key &&
-          parseAcpSession(session).some(({ id, label, description }) =>
-            [id, label, description].some((value) => value?.includes(key)),
-          )
-        )
-          throw new Error(profile.auth.hint);
-        if (provider === "copilot" && typeof session?.sessionId === "string") {
-          const efforts = await probeCopilotEfforts(session, (method, params) =>
-            Promise.race([
-              call(method, params),
-              new Promise((_, fail) =>
-                setTimeout(() => fail(new Error(`${method} 超时`)), COPILOT_EFFORT_CALL_MS),
-              ),
-            ]),
-          );
-          if (efforts) session[COPILOT_MODEL_EFFORTS] = efforts;
-        }
-        // 读完就关掉这个空会话：Kimi Code 能直接删（session/delete），copilot、dsh 只能关，目录在进程结束后删
-        const closeWith =
-          provider === "kimi" && init?.agentCapabilities?.sessionCapabilities?.delete
-            ? "session/delete"
-            : provider === "copilot" ||
-                provider === "dsh" ||
-                (provider === "mcode" && init?.agentCapabilities?.sessionCapabilities?.close)
-              ? "session/close"
-              : undefined;
-        if (closeWith && typeof session?.sessionId === "string")
-          await Promise.race([
-            call(closeWith, { sessionId: session.sessionId }).catch(() => undefined),
-            new Promise((done) => setTimeout(done, 2_000)),
-          ]);
-        return session;
+        session = await call("session/new", params);
       } catch (error) {
         const methods: Array<{ id?: unknown }> = Array.isArray(init?.authMethods)
           ? init.authMethods
@@ -450,8 +416,55 @@ const defaultAcpLister: AcpModelLister = (provider, command, stamp, workspace) =
           methods.some((method) => method?.id === "gemini-api-key");
         if (!canUseKey) throw error;
         await call("authenticate", { methodId: "gemini-api-key" });
-        return await call("session/new", params);
+        session = await call("session/new", params);
       }
+      if (
+        (provider === "copilot" || provider === "agy") &&
+        typeof session?.sessionId === "string"
+      ) {
+        const efforts = await probeCopilotEfforts(
+          session,
+          (method, params) =>
+            Promise.race([
+              call(method, params),
+              new Promise((_, fail) =>
+                setTimeout(() => fail(new Error(`${method} 超时`)), COPILOT_EFFORT_CALL_MS),
+              ),
+            ]),
+          // agy 切模型时会继承前一个模型的 thought_level.currentValue，所以只把初始模型的 currentValue 记为默认档
+          { onlyInitialDefault: provider === "agy" },
+        );
+        if (efforts) session[COPILOT_MODEL_EFFORTS] = efforts;
+      }
+      // 仅检查实际展示和保存的值。即使是短密钥也不能漏掉，也不能误匹配协议字段名。
+      const key = profile?.env?.GEMINI_API_KEY;
+      if (
+        profile?.auth &&
+        key &&
+        parseAcpSession(session, undefined, provider === "agy").some(
+          ({ id, label, description, efforts, defaultEffort }) =>
+            [id, label, description, defaultEffort, ...(efforts ?? [])].some((value) =>
+              value?.includes(key),
+            ),
+        )
+      )
+        throw new Error(profile.auth.hint);
+      // 读完就关掉这个空会话：Kimi Code 能直接删（session/delete），copilot、dsh、mcode、agy 只能关
+      const closeWith =
+        provider === "kimi" && init?.agentCapabilities?.sessionCapabilities?.delete
+          ? "session/delete"
+          : provider === "copilot" ||
+              provider === "dsh" ||
+              ((provider === "mcode" || provider === "agy") &&
+                init?.agentCapabilities?.sessionCapabilities?.close)
+            ? "session/close"
+            : undefined;
+      if (closeWith && typeof session?.sessionId === "string")
+        await Promise.race([
+          call(closeWith, { sessionId: session.sessionId }).catch(() => undefined),
+          new Promise((done) => setTimeout(done, 2_000)),
+        ]);
+      return session;
     })().then(
       (result) => finish(undefined, result),
       (error: Error) => finish(profile?.auth ? new Error(profile.auth.hint) : error),
@@ -481,13 +494,14 @@ function reasoningOption(configOptions: unknown): { efforts: string[]; defaultEf
 }
 
 /**
- * Copilot 各模型支持的思考强度不一样（例如 gemini 最高只到 xhigh，传 max 会直接报错），session/new 只给当前模型的。
- * 在这个用完就关的空会话里逐个切一下模型，读回各自的档位；切模型不写 Copilot 的配置文件。
+ * Copilot、agy 各模型支持的思考强度不一样（例如 gemini 最高只到 xhigh，agy 的 Orchestrator 无档位），session/new 只给当前模型的。
+ * 在这个用完就关的空会话里逐个切一下模型，读回各自的档位；切模型不写 CLI 的配置文件。
  * 读不到（老版本没有 set_config_option、超时）就返回已读到的部分，没读到的模型按全部档位处理
  */
 export async function probeCopilotEfforts(
   session: any,
   call: (method: string, params: unknown) => Promise<any>,
+  options: { onlyInitialDefault?: boolean } = {},
 ): Promise<CopilotModelEfforts | undefined> {
   const found = sessionModelChoices(session);
   if (!found || found.via !== "config") return undefined;
@@ -504,7 +518,8 @@ export async function probeCopilotEfforts(
         value: id,
       });
       if (!Array.isArray(reply?.configOptions)) break;
-      result[id] = reasoningOption(reply.configOptions);
+      const option = reasoningOption(reply.configOptions);
+      result[id] = options.onlyInitialDefault ? { efforts: option.efforts } : option;
     } catch {
       break;
     }
@@ -680,9 +695,21 @@ function parseAcpSession(result: unknown, ids?: AcpModelIds, withEffort = false)
       if (value && name) names.set(value, name);
     }
   }
+  const perModelEfforts = withEffort
+    ? ((result as Record<string, unknown> | undefined)?.[COPILOT_MODEL_EFFORTS] as
+        CopilotModelEfforts | undefined)
+    : undefined;
   const effort = withEffort ? reasoningOption(record.configOptions) : undefined;
   return found.options.map((id) => {
     const model = entry(id, names.get(id), id === found.current);
+    const known = perModelEfforts?.[id];
+    if (known) {
+      return {
+        ...model,
+        efforts: [...new Set(known.efforts)],
+        ...(known.defaultEffort ? { defaultEffort: known.defaultEffort } : {}),
+      };
+    }
     return effort && id === found.current && effort.efforts.length
       ? withEfforts(model, effort.efforts, effort.defaultEffort)
       : model;
@@ -967,6 +994,8 @@ export async function listModels(options: {
               options.googleProfile,
               ...(provider === "gemini" && options.cwd ? [options.cwd] : []),
             )),
+        undefined,
+        provider === "agy",
       );
     else if (
       provider === "qoder" ||

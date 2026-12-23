@@ -622,6 +622,108 @@ describe("AcpResponder", () => {
     expect(ignored).toHaveBeenCalledWith("high", []);
   });
 
+  it("clears cached efforts when switching to a model without thought_level and restores them when switching back", async () => {
+    const thoughtLevel = (values: string[], current: string) => ({
+      id: "thought_level",
+      category: "thought_level",
+      currentValue: current,
+      options: values.map((value) => ({ value, name: value })),
+    });
+    const modelOption = (current: string) => ({
+      id: "model",
+      category: "model",
+      currentValue: current,
+      options: [{ value: "gemini-4-neon" }, { value: "gemini-pro-orchestrator-neon" }],
+    });
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/new": ok({
+          sessionId: "ses-agy",
+          configOptions: [
+            modelOption("gemini-4-neon"),
+            thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+          ],
+        }),
+        "session/set_config_option": (message, agent) => {
+          if (message.params.configId === "model") {
+            const next = message.params.value;
+            return agent.emit({
+              id: message.id,
+              result: {
+                configOptions:
+                  next === "gemini-pro-orchestrator-neon"
+                    ? [modelOption(next)]
+                    : [modelOption(next), thoughtLevel(["low", "medium", "high", "xhigh"], "high")],
+              },
+            });
+          }
+          agent.emit({ id: message.id, result: {} });
+        },
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "done" },
+          });
+          agent.emit({
+            id: message.id,
+            result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } },
+          });
+        },
+      }),
+    );
+    const switches = () =>
+      agents[0]!
+        .requests("session/set_config_option")
+        .map((message: any) => `${message.params.configId}=${message.params.value}`);
+
+    // 第一轮把 gemini-4-neon 切到 low
+    const usage1 = vi.fn();
+    await responder.reply({ instructions: "rules", prompt: "a", effort: "low", onUsage: usage1 });
+    expect(switches()).toEqual(["thought_level=low"]);
+    expect(usage1).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "low" }),
+    );
+
+    // 第二轮切到没有 thought_level 的 Orchestrator 并带 effort：不发无效 thought_level、触发 ignored、用量不带旧 effort
+    const ignored = vi.fn();
+    const usage2 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "b",
+      threadId: "ses-agy",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+      onEffortIgnored: ignored,
+      onUsage: usage2,
+    });
+    expect(ignored).toHaveBeenCalledWith("high", []);
+    expect(switches()).toEqual(["thought_level=low", "model=gemini-pro-orchestrator-neon"]);
+    expect(usage2).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-pro-orchestrator-neon" }),
+    );
+    expect(usage2.mock.calls[0]![0]).not.toHaveProperty("effort");
+
+    // 第三轮切回 gemini-4-neon 并指定 xhigh：恢复 thought_level 选项并正确切换
+    const usage3 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "c",
+      threadId: "ses-agy",
+      model: "gemini-4-neon",
+      effort: "xhigh",
+      onUsage: usage3,
+    });
+    expect(switches()).toEqual([
+      "thought_level=low",
+      "model=gemini-pro-orchestrator-neon",
+      "model=gemini-4-neon",
+      "thought_level=xhigh",
+    ]);
+    expect(usage3).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "xhigh" }),
+    );
+  });
+
   it("ends an idle agent process and restores the session in a fresh one next time", async () => {
     const { responder, agents, createTransport, log } = setup(
       defaultHandlers(),

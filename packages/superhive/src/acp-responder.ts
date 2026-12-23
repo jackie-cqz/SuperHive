@@ -1241,7 +1241,12 @@ export class AcpResponder implements AgentResponder {
 
   private rememberEfforts(agent: AgentProcess, sessionId: string, result: any): void {
     const found = sessionEffortChoices(result);
-    if (!found) return;
+    if (!found) {
+      // 切到不支持思考强度的模型（如 agy 的 Orchestrator）时，回包的 configOptions 数组里不再有 thought_level：
+      // 清掉旧模型的档位记录，免得下一轮按旧选项继续发 set_config_option 报错或上报错误的 effort
+      if (Array.isArray(result?.configOptions)) agent.sessionEfforts.delete(sessionId);
+      return;
+    }
     const initial = agent.sessionEfforts.get(sessionId)?.initial ?? found.current;
     agent.sessionEfforts.set(sessionId, {
       configId: found.configId,

@@ -647,6 +647,87 @@ describe("AgentSettingsDialog", () => {
     expect(screen.getByRole("combobox", { name: "思考强度" }).textContent).toContain("xhigh");
   });
 
+  it("supports agy per-model reasoning efforts, lowers xhigh to high, and clears effort on Orchestrator", async () => {
+    const agyModels: LocalAgentModelsResponse = {
+      source: "runtime",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          efforts: ["low", "medium", "high"],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+          efforts: [],
+        },
+      ],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+    };
+    let current: LocalAgent = { ...agent, provider: "agy" };
+    const updateSettings = vi.fn(
+      async (_id: string, settings: { model?: string | null; effort?: string | null }) => {
+        current = { ...current, ...settings };
+        return current;
+      },
+    );
+    render(
+      <AgentSettingsDialog
+        agent={current}
+        local={{
+          mcpServers: async () => listed,
+          updateSettings,
+          rename: async (_id: string, name: string) => ({ ...current, name }),
+          act: async () => undefined,
+          canManage: true,
+          logs: async () => [],
+          remove: async () => undefined,
+          models: async () => agyModels,
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "模型与思考强度" })).toBeTruthy();
+    const effort = await screen.findByRole("combobox", { name: "思考强度" });
+    await waitFor(() => expect(effort.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(effort);
+    // 默认模型 Gemini Neon 支持 low/medium/high/xhigh，不包含 none/max
+    expect(screen.queryByRole("option", { name: /none/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /max/ })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /xhigh/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { effort: "xhigh" }),
+    );
+
+    // 切到 Claude Opus 5.5：不支持 xhigh，自动降到 high 并一并保存
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /Claude Opus 5.5/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "claude-opus-5-5",
+        effort: "high",
+      }),
+    );
+
+    // 切到 Orchestrator (Neon)：不支持思考强度，清空 effort 并显示提示
+    fireEvent.click(screen.getByRole("combobox", { name: "模型" }));
+    fireEvent.click(screen.getByRole("option", { name: /Orchestrator \(Neon\)/ }));
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenLastCalledWith(agent.id, {
+        model: "gemini-pro-orchestrator-neon",
+        effort: null,
+      }),
+    );
+    expect(screen.getByText("这个模型不能调思考强度。")).toBeTruthy();
+  });
+
   it("shows a loading line while the model list is read, with the effort field already in place", async () => {
     let resolve: (value: LocalAgentModelsResponse) => void = () => undefined;
     render(

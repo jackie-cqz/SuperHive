@@ -3,8 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  COPILOT_MODEL_EFFORTS,
+  RUNTIME_EFFORTS,
   claudeConfiguredModel,
   listModels,
+  probeCopilotEfforts,
   removeDshProbeSession,
   type AcpModelLister,
 } from "./models-command.js";
@@ -159,8 +162,106 @@ describe("listModels", () => {
     expect(failed).toMatchObject({
       source: "preset",
       models: [],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
       error: "Authentication required",
     });
+  });
+
+  it("reads agy per-model thought_level options including models without effort controls", async () => {
+    const listAcp = vi.fn<AcpModelLister>(async () => ({
+      sessionId: "s-agy",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini Neon" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+        },
+        {
+          id: "thought_level",
+          category: "thought_level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+      ],
+      [COPILOT_MODEL_EFFORTS]: {
+        "gemini-4-neon": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+        "claude-opus-5-5": { efforts: ["low", "medium", "high"] },
+        "gemini-pro-orchestrator-neon": { efforts: [] },
+      },
+    }));
+    await expect(listModels({ provider: "agy", listAcp })).resolves.toEqual({
+      provider: "agy",
+      source: "runtime",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        {
+          id: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          efforts: ["low", "medium", "high"],
+        },
+        {
+          id: "gemini-pro-orchestrator-neon",
+          label: "Orchestrator (Neon)",
+          efforts: [],
+        },
+      ],
+      efforts: RUNTIME_EFFORTS.agy,
+    });
+  });
+
+  it("keeps defaultEffort only for the initial model when probing agy model efforts", async () => {
+    const thoughtLevel = (values: string[], current: string) => ({
+      id: "thought_level",
+      category: "thought_level",
+      currentValue: current,
+      options: values.map((value) => ({ value })),
+    });
+    const session = {
+      sessionId: "s-agy",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon" },
+            { value: "claude-opus-5-5" },
+            { value: "gemini-pro-orchestrator-neon" },
+          ],
+        },
+        thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+      ],
+    };
+    const call = vi.fn(async (_method: string, params: any) => {
+      if (params.value === "claude-opus-5-5") {
+        // agy 切模型时会继承前一个模型的 currentValue，不应把它当成新模型的默认档
+        return { configOptions: [thoughtLevel(["low", "medium", "high"], "high")] };
+      }
+      return { configOptions: [{ id: "model", category: "model", currentValue: params.value }] };
+    });
+    await expect(probeCopilotEfforts(session, call, { onlyInitialDefault: true })).resolves.toEqual(
+      {
+        "gemini-4-neon": { efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" },
+        "claude-opus-5-5": { efforts: ["low", "medium", "high"] },
+        "gemini-pro-orchestrator-neon": { efforts: [] },
+      },
+    );
   });
 
   it("only hides raw probe errors for agy", async () => {

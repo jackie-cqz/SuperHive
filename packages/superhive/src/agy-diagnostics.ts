@@ -18,7 +18,17 @@ const MODELS = new Set([
   "gemini-2.5-pro",
   "gemini-2.5-flash",
 ]);
-const EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "max", "auto"]);
+const EFFORTS = new Set([
+  "off",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "auto",
+]);
 const MISSING_CLI = "找不到 agy 命令，请检查安装。";
 const STAGES = new Set([
   "startup",
