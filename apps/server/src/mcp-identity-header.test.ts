@@ -21,17 +21,20 @@ async function start() {
   await app.listen({ host: "127.0.0.1", port: 0 });
   cleanup.push(() => app.close());
   const port = (app.server.address() as AddressInfo).port;
-  const joinAgent = async (username: string) => {
+  const joinAgent = async (username: string, provider?: string, features?: string[]) => {
     const peer = await Peer.connect(`ws://127.0.0.1:${port}/ws`);
     cleanup.push(() => peer.socket.close());
     peer.send({
       type: "participant.join",
       username,
       participantType: "agent",
+      provider,
+      features,
       roomId: "general",
       token: "test-token",
     });
     await peer.next((event) => event.type === "room.snapshot");
+    return peer;
   };
   const mcp = async (agentHeader: string) => {
     const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
@@ -52,6 +55,33 @@ async function start() {
 }
 
 describe("Hive MCP 身份头", () => {
+  it("只向声明支持的 agy 原连接返回这一次 tools/list 的实测统计", async () => {
+    const { joinAgent, mcp } = await start();
+    const feature = ["mcp-tool-stats"];
+    const current = await joinAgent("小助手", "agy", feature);
+    const other = await joinAgent("other", "agy", feature);
+    const old = await joinAgent("old", "agy");
+    const unrelated = await joinAgent("unrelated", "gemini", feature);
+    const client = await mcp(encodeURIComponent("小助手"));
+    const listed = await client.listTools();
+    expect(listed.tools.length).toBeGreaterThan(0);
+    const json = JSON.stringify(listed.tools);
+    expect(Buffer.byteLength(json)).toBeGreaterThan(json.length);
+    const isStats = (event: { type: string }) => event.type === "agent.mcp-tool-stats";
+    expect(await current.next(isStats)).toEqual({
+      type: "agent.mcp-tool-stats",
+      count: listed.tools.length,
+      bytes: Buffer.byteLength(json),
+    });
+    await client.callTool({ name: "hive_members_list", arguments: {} });
+    for (const name of ["old", "unrelated"]) await (await mcp(name)).listTools();
+    // 同一连接随后再取一次，前面几次请求不应产生额外通知。
+    await client.listTools();
+    await current.next(isStats);
+    for (const peer of [current, other, old, unrelated])
+      expect(peer.events.some(isStats)).toBe(false);
+  });
+
   it("中文名的 Agent 按 URI 编码发身份头，能正常连上并调用工具", async () => {
     const { joinAgent, mcp } = await start();
     await joinAgent("菜包-claude");

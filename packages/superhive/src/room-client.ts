@@ -1,4 +1,8 @@
-import { QUOTA_POOLS_FEATURE, QUOTA_REFRESH_FEATURE } from "./hive-protocol.js";
+import {
+  MCP_TOOL_STATS_FEATURE,
+  QUOTA_POOLS_FEATURE,
+  QUOTA_REFRESH_FEATURE,
+} from "./hive-protocol.js";
 import type {
   GitHandoff,
   AgentQuotaEvent,
@@ -133,6 +137,7 @@ export type RoomClientHandlers = {
   onSettings?: (settings: { model: string | null; effort: string | null }) => void;
   /** 网页要看这台电脑上能用的模型：查好后用 reportModels 回 */
   onModelsRequest?: (requestId: string, refresh: boolean) => void;
+  onMcpToolStats?: (count: number, bytes: number) => void;
   /** 房主给它换新会话（agent.new-session）：查好后用 reportNewSessionAck 回 */
   onNewSession?: (requestId: string) => void;
   onGitPublish?: (request: Extract<ServerEvent, { type: "git.publish" }>) => Promise<GitHandoff>;
@@ -708,6 +713,19 @@ export class RoomClient {
     }
     if (event.type === "agent.models.request") {
       this.handlers.onModelsRequest?.(event.requestId, event.refresh === true);
+      return;
+    }
+    if (event.type === "agent.mcp-tool-stats") {
+      // Bridge 不加载服务端的 schema。只接收两个计数，绝不把远端发来的字符串拼进日志。
+      if (
+        this.joined &&
+        this.options.features?.includes(MCP_TOOL_STATS_FEATURE) &&
+        Number.isSafeInteger(event.count) &&
+        event.count >= 0 &&
+        Number.isSafeInteger(event.bytes) &&
+        event.bytes >= 2
+      )
+        this.handlers.onMcpToolStats?.(event.count, event.bytes);
       return;
     }
     if (event.type === "git.publish") {

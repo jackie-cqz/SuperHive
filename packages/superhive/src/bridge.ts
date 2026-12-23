@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isMentioned,
+  MCP_TOOL_STATS_FEATURE,
   NEW_SESSION_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
@@ -522,6 +523,7 @@ export class AgentBridge {
         features: [
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,
+          ...(options.provider === "agy" ? [MCP_TOOL_STATS_FEATURE] : []),
           // 旧 Server 会拒绝不同池的同名周期，不向它声明这项查询。
           ...(canRefreshQuota
             ? [options.provider === "agy" ? QUOTA_POOLS_FEATURE : QUOTA_REFRESH_FEATURE]
@@ -645,6 +647,15 @@ export class AgentBridge {
         },
         ...(this.options.onShutdown ? { onShutdown: this.options.onShutdown } : {}),
         onNewSession: (requestId) => void this.requestNewSession(requestId),
+        // 一次取表可以服务多个回合，也可能与别的回合并发。单独记，不能推断最终发给模型的工具。
+        onMcpToolStats: (count, bytes) => {
+          if (options.provider !== "agy") return;
+          try {
+            this.log(`[hive] agy stage=tools/list hiveTools=${count} hiveToolBytes=${bytes}`);
+          } catch {
+            // 日志不可写也不能中断房间连接。
+          }
+        },
         ...(canRefreshQuota
           ? {
               onQuotaRefresh: async () => {
@@ -2367,8 +2378,12 @@ export class AgentBridge {
         const turnModel = picked ?? settings.model;
         // 思考强度同理；都没有就不传，沿用 CLI 自己的配置
         const turnEffort = pickedEffort ?? settings.effort;
+        // agy 只在 ACP 确认后按白名单记录档位。不能在这条通用日志里把请求值或自定义别名写回去。
+        const batchLabel = messages.map((message) => `#${message.seq}`).join("、");
         this.log(
-          `[hive] 正在处理 ${messages.map((message) => `#${message.seq}`).join("、")}（来自 ${[...new Set(messages.map((message) => message.senderName))].join("、")}）${turnModel ? `，模型 ${turnModel}` : ""}${turnEffort ? `，思考强度 ${turnEffort}` : ""}`,
+          this.options.provider === "agy"
+            ? `[hive] 正在处理 ${batchLabel}`
+            : `[hive] 正在处理 ${batchLabel}（来自 ${[...new Set(messages.map((message) => message.senderName))].join("、")}）${turnModel ? `，模型 ${turnModel}` : ""}${turnEffort ? `，思考强度 ${turnEffort}` : ""}`,
         );
         const turn: NonNullable<ActiveBatch["turn"]> = {
           startedAt: Date.now(),
@@ -2462,7 +2477,11 @@ export class AgentBridge {
                     effort,
                     options: options.join(" / ") || "-",
                   });
-                  this.log(`[hive] ${bridgeTextZh(note)}`);
+                  this.log(
+                    this.options.provider === "agy"
+                      ? "[hive] agy 不支持所选思考强度，这一轮按 CLI 配置运行"
+                      : `[hive] ${bridgeTextZh(note)}`,
+                  );
                   this.reportAll(active.messages, {
                     status: "running",
                     ...said(note),
@@ -3072,6 +3091,8 @@ export class AgentBridge {
       return Promise.resolve(denied);
     const requestId = randomUUID();
     const what = ask ? "提问" : "权限申请";
+    // ACP 的操作标题可能包含命令参数。审批人需要看到原文，诊断日志不用复制一份。
+    const logSummary = this.options.provider === "agy" ? "" : `：${request.summary}`;
     const sent = this.room.requestApproval({
       messageId: trigger.id,
       requestId,
@@ -3087,12 +3108,12 @@ export class AgentBridge {
     if (!sent) {
       this.log(
         ask
-          ? `[hive] 提问没能交给人（服务端不支持或未连接），当没人回答：${request.summary}`
-          : `[hive] 权限申请没能交给人（服务端不支持或未连接），按拒绝处理：${request.summary}`,
+          ? `[hive] 提问没能交给人（服务端不支持或未连接），当没人回答${logSummary}`
+          : `[hive] 权限申请没能交给人（服务端不支持或未连接），按拒绝处理${logSummary}`,
       );
       return Promise.resolve(denied);
     }
-    this.log(`[hive] 已把${what}交给人：${request.summary}`);
+    this.log(`[hive] 已把${what}交给人${logSummary}`);
     return new Promise((resolve) => {
       const finish = (
         allow: boolean,
@@ -3103,10 +3124,9 @@ export class AgentBridge {
         clearTimeout(timer);
         active.controller.signal.removeEventListener("abort", onAbort);
         signal?.removeEventListener("abort", onWithdraw);
-        if (ask)
-          this.log(`[hive] 提问${allow ? "已回答" : `没有答案${reason ? `：${reason}` : ""}`}`);
-        else
-          this.log(`[hive] 权限申请${allow ? "已获准" : `被拒绝${reason ? `：${reason}` : ""}`}`);
+        const logReason = reason && this.options.provider !== "agy" ? `：${reason}` : "";
+        if (ask) this.log(`[hive] 提问${allow ? "已回答" : `没有答案${logReason}`}`);
+        else this.log(`[hive] 权限申请${allow ? "已获准" : `被拒绝${logReason}`}`);
         resolve({ allow, ...answer });
       };
       const onAbort = () => finish(false, "这一轮已停止");

@@ -64,7 +64,21 @@ export type AcpClientOptions = {
   log?: (message: string) => void;
 };
 
+/** 运行时内部的观测值。字段可能含有私有数据，只能由各自的白名单转换后输出。 */
+export type AcpObservation = {
+  stage: string;
+  authenticated: boolean;
+  model: string | undefined;
+  effort: string | undefined;
+  error?: unknown;
+};
+
 export type AcpResponderOptions = {
+  /** 启用时取代原始日志及 stderr 透传。错误要先按原文分类、处理完认证和会话恢复，再交给 Bridge。 */
+  diagnostics?: {
+    report: (observation: AcpObservation) => void;
+    redact: (error: unknown, rpcError?: Error) => Error;
+  };
   /** 只在房主点击刷新时查询。可用 CLI 子命令或无会话的 ACP 扩展。 */
   readQuota?: (query: (method: string) => Promise<unknown>) => Promise<Omit<QuotaWindow, "at">[]>;
   /** 个别 CLI 会把执行错误当作正常回复发来，在拼好最后一段文本后识别。 */
@@ -558,6 +572,11 @@ type PendingRequest = {
 
 type AgentProcess = {
   transport: StdioTransport;
+  /** 控制逻辑里 current 在切换成功后会设成请求值。诊断只采用 CLI 明确回报的值，重启即清空。 */
+  observed?: {
+    authenticated: boolean;
+    settings: Map<string, Pick<AcpObservation, "model" | "effort">>;
+  };
   nextId: number;
   pending: Map<number, PendingRequest>;
   /** 本进程已创建或恢复过的会话 */
@@ -611,6 +630,8 @@ type AgentProcess = {
 type ActiveTurn = {
   process?: AgentProcess;
   sessionId?: string;
+  /** 仅握手占位期间记录当前阶段，不把正在恢复的会话当成已开始的回合。 */
+  preparing?: string;
   /**
    * 这一轮最后被拒的操作（给人看的标题）和谁拒的（按档位直接拒、人没批准）：
    * Agent 被拒后自己结束整轮时（CodeBuddy）据此说明原因
@@ -672,7 +693,7 @@ export class AcpResponder implements AgentResponder {
     private readonly options: AcpResponderOptions,
     dependencies: AcpResponderDependencies = {},
   ) {
-    this.log = options.log ?? console.warn;
+    this.log = options.diagnostics ? () => {} : (options.log ?? console.warn);
     this.createTransport = dependencies.createTransport ?? spawnStdioTransport;
     this.requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.cancelGraceMs = dependencies.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
@@ -708,6 +729,44 @@ export class AcpResponder implements AgentResponder {
     }
   }
 
+  private observe(stage: string, agent?: AgentProcess, sessionId?: string, error?: unknown) {
+    if (!this.options.diagnostics) return;
+    try {
+      const settings = sessionId ? agent?.observed?.settings.get(sessionId) : undefined;
+      this.options.diagnostics.report({
+        stage,
+        authenticated: agent?.observed?.authenticated === true,
+        model: settings?.model,
+        effort: settings?.effort,
+        error,
+      });
+    } catch {
+      // 日志不可写不应改变请求、取消或错误处理。
+    }
+  }
+
+  private observeSettings(agent: AgentProcess, sessionId: string, result: unknown) {
+    const settings = agent.observed?.settings;
+    if (!settings) return;
+    try {
+      const previous = settings.get(sessionId);
+      const model = sessionModelChoices(result);
+      const effort = sessionEffortChoices(result);
+      const current = model ? model.current : previous?.model;
+      settings.set(sessionId, {
+        model: current,
+        effort: effort
+          ? effort.current
+          : current === previous?.model
+            ? previous?.effort
+            : undefined,
+      });
+    } catch {
+      // 不让异常选项的诊断影响已经成功的切换。
+      settings.delete(sessionId);
+    }
+  }
+
   async reply(input: AgentReplyInput): Promise<AgentReply> {
     if (input.signal?.aborted) throw new AgentCancelledError();
     if (this.active) {
@@ -715,14 +774,16 @@ export class AcpResponder implements AgentResponder {
     }
 
     // 先占位，防止并发调用在握手期间重复进入
-    const placeholder = { settled: false } as ActiveTurn;
+    const placeholder = { settled: false, preparing: "startup" } as ActiveTurn;
     this.active = placeholder;
     this.cancelIdleRetire();
     let agent: AgentProcess;
     let session: { sessionId: string; fresh: boolean };
+    let preparedSession: string | undefined;
     try {
       agent = await this.ensureAgent();
       this.throwIfAborted(input.signal);
+      placeholder.preparing = "session/open";
       session = await this.openSession(
         agent,
         input.threadId,
@@ -730,9 +791,13 @@ export class AcpResponder implements AgentResponder {
         input.instructions,
         input.model ?? this.options.defaultModel,
       );
+      preparedSession = session.sessionId;
+      this.observe(placeholder.preparing, agent, session.sessionId);
       input.onSession?.(session.sessionId);
       this.throwIfAborted(input.signal);
+      placeholder.preparing = "model";
       await this.useModel(agent, session.sessionId, input.model ?? this.options.defaultModel);
+      placeholder.preparing = "effort";
       await this.useEffort(agent, session.sessionId, input.effort, input.onEffortIgnored);
       this.throwIfAborted(input.signal);
     } catch (error) {
@@ -740,7 +805,8 @@ export class AcpResponder implements AgentResponder {
         this.active = undefined;
         this.scheduleIdleRetire();
       }
-      throw error;
+      this.observe(placeholder.preparing ?? "unknown", this.agent, preparedSession, error);
+      throw this.options.diagnostics?.redact(error) ?? error;
     }
 
     // ACP 没有系统提示词字段：新会话或需要刷新时把规则拼进本轮消息；
@@ -798,6 +864,8 @@ export class AcpResponder implements AgentResponder {
           this.finishTurn(
             turn,
             turn.cancelled ? this.cancelledError(turn) : this.classifyPromptError(turn, error),
+            "session/prompt",
+            error,
           ),
       );
     });
@@ -817,6 +885,7 @@ export class AcpResponder implements AgentResponder {
       );
       return result?.outcome === "injected";
     } catch (error) {
+      this.observe("_session/steering", agent, turn.sessionId, error);
       if (!(error instanceof AcpRpcError)) {
         this.log(`[hive] ${this.options.label} 注入消息失败：${(error as Error).message}`);
       }
@@ -884,7 +953,12 @@ export class AcpResponder implements AgentResponder {
     agent.transport.kill();
   }
 
-  private finishTurn(turn: ActiveTurn, outcome: AgentReply | Error) {
+  private finishTurn(
+    turn: ActiveTurn,
+    outcome: AgentReply | Error,
+    stage = "session/prompt",
+    rpcError?: Error,
+  ) {
     if (turn.settled) return;
     this.endThinking(turn);
     turn.settled = true;
@@ -898,8 +972,19 @@ export class AcpResponder implements AgentResponder {
       this.teardown(agent, new Error(`${this.options.label} 的执行前钩子没有起作用，已结束进程`));
       agent.transport.kill();
     }
-    if (outcome instanceof Error) turn.reject(outcome);
-    else turn.resolve(outcome);
+    if (outcome instanceof Error) {
+      const source = turn.cancelled ? undefined : rpcError;
+      this.observe(
+        turn.cancelled ? "session/cancel" : stage,
+        agent,
+        turn.sessionId,
+        source ?? outcome,
+      );
+      turn.reject(this.options.diagnostics?.redact(outcome, source) ?? outcome);
+    } else {
+      this.observe(stage, agent, turn.sessionId);
+      turn.resolve(outcome);
+    }
   }
 
   private completeTurn(turn: ActiveTurn, result: any) {
@@ -946,7 +1031,7 @@ export class AcpResponder implements AgentResponder {
     }
     const error = this.options.replyError?.(text, turn.sessionId!);
     if (error) {
-      this.finishTurn(turn, error);
+      this.finishTurn(turn, error, "executor");
       return;
     }
     // max_tokens / max_turn_requests 时仍把已生成的回答发出去，比整轮失败更有用
@@ -1036,9 +1121,17 @@ export class AcpResponder implements AgentResponder {
       }
       return;
     }
+    // 切模型可能同时改变档位。先清掉，随后只看 config_option_update 或切换回包。
+    agent.observed?.settings.delete(sessionId);
     try {
       if (known.via === "model") {
-        await this.request(agent, "session/set_model", { sessionId, modelId: model }, true);
+        const result = await this.request(
+          agent,
+          "session/set_model",
+          { sessionId, modelId: model },
+          true,
+        );
+        this.observeSettings(agent, sessionId, result);
       } else {
         const result = await this.request(
           agent,
@@ -1052,9 +1145,11 @@ export class AcpResponder implements AgentResponder {
         );
         // 换了模型，能选的思考强度可能跟着变：按返回的 configOptions 更新
         this.rememberEfforts(agent, sessionId, result);
+        this.observeSettings(agent, sessionId, result);
       }
     } catch (error) {
       if (requested) throw error;
+      this.observe("model", agent, sessionId, error);
       // 只是切回会话原来的模型：切不回去不影响这一轮，记一笔照常跑
       this.log(`[hive] ${this.options.label} 切回模型 ${model} 失败：${(error as Error).message}`);
       return;
@@ -1080,15 +1175,19 @@ export class AcpResponder implements AgentResponder {
       effort = known?.initial;
     }
     if (!known || !effort || known.current === effort || !known.options.includes(effort)) return;
+    const observed = agent.observed?.settings.get(sessionId);
+    if (observed) observed.effort = undefined;
     try {
-      await this.request(
+      const result = await this.request(
         agent,
         "session/set_config_option",
         { sessionId, configId: known.configId, value: effort },
         true,
       );
+      this.observeSettings(agent, sessionId, result);
     } catch (error) {
       // 切不了强度不影响这一轮：记一笔照常跑
+      this.observe("effort", agent, sessionId, error);
       this.log(
         `[hive] ${this.options.label} 切换思考强度 ${effort} 失败：${(error as Error).message}`,
       );
@@ -1123,6 +1222,7 @@ export class AcpResponder implements AgentResponder {
   }
 
   private rememberModels(agent: AgentProcess, sessionId: string, result: any): void {
+    this.observeSettings(agent, sessionId, result);
     this.rememberEfforts(agent, sessionId, result);
     const found = sessionModelChoices(result, this.options.modelIds);
     if (!found) return;
@@ -1163,7 +1263,10 @@ export class AcpResponder implements AgentResponder {
       if (promptMeta && instructions) agent.sessionInstructions.set(sessionId, instructions);
     };
     if (threadId) {
-      if (agent.loadedSessions.has(threadId)) return { sessionId: threadId, fresh: false };
+      if (agent.loadedSessions.has(threadId)) {
+        if (this.active) this.active.preparing = "session/reuse";
+        return { sessionId: threadId, fresh: false };
+      }
       // session/resume 不回放历史，优先使用；否则退回 session/load（回放的 session/update 会被忽略）
       const method = agent.capabilities?.sessionCapabilities?.resume
         ? "session/resume"
@@ -1192,6 +1295,7 @@ export class AcpResponder implements AgentResponder {
           if (!(error instanceof AcpRpcError)) throw error;
           // 这一轮的提示只带了新消息（续接旧会话用的）：新会话看不到房间上下文，交给 Bridge 带完整上下文重来
           if (!fullPrompt) throw new AgentSessionInvalidError(error.message.slice(0, 240));
+          this.observe(method, agent, undefined, error);
           this.log(
             `[hive] ${this.options.label} 旧会话 ${threadId} 已失效（${error.message}），自动创建新会话继续处理。`,
           );
@@ -1276,12 +1380,21 @@ export class AcpResponder implements AgentResponder {
       if (agent.authenticated || !methodId || !auth.hasApiKey || !offersAuth(agent, methodId)) {
         throw new AgentNonRetryableError(`${this.options.label} 还没有登录：${auth.hint}`);
       }
+      this.observe(method, agent, undefined, error);
       this.log(`[hive] ${this.options.label} 未登录账号，改用环境里的 API key 登录（${methodId}）`);
-      await this.request(agent, "authenticate", { methodId }, true);
-      agent.authenticated = true;
-      this.useApiKeyAuth = true;
+      await this.authenticate(agent, methodId);
       return this.request(agent, method, params, true);
     }
+  }
+
+  private async authenticate(agent: AgentProcess, methodId: string) {
+    const result = await this.request(agent, "authenticate", { methodId }, true);
+    agent.authenticated = true;
+    this.useApiKeyAuth = true;
+    if (agent.observed)
+      agent.observed.authenticated =
+        result != null && typeof result === "object" && !Array.isArray(result);
+    this.observe("authenticate", agent);
   }
 
   private ensureAgent(): Promise<AgentProcess> {
@@ -1290,10 +1403,14 @@ export class AcpResponder implements AgentResponder {
 
     const transport = this.createTransport(this.options.command, this.options.args, {
       cwd: this.options.cwd,
+      ...(this.options.diagnostics ? { forwardStderr: false } : {}),
       ...(this.options.env ? { env: this.options.env } : {}),
     });
     const agent: AgentProcess = {
       transport,
+      ...(this.options.diagnostics
+        ? { observed: { authenticated: false, settings: new Map() } }
+        : {}),
       nextId: 1,
       pending: new Map(),
       loadedSessions: new Set(),
@@ -1354,14 +1471,15 @@ export class AcpResponder implements AgentResponder {
         throw error;
       }
       agent.capabilities = result.agentCapabilities ?? {};
+      this.observe("initialize", agent);
       agent.authMethods = Array.isArray(result.authMethods) ? result.authMethods : [];
       agent.steering = result._meta?.steering?.supported === true;
       const methodId = this.options.auth?.apiKeyMethod;
       if (this.useApiKeyAuth && methodId && offersAuth(agent, methodId)) {
         try {
-          await this.request(agent, "authenticate", { methodId }, true);
-          agent.authenticated = true;
+          await this.authenticate(agent, methodId);
         } catch (error) {
+          this.observe("authenticate", agent, undefined, error);
           // 登录不上时照常握手，打开会话时会再按未登录处理
           this.log(`[hive] ${this.options.label} API key 登录失败：${(error as Error).message}`);
         }
@@ -1378,6 +1496,7 @@ export class AcpResponder implements AgentResponder {
     withTimeout: boolean,
     timeoutMs = this.requestTimeoutMs,
   ): Promise<any> {
+    if (this.active?.preparing) this.active.preparing = method;
     if (agent.dead) return Promise.reject(new Error(`${this.options.label} 未运行。`));
     const id = agent.nextId++;
     return new Promise((resolve, reject) => {
@@ -1431,11 +1550,14 @@ export class AcpResponder implements AgentResponder {
         // grok 把原因写成字符串 data（Rate limited：API error (status 429 …)…），别的运行时放在 data.message / details
         const data = message.error.data;
         const detail = typeof data === "string" ? data : (data?.message ?? data?.details);
+        // 非字符串（比如自带 toString 字段的对象）不能安全转成错误说明。
+        const reason =
+          typeof message.error.message === "string" ? message.error.message : "未知错误";
         pending.reject(
           new AcpRpcError(
             `${this.options.label} ${pending.method}`,
             typeof message.error.code === "number" ? message.error.code : undefined,
-            `${String(message.error.message ?? "未知错误")}${typeof detail === "string" && detail ? `：${detail}` : ""}`,
+            `${reason}${typeof detail === "string" && detail ? `：${detail}` : ""}`,
             message.error.data,
           ),
         );
@@ -1536,6 +1658,7 @@ export class AcpResponder implements AgentResponder {
     if (decision === "reject") {
       const what = truncate(toolCall.title ?? toolCall.kind ?? "unknown", 120);
       if (turn && turn.sessionId === sessionId) turn.rejected = { what, by: "access" };
+      this.observe("session/request_permission", agent, sessionId, "permission_denied");
       this.log(
         `[hive] ${this.options.label} 请求的操作超出 --access ${this.options.access ?? "read-only"}，已拒绝：${what}`,
       );

@@ -69,7 +69,9 @@ export class RemoteAgentControl {
     this.pushed = { model: next.model, effort: next.effort };
     if (announce)
       this.options.log?.(
-        `[hive] 网页上的设置：模型 ${next.model ?? "（按启动参数）"}，思考强度 ${next.effort ?? "（按 CLI 配置）"}，下一轮起生效`,
+        this.options.provider === "agy"
+          ? "[hive] agy 的网页设置已更新，下一轮起生效"
+          : `[hive] 网页上的设置：模型 ${next.model ?? "（按启动参数）"}，思考强度 ${next.effort ?? "（按 CLI 配置）"}，下一轮起生效`,
       );
     return changed;
   }

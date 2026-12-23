@@ -184,6 +184,22 @@ describe("automatic delivery and usage confirmation", () => {
   });
 });
 
+it("only accepts numeric MCP tool statistics from the server", () => {
+  expect(AGENT_FEATURES.mcpToolStats).toBe("mcp-tool-stats");
+  const stats = { type: "agent.mcp-tool-stats", count: 0, bytes: 2 };
+  expect(serverEventSchema.parse(stats)).toEqual(stats);
+  expect(clientEventSchema.safeParse(stats).success).toBe(false);
+  for (const change of [
+    { count: -1 },
+    { count: 1.5 },
+    { bytes: "2" },
+    { bytes: 1 },
+    { bytes: Number.MAX_SAFE_INTEGER + 1 },
+    { tools: ["private"] },
+  ])
+    expect(serverEventSchema.safeParse({ ...stats, ...change }).success).toBe(false);
+});
+
 describe("giving one agent a new session", () => {
   const requestId = "00000000-0000-4000-8000-000000000021";
   it("carries the request to the Bridge and its two answers back", () => {
