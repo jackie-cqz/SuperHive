@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { ChatMessage } from "@superhive/protocol";
-import { createHiveMcpServer, type HiveMcpContext } from "./hive-mcp.js";
+import { createHiveMcpServer, observeMcpToolList, type HiveMcpContext } from "./hive-mcp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 const MESSAGE_ID = "00000000-0000-4000-8000-000000000001";
 const TODO_ID = "00000000-0000-4000-8000-000000000009";
@@ -58,6 +59,57 @@ async function connect(overrides: Partial<HiveMcpContext>) {
     };
   return { call, reportError };
 }
+
+describe("Hive MCP 取表诊断", () => {
+  it("混合批次按原始 ID 匹配乱序回包，区分数字、字符串和通知", async () => {
+    const send = vi.fn<Transport["send"]>().mockResolvedValue(undefined);
+    const transport = { send };
+    const report = vi.fn();
+    observeMcpToolList(
+      transport,
+      [
+        { method: "tools/list", id: 0 },
+        { method: "ping", id: "0" },
+        { method: "tools/list" },
+        { method: "tools/list", id: "two" },
+        { method: "tools/list", id: 3 },
+      ],
+      report,
+    );
+    const tools = [{ name: "工具" }];
+    const message = { jsonrpc: "2.0" as const, result: { tools } };
+    await transport.send({ ...message, id: "0" });
+    await transport.send({ ...message, id: "two" });
+    await transport.send({ jsonrpc: "2.0", id: 3, error: { code: -32603, message: "error" } });
+    await transport.send({ ...message, id: 0, result: { tools: [] } });
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(report.mock.calls).toEqual([
+      [1, Buffer.byteLength(JSON.stringify(tools))],
+      [0, 2],
+    ]);
+  });
+
+  it("只计算同一请求发出的 tools 数组，空表不是未知，诊断失败不影响发送", async () => {
+    const send = vi.fn<Transport["send"]>().mockResolvedValue(undefined);
+    const transport = { send };
+    const report = vi.fn(() => {
+      throw new Error("unwritable");
+    });
+    observeMcpToolList(transport, { method: "tools/list", id: 0 }, report);
+    const message = { jsonrpc: "2.0" as const, id: 0, result: { tools: [] } };
+    await transport.send({ ...message, id: 1 });
+    await transport.send({ ...message, result: { tools: "not a list" } });
+    await transport.send({ jsonrpc: "2.0", id: 0, error: { code: -32603, message: "private" } });
+    expect(report).not.toHaveBeenCalled();
+    await expect(transport.send(message)).resolves.toBeUndefined();
+    expect(report.mock.calls).toEqual([[0, 2]]);
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(send.mock.calls.at(-1)?.[0]).toBe(message);
+    send.mockRejectedValueOnce(new Error("offline"));
+    await expect(transport.send(message)).rejects.toThrow("offline");
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Agent 传错参数不记故障单", () => {
   it("补读的 offset 超出正文时把原话告诉 Agent，不当成 Hive 的问题", async () => {

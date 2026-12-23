@@ -40,6 +40,7 @@ import {
 } from "./pi-runtime.js";
 import { createGeminiResponder } from "./gemini-client.js";
 import { createAgyResponder } from "./agy-client.js";
+import { agyProbeFailure } from "./agy-diagnostics.js";
 import { createGrokResponder } from "./grok-client.js";
 import { createDshResponder } from "./dsh-client.js";
 import { createKimiResponder } from "./kimi-client.js";
@@ -522,8 +523,16 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     if (!piEntry()) throw new Error(BEE_MISSING);
     adoptLegacyBeeHome();
   } else if (provider !== "echo") {
-    const probe = commandFor(command, ["--version"]);
-    const check = spawnSync(probe.command, probe.args, { encoding: "utf8", windowsHide: true });
+    let check;
+    try {
+      const probe = commandFor(command, ["--version"]);
+      check = spawnSync(probe.command, probe.args, { encoding: "utf8", windowsHide: true });
+    } catch (error) {
+      if (provider === "agy") throw new Error(agyProbeFailure("version", error));
+      throw error;
+    }
+    if (provider === "agy" && (check.error || check.status !== 0))
+      throw new Error(agyProbeFailure("version", check.error));
     if (check.error && (check.error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(
         `找不到 ${providerLabels[provider]} 命令 “${command}”。请先安装 CLI 并完成登录或配置。`,

@@ -37,6 +37,63 @@ describe("RoomClient", () => {
     vi.unstubAllGlobals();
   });
 
+  it("only passes validated counts from a joined connection to MCP diagnostics", async () => {
+    server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await waitFor<void>((resolve) => server!.on("listening", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const stats = { type: "agent.mcp-tool-stats", count: 27, bytes: 32000 };
+    server.on("connection", (peer) => {
+      peer.once("message", () => {
+        for (const data of [
+          stats,
+          {
+            type: "room.snapshot",
+            self: { id: "self" },
+            messages: [],
+            participants: [],
+            latestSeq: 0,
+          },
+          { ...stats, count: "private" },
+          { ...stats, count: -1 },
+          { ...stats, bytes: { value: "private" } },
+          { ...stats, bytes: 5.2 },
+          { ...stats, bytes: Number.MAX_SAFE_INTEGER + 1 },
+          { ...stats, extra: "private" },
+          { ...stats, bytes: 2, count: 0 },
+        ])
+          peer.send(JSON.stringify(data));
+      });
+    });
+    const seen: number[][] = [];
+    const done = waitFor<void>((resolve) => {
+      client = new RoomClient(
+        {
+          serverUrl: `http://127.0.0.1:${port}`,
+          roomId: "general",
+          username: "a",
+          token: "t",
+          provider: "agy",
+          features: ["mcp-tool-stats"],
+        },
+        {
+          onSnapshot: () => undefined,
+          onMention: () => undefined,
+          onError: () => undefined,
+          onMcpToolStats: (count, bytes) => {
+            seen.push([count, bytes]);
+            if (count === 0) resolve();
+          },
+        },
+      );
+      client.start();
+    });
+    await done;
+    expect(seen).toEqual([
+      [27, 32000],
+      [0, 2],
+    ]);
+  });
+
   it("reads a receipt result at its exact sequence without truncating the content", async () => {
     const message = {
       id: "00000000-0000-4000-8000-000000000001",

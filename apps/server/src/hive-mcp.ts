@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   LIMITS,
   MAIL_ADDRESS,
@@ -366,6 +367,35 @@ function baseToolError(error: unknown) {
         text: error instanceof Error ? error.message : String(error),
       },
     ],
+  };
+}
+
+/** /mcp 每次 POST 都有独立的 transport。只旁观 SDK 发出的本次工具清单，不再发一次请求或访问内部注册表。 */
+export function observeMcpToolList(
+  transport: Pick<Transport, "send">,
+  body: unknown,
+  report: (count: number, bytes: number) => void,
+) {
+  // 旧版 MCP 允许一个 POST 混发多项。SDK 逐条回包，顺序不一定与请求一致。
+  const listIds = new Set<string | number>();
+  for (const request of Array.isArray(body) ? body : [body]) {
+    if (
+      request?.method === "tools/list" &&
+      (typeof request.id === "string" || typeof request.id === "number")
+    )
+      listIds.add(request.id);
+  }
+  if (!listIds.size) return;
+  const send = transport.send.bind(transport);
+  transport.send = async (message, options) => {
+    await send(message, options);
+    if (!("result" in message) || !listIds.has(message.id)) return;
+    try {
+      const tools = message.result.tools;
+      if (Array.isArray(tools)) report(tools.length, Buffer.byteLength(JSON.stringify(tools)));
+    } catch {
+      // 统计或通知失败不能让已经发出的 MCP 响应变成失败。
+    }
   };
 }
 

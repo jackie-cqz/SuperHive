@@ -147,6 +147,7 @@ import {
 } from "./database.js";
 import {
   createHiveMcpServer,
+  observeMcpToolList,
   type AttachmentReadResult,
   type InboxDigest,
   type IncidentToolReport,
@@ -10985,6 +10986,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           }),
     });
     const transport = new StreamableHTTPServerTransport();
+    if (participant.provider === "agy") {
+      const peer = onlineAgent(participant.roomId, participant.username);
+      if (peer?.features?.includes(AGENT_FEATURES.mcpToolStats)) {
+        observeMcpToolList(transport, request.body, (count, bytes) => {
+          // 只回本次已认证的连接。同名替换、跨房间或重连时都不转交给新连接。
+          const principal = requestPrincipal(request);
+          if (
+            principal &&
+            peer.principal &&
+            uploaderOf(principal) === uploaderOf(peer.principal) &&
+            peer === onlineAgent(participant.roomId, participant.username) &&
+            peer.participant?.id === participant.id
+          )
+            send(peer.socket, { type: "agent.mcp-tool-stats", count, bytes });
+        });
+      }
+    }
     try {
       await mcpServer.connect(transport as unknown as Transport);
       reply.hijack();

@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { claudeConfiguredModel, listModels, removeDshProbeSession } from "./models-command.js";
+import {
+  claudeConfiguredModel,
+  listModels,
+  removeDshProbeSession,
+  type AcpModelLister,
+} from "./models-command.js";
 
 describe("listModels", () => {
   it("reads Codex models from app-server model/list, skipping hidden ones", async () => {
@@ -103,7 +108,7 @@ describe("listModels", () => {
   });
 
   it("reads gemini and agy models from an ACP session", async () => {
-    const listAcp = vi.fn(async (provider: "gemini" | "agy") =>
+    const listAcp = vi.fn<AcpModelLister>(async (provider) =>
       provider === "gemini"
         ? {
             sessionId: "s",
@@ -156,6 +161,14 @@ describe("listModels", () => {
       models: [],
       error: "Authentication required",
     });
+  });
+
+  it("only hides raw probe errors for agy", async () => {
+    const listAcp = vi.fn<AcpModelLister>().mockRejectedValue(new Error("private-model HTTP 418"));
+    expect((await listModels({ provider: "agy", listAcp })).error).toBe("agy 无法读取模型列表。");
+    expect((await listModels({ provider: "gemini", listAcp })).error).toBe(
+      "private-model HTTP 418",
+    );
   });
 
   it("reads dsh's grouped models as provider/model with the current model's efforts", async () => {

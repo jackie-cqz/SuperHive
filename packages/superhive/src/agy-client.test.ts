@@ -108,6 +108,7 @@ function setupAgy(
       command: "agy",
       cwd: "/workspace",
       hive,
+      log: vi.fn(),
       access: options.access ?? "read-only",
       ...(options.model ? { model: options.model } : {}),
     },
@@ -178,7 +179,8 @@ describe("agy ACP profile", () => {
     const { responder } = setupAgy(true, { replyText: `\n${warning}\n` });
     await expect(responder.reply({ instructions: "rules", prompt: "hi" })).rejects.toMatchObject({
       name: "AgentUpstreamError",
-      reason: warning,
+      // 原样返回会把上游报错里的参数值带到 Bridge 的日志和续接提示。
+      reason: "agy 对话超出上下文长度",
       kind: "context_overflow",
       threadId: "ses-agy",
     });

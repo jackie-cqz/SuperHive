@@ -41,6 +41,7 @@ export type AgentQuotaResultEvent = {
 };
 export const QUOTA_REFRESH_FEATURE = "quota-refresh";
 export const QUOTA_POOLS_FEATURE = "quota-pools";
+export const MCP_TOOL_STATS_FEATURE = "mcp-tool-stats";
 
 /** 与协议 LIMITS.maxAgentIdentityLength 一致，接入向导生成的房间身份上限。 */
 export const MAX_AGENT_IDENTITY_LENGTH = 200;
@@ -417,6 +418,7 @@ export type ServerEvent =
   | { type: "git.publish"; requestId: string; messageId: string; project: string; taskId: string }
   | { type: "agent.quota.refresh"; requestId: string }
   | { type: "agent.quota.accepted"; requestId: string }
+  | { type: "agent.mcp-tool-stats"; count: number; bytes: number }
   | { type: "invocation.updated"; invocation: Invocation }
   | { type: "invocation.usage-recorded"; usageId: string }
   | { type: "invocation.report-ack"; messageId: string; attempt: number }

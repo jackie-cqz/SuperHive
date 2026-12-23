@@ -577,6 +577,49 @@ describe("AgentBridge", () => {
     },
   );
 
+  it.each(["agy", "gemini"])("%s 只为 agy 启用取表统计，统计不进房间或任务", async (provider) => {
+    bridgeProvider = provider;
+    await startBridge(baseState());
+    expect(roomOptions?.features?.includes("mcp-tool-stats")).toBe(provider === "agy");
+    bridgeLogs.length = 0;
+    room.handlers.onMcpToolStats?.(27, 32000);
+    expect(bridgeLogs).toEqual(
+      provider === "agy" ? ["[hive] agy stage=tools/list hiveTools=27 hiveToolBytes=32000"] : [],
+    );
+    expect([room.sent, room.reports, room.traces, room.hiveTools]).toEqual([[], [], [], []]);
+  });
+
+  it("agy 自定义选项和权限标题仍交给运行时和审批人，但不复制到日志", async () => {
+    bridgeProvider = "agy";
+    remote = new RemoteAgentControl({ provider: "agy", log: (line) => bridgeLogs.push(line) });
+    await startBridge(baseState());
+    bridgeLogs.length = 0;
+    const settings = { model: "private-model", effort: "private-effort" };
+    room.handlers.onSettings!(settings);
+    const mention = chat();
+    room.messages.push(mention);
+    room.handlers.onMention(mention, mention.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    const input = responder.calls[0]!;
+    expect(input).toMatchObject(settings);
+    input.onEffortIgnored!(settings.effort, ["private-choice"]);
+    const request = { tool: "edit", summary: "private-argument" };
+    const decision = input.requestApproval!(request);
+    await waitUntil(() => room.approvalRequests.length === 1);
+    expect(room.approvalRequests[0]).toMatchObject(request);
+    room.handlers.onApprovalDecision?.(
+      room.approvalRequests[0]!.requestId,
+      false,
+      "private-reason",
+    );
+    await expect(decision).resolves.toBe(false);
+    room.approvalsSupported = false;
+    await expect(input.requestApproval!(request)).resolves.toBe(false);
+    responder.finish();
+    await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    expect(bridgeLogs.join("\n")).not.toContain("private-");
+  });
+
   it("运行时报 Hive 工具连不上时转告房间（去掉本机用户目录），连上后也转告", async () => {
     bridge = new AgentBridge(
       { ...identity, persona: "p", provider: "claude", token: "t", tuning: { batchWindowMs: 20 } },

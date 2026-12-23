@@ -559,6 +559,7 @@ export const AGENT_FEATURES = {
   newSession: "new-session",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
+  mcpToolStats: "mcp-tool-stats",
 } as const;
 
 /**
@@ -1972,6 +1973,14 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   agentSettingsEventSchema,
   agentModelsRequestEventSchema,
   agentNewSessionRequestEventSchema,
+  // 只发回声明了此能力的原 Bridge。一次 Hive MCP tools/list 回包中的工具数和定义数组的 UTF-8 字节数。
+  z
+    .object({
+      type: z.literal("agent.mcp-tool-stats"),
+      count: z.number().int().nonnegative().safe(),
+      bytes: z.number().int().min(2).safe(),
+    })
+    .strict(),
   z.object({
     type: z.literal("git.publish"),
     requestId: z.string().uuid(),

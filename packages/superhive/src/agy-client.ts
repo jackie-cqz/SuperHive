@@ -9,6 +9,7 @@ import { geminiHomeEnv, hasGeminiApiKey } from "./gemini-client.js";
 import type { HiveMcpConnection } from "./hive-mcp-config.js";
 import { AgentUpstreamError, type AgentAccessMode } from "./responder.js";
 import { noSelfUpdateEnv } from "./cli-self-update.js";
+import { agyDiagnostics } from "./agy-diagnostics.js";
 
 /**
  * agy（Antigravity CLI）的权限：默认模式下读文件、写文件、跑命令、调 MCP 工具都发 session/request_permission，
@@ -136,7 +137,7 @@ export function createAgyResponder(
       ...(options.model ? { defaultModel: options.model } : {}),
       systemPromptMeta: agySystemPromptMeta,
       sessionMeta: agyEagerHiveMcpMeta(),
-      ...(options.log ? { log: options.log } : {}),
+      diagnostics: agyDiagnostics(AGY_AUTH_HINT, options.log),
     },
     dependencies,
   );
