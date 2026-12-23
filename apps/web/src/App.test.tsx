@@ -2460,8 +2460,100 @@ describe("App mention autocomplete", () => {
       )!;
     const composer = () => screen.getByLabelText<HTMLTextAreaElement>("消息");
     const draft = (value: string) => fireEvent.change(composer(), { target: { value } });
-    return { socket, b, row, composer, draft, list, message };
+    return { socket, a, b, sessions, row, composer, draft, list, message };
   }
+
+  it("从贴底的主对话切到子会话再定位原文，恢复位置的滚动事件不能打断定位", async () => {
+    let resizeList!: () => void;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private notify: ResizeObserverCallback) {}
+        observe(target: Element) {
+          if (target.matches(".message-list")) resizeList = () => this.notify([], this);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const { row, list, message } = await renderRoomSessions(false);
+    const host = list().host as HTMLElement;
+    let height = 1036;
+    Object.defineProperties(host, {
+      clientHeight: { value: 550 },
+      scrollHeight: { get: () => height },
+    });
+    host.scrollTop = 486;
+    act(resizeList);
+    const source = message(1, "原始需求");
+    fireEvent.click(row("设计稿"));
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ messages: [source], latestSeq: 1 }));
+    fireEvent.click(screen.getByRole("button", { name: "原消息 #1" }));
+    await waitFor(() =>
+      expect(list().querySelector(".highlighted")?.textContent).toContain(source.content),
+    );
+    const scrolled = vi.mocked(Element.prototype.scrollIntoView);
+    expect(scrolled.mock.contexts.at(-1)).toBe(list().querySelector(".highlighted"));
+    expect(scrolled).toHaveBeenLastCalledWith({
+      block: "center",
+      behavior: "smooth",
+    });
+
+    // 先恢复 486px，渲染窗口扩展后距底部 35px。平滑滚动尚未跑出第一帧。
+    height += 35;
+    vi.mocked(host.scrollTo).mockClear();
+    fireEvent.scroll(host);
+    act(resizeList);
+    expect(host.scrollTo).not.toHaveBeenCalled();
+    // 用户真正滚回底部后仍能跟随新消息。
+    host.scrollTop = 521;
+    fireEvent.scroll(host);
+    height += 35;
+    act(resizeList);
+    expect(host.scrollTo).toHaveBeenCalledWith({ top: height, behavior: "instant" });
+  });
+
+  it.each(["通知先到", "响应先到"])(
+    "从底部恢复当前会话后，焦点回到会话标题且保留草稿（%s）",
+    async (order) => {
+      const { socket, a, sessions, row, composer, draft } = await renderRoomSessions(true);
+      const notify = (archived: boolean) =>
+        act(() =>
+          socket.serverEvent({
+            type: "rooms.changed",
+            room: {
+              ...roomSummary("general"),
+              latestSeq: 3,
+              sessions: sessions.map((item) => (item.id === a ? { ...item, archived } : item)),
+            },
+          }),
+        );
+      fireEvent.click(row("设计稿"));
+      draft("核对草稿");
+      notify(true);
+      const bottom = screen.getByRole("button", { name: "会话已归档，打开列表恢复" });
+      fireEvent.click(bottom);
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      expect(document.activeElement).toBe(bottom);
+      fireEvent.click(bottom);
+      let finish!: (response: Response) => void;
+      vi.mocked(fetch).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "恢复" }));
+      if (order === "通知先到") notify(false);
+      await act(async () => finish(jsonResponse({ id: a, sessions })));
+      if (order === "响应先到") notify(false);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(bottom.isConnected).toBe(false);
+      expect(composer().value).toBe("核对草稿");
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "切换会话，当前为 设计稿" }),
+      );
+    },
+  );
 
   it("切到另一会话后，迟到的原消息不能夺走输入焦点或把回车发到主对话", async () => {
     const { socket, b, row, composer, draft, message } = await renderRoomSessions(false);

@@ -178,7 +178,7 @@ import { isAutoLead, leadChoiceOf, leadPatchOf } from "./lead-agent";
 import { SettingsDialog } from "./settings-dialog";
 import { RuntimeHubDialog } from "./runtime-hub";
 import { AgentSetupDialog } from "./agent-setup-dialog";
-import { returnFocus } from "./focus-return";
+import { returnFocus, useReturnFocusOnClose } from "./focus-return";
 import { RoomSidebar, type RoomGroupMenuTarget } from "./room-sidebar";
 import { useRoomData } from "./use-room-data";
 import { useRoomList } from "./use-room-list";
@@ -336,6 +336,11 @@ export function App({
   const readState = useReadState({ base, authToken, meta });
   const [sessionId, setSessionId] = useState<string>();
   const [sessionPanel, setSessionPanel] = useState<SessionPanel>();
+  const rememberSessionTitle = useReturnFocusOnClose(!!sessionPanel, (roomId) =>
+    roomId === currentRoomId
+      ? document.querySelector<HTMLButtonElement>("#main-content .session-trigger")
+      : null,
+  );
   const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>({});
   const [sessionPins, setSessionPins] = useState<Set<string>>(() => {
     try {
@@ -1092,8 +1097,11 @@ export function App({
     sessionNav: {
       id: sessionId,
       select: setSessionId,
-      browse: (trigger, archived = false) =>
-        setSessionPanel({ roomId: currentRoomId, trigger, archived }),
+      browse: (trigger, archived = false) => {
+        // 恢复当前会话会卸载底部入口。关窗后若焦点丢失，退回同房间的会话标题。
+        if (archived) rememberSessionTitle(currentRoomId);
+        setSessionPanel({ roomId: currentRoomId, trigger, archived });
+      },
       create: (source) => setSessionPanel({ roomId: currentRoomId, create: true, source }),
     },
     source: localSource,

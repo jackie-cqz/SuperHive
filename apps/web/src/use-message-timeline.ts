@@ -147,7 +147,7 @@ export function useMessageJump({
   /** 按保留设置删到了哪条（见 useRoomData） */
   prunedThrough?: number | undefined;
 }) {
-  const { messageListRef, bottomAnimationRef, detachAnimationCancelRef, nearBottomRef } = scroll;
+  const { messageListRef, bottomAnimationRef, detachAnimationCancelRef, releaseBottomPin } = scroll;
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const [pendingJump, setPendingJump] = useState<JumpTarget>();
   const [decisionId, setDecisionId] = useState<string>();
@@ -365,10 +365,9 @@ export function useMessageJump({
     const target = root?.querySelector<HTMLElement>(`[data-message-id="${pendingJump.id}"]`);
     if (!target) return;
     setPendingJump(undefined);
-    cancelAnimationFrame(bottomAnimationRef.current);
-    bottomAnimationRef.current = 0;
-    detachAnimationCancelRef.current?.();
-    nearBottomRef.current = false;
+    // 切回会话时，恢复旧位置的 scroll 事件可能晚于这里。平滑定位期间即使
+    // 仍在底部附近，也要等真正滚回底部才恢复跟随，否则内容变高会打断定位。
+    releaseBottomPin();
     if (pendingJump.options?.focus && !focusMoved.current) focusMessage(target);
     const reduce =
       document.documentElement.dataset.reduceMotion === "true" ||
@@ -379,7 +378,7 @@ export function useMessageJump({
     });
     setDecisionId(pendingJump.options?.decisionId);
     setHighlightedMessageId(pendingJump.id);
-  }, [pendingJump, timeline]);
+  }, [pendingJump, timeline, releaseBottomPin]);
 
   useEffect(() => {
     if (!highlightedMessageId) return;
