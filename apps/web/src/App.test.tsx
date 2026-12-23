@@ -1644,6 +1644,65 @@ describe("App mention autocomplete", () => {
     expect(screen.getByRole("button", { name: "收起输入框" }).textContent).toContain("收起");
   });
 
+  it("已发送的正文按成员名显示头像，切换头像和复制时保留提及原文", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("superhive.username", "Alice");
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    act(() => socket.open());
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const helper = {
+      ...participant("00000000-0000-4000-8000-000000000002", "helper", "agent"),
+      provider: "codex",
+    };
+    const other = participant("00000000-0000-4000-8000-000000000003", "小王", "agent");
+    const content = "请@Helper @小王 和 @alice 看看，@gone 已离开";
+    const message: ChatMessage = {
+      id: "00000000-0000-4000-8000-000000000011",
+      roomId: "general",
+      seq: 1,
+      senderId: self.id,
+      senderName: self.username,
+      senderType: self.type,
+      content,
+      mentions: ["Helper", "小王", "alice", "gone"],
+      traceId: "00000000-0000-4000-8000-000000000012",
+      hopCount: 0,
+      createdAt: new Date().toISOString(),
+    };
+    act(() =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self, helper, other],
+        messages: [message],
+        latestSeq: 1,
+      }),
+    );
+    const root = document.querySelector(".message-list")!.shadowRoot!;
+    const marks = () => [...root.querySelectorAll(".message-body .message-mention")];
+    await waitFor(() => expect(marks()).toHaveLength(4));
+    const [agent, fallback, human, gone] = marks();
+    expect(agent.querySelector('[data-logo="codex"]')).toBeTruthy();
+    expect(fallback.querySelector('[data-avatar-label="AI"]')).toBeTruthy();
+    expect(human.querySelector('[data-avatar-label="A"]')).toBeTruthy();
+    expect(gone.querySelector(".mention-avatar")).toBeNull();
+    expect(
+      root.querySelectorAll('.message-mention [aria-hidden="true"].mention-avatar'),
+    ).toHaveLength(3);
+    expect(root.querySelector(".message-body")?.textContent).toBe(content);
+    act(() =>
+      socket.serverEvent({
+        type: "presence.changed",
+        participant: { ...helper, avatar: "bee", status: "offline" },
+      }),
+    );
+    expect(marks()[0].querySelector('[data-logo="bee"]')).toBeTruthy();
+    await user.click(root.querySelector(".message-copy-action")!);
+    expect(await navigator.clipboard.readText()).toBe(content);
+  });
+
   it("keeps the mention option chosen with the keyboard in view", async () => {
     localStorage.setItem("superhive.username", "Alice");
     render(<App />);
