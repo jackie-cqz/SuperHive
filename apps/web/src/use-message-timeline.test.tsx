@@ -309,6 +309,33 @@ describe("attention message navigation", () => {
     expect(disconnect).toHaveBeenCalled();
   });
 
+  it("原文居中会被顶部提醒遮住时贴下沿，提醒在成员栏时仍居中", () => {
+    const { container } = render(
+      <div className="workspace">
+        <Harness snapshot={[trigger]} />
+        <div className="corner-dock-anchor">
+          <div className="attention-toasts" />
+        </div>
+      </div>,
+    );
+    const message = screen.getByText(trigger.content);
+    const list = message.parentElement!;
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, 67);
+    message.getBoundingClientRect = () => new DOMRect(4, 91, 712, 55);
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.getBoundingClientRect = () => new DOMRect(52, 119, 650, 25);
+    message.append(body);
+    let left = 252;
+    container.querySelector(".attention-toasts")!.getBoundingClientRect = () =>
+      new DOMRect(left, 85, 456, 36);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "end", behavior: "smooth" });
+    left = 730;
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "smooth" });
+  });
+
   it("keeps options centered through delayed layout and stops tracking on user input", async () => {
     let resize!: ResizeObserverCallback;
     const disconnect = vi.fn();

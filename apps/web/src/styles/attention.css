@@ -317,7 +317,7 @@
 
 /* 浮在消息区时只占一排，保留横滑和键盘逐条查看。 */
 @container toast-space (height > 0px) {
-  /* 只有标题和房间名并排时才用满浮层宽度，其他卡片保持原宽。 */
+  /* 默认保持卡片原宽，避免向左挡住消息的作者和时间。 */
   .corner-dock > * {
     align-self: flex-end;
     width: min(360px, 100%);
@@ -368,11 +368,10 @@
   }
 }
 
-/* 横屏展开长草稿后可能只剩一行字的高度。房间名和标题并排，按钮的中心仍能点。 */
-@container toast-space (height < 62px) {
+/* 提醒换行后可能占去 82px。放不下它和一行正文时，房间名与标题改为并排。 */
+@container toast-space (height < 112px) {
   .attention-toasts:has(.attention-toast-list) {
-    width: 100%;
-    height: min(100cqh, 40px);
+    height: 36px;
     padding-block: 0;
   }
 
@@ -412,7 +411,15 @@
   }
 }
 
-@container toast-space (height < 62px) and (width < 400px) {
+/* 展开长草稿后连一行正文也放不下，仍让提醒用满浮层宽度。 */
+@container toast-space (height < 62px) {
+  .attention-toasts:has(.attention-toast-list) {
+    width: 100%;
+    height: min(100cqh, 40px);
+  }
+}
+
+@container toast-space (height < 112px) and (width < 400px) {
   .attention-toast-list .attention-toast-icon {
     display: none;
   }

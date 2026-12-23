@@ -56,6 +56,37 @@ function jumpAnchor(target: HTMLElement, decisionId?: string) {
     : target.querySelector<HTMLElement>(".question-options");
 }
 
+/** 矮窗口的悬浮提醒可能挡住已经在列表内的正文。只在居中会遮字时改贴下沿。 */
+function revealMessage(
+  list: HTMLElement,
+  target: HTMLElement,
+  behavior: ScrollBehavior,
+  recheck = false,
+) {
+  const viewport = list.getBoundingClientRect();
+  const message = target.getBoundingClientRect();
+  const body = target.querySelector(".message-body")?.getBoundingClientRect() ?? message;
+  const alerts = list.closest(".workspace")?.querySelector(".corner-dock-anchor .attention-toasts");
+  const row = alerts?.getBoundingClientRect();
+  const top =
+    row && row.left < body.right && row.right > body.left && row.top <= viewport.top + 1
+      ? Math.max(viewport.top, row.bottom)
+      : viewport.top;
+  if (
+    recheck &&
+    message.top >= viewport.top &&
+    message.bottom <= viewport.bottom &&
+    body.top >= top
+  )
+    return;
+
+  const centeredTop =
+    viewport.top + (viewport.height - message.height) / 2 + (body.top - message.top);
+  const fitsBelow = message.bottom - body.top <= viewport.bottom - top;
+  const block = top > viewport.top && centeredTop < top && fitsBelow ? "end" : "center";
+  target.scrollIntoView({ block, behavior });
+}
+
 /** 消息列表的渲染窗口：只挂载当前话题里最近的一段，更早的按需展开 */
 export function useMessageWindow({ messages }: { messages: ChatMessage[] }) {
   // 渲染窗口：只挂载最近的一段消息，重房间切换时的同步提交成本与内存尖峰被限定为常量；
@@ -363,7 +394,7 @@ export function useMessageJump({
     const list = messageListRef.current;
     const root = list?.shadowRoot ?? list;
     const target = root?.querySelector<HTMLElement>(`[data-message-id="${pendingJump.id}"]`);
-    if (!target) return;
+    if (!list || !target) return;
     setPendingJump(undefined);
     // 切回会话时，恢复旧位置的 scroll 事件可能晚于这里。平滑定位期间即使
     // 仍在底部附近，也要等真正滚回底部才恢复跟随，否则内容变高会打断定位。
@@ -372,10 +403,10 @@ export function useMessageJump({
     const reduce =
       document.documentElement.dataset.reduceMotion === "true" ||
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    (jumpAnchor(target, pendingJump.options?.decisionId) ?? target).scrollIntoView({
-      block: "center",
-      behavior: reduce ? "auto" : "smooth",
-    });
+    const anchor = jumpAnchor(target, pendingJump.options?.decisionId);
+    const behavior = reduce ? "auto" : "smooth";
+    if (anchor) anchor.scrollIntoView({ block: "center", behavior });
+    else revealMessage(list, target, behavior);
     setDecisionId(pendingJump.options?.decisionId);
     setHighlightedMessageId(pendingJump.id);
   }, [pendingJump, timeline, releaseBottomPin]);
@@ -388,12 +419,8 @@ export function useMessageJump({
     const anchor = target && jumpAnchor(target, decisionId);
     const align = () => {
       if (!target || !list || !root?.contains(target)) return;
-      if (!anchor) {
-        const viewport = list.getBoundingClientRect();
-        const message = target.getBoundingClientRect();
-        if (message.top >= viewport.top && message.bottom <= viewport.bottom) return;
-      }
-      (anchor ?? target).scrollIntoView({ block: "center", behavior: "auto" });
+      if (anchor) anchor.scrollIntoView({ block: "center", behavior: "auto" });
+      else revealMessage(list, target, "auto", true);
     };
     let observer: ResizeObserver | undefined;
     let frame = 0;
