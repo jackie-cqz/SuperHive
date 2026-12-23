@@ -249,6 +249,7 @@ export function useAttention({
   username,
   isOwner,
   currentRoomId,
+  currentSessionId,
   activeInvocations,
   messages = [],
   preferences,
@@ -262,11 +263,12 @@ export function useAttention({
   username: string;
   isOwner: boolean;
   currentRoomId: string;
+  currentSessionId?: string | undefined;
   /** 进行中和需要处理的调用（跨房间） */
   activeInvocations: ReadonlyMap<string, Invocation>;
   messages?: readonly ChatMessage[];
   preferences: AttentionPreferences;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (item: AttentionTarget) => void;
   /** 看过的完成类提醒（alertKey）：已读状态里的，含别的设备上看过的 */
   seen?: ReadonlySet<string>;
@@ -289,6 +291,7 @@ export function useAttention({
     username,
     isOwner,
     currentRoomId,
+    currentSessionId,
     preferences,
     roomName,
     onOpen,
@@ -303,6 +306,7 @@ export function useAttention({
     username,
     isOwner,
     currentRoomId,
+    currentSessionId,
     preferences,
     roomName,
     onOpen,
@@ -571,11 +575,14 @@ export function useAttention({
       const looking = pageLooking();
       // 正看着这个房间：完成、失败在状态行上就能看到，不再另外打扰；
       // 停下来等人的照样提醒（提问卡片可能在上面，人没看到），但不响，提示音照旧只在别的房间时响
-      const here = looking && invocation.roomId === currentRoomId;
+      const here =
+        looking &&
+        invocation.roomId === currentRoomId &&
+        invocation.sessionId === latest.current.currentSessionId;
       if (here && !waiting) return;
       if (preferences.sound && !here) playAttentionTone(kind);
       const title = attentionTitle(kind, invocation);
-      const body = attentionBody(invocation, roomName(invocation.roomId));
+      const body = attentionBody(invocation, roomName(invocation.roomId, invocation.sessionId));
       // 开在客户端「别人的服务器」里：页面自己弹不了（局域网 http），请客户端替它弹，标题前客户端加服务器名；
       // 人正看着那个房间时客户端不弹。点了通知客户端自己打开这个房间
       if (!looking && preferences.delivery === "system" && desktopToastAvailable()) {
@@ -709,7 +716,12 @@ export function useAttention({
       if (!waitsForHuman(kind) && latest.current.seen?.has(alertKey(kind, invocation))) return;
       if (kind === "unseen" && clearedBefore(invocation, latest.current.clearedAt)) return;
       if (kind === "unseen") {
-        if (pageLooking() && invocation.roomId === currentRoomId) return;
+        if (
+          pageLooking() &&
+          invocation.roomId === currentRoomId &&
+          invocation.sessionId === latest.current.currentSessionId
+        )
+          return;
         setUnseen((current) => {
           const next = new Map(current);
           next.set(invocation.id, invocation);
@@ -766,7 +778,12 @@ export function useAttention({
   const seenTargets = useMemo(() => {
     const targets = new Map<string, SeenTarget>();
     const add = (kind: AttentionKind, invocation: Invocation) => {
-      if (invocation.roomId !== currentRoomId || waitsForHuman(kind)) return;
+      if (
+        invocation.roomId !== currentRoomId ||
+        invocation.sessionId !== currentSessionId ||
+        waitsForHuman(kind)
+      )
+        return;
       const key = alertKey(kind, invocation);
       targets.set(key, {
         key,
@@ -777,7 +794,7 @@ export function useAttention({
     for (const toast of toasts) add(toast.kind, toast.invocation);
     for (const invocation of unseen.values()) add("unseen", invocation);
     return [...targets.values()];
-  }, [toasts, unseen, currentRoomId]);
+  }, [toasts, unseen, currentRoomId, currentSessionId]);
 
   return {
     items,
@@ -824,7 +841,7 @@ export function AttentionToasts({
   onDismissAll,
 }: {
   toasts: readonly AttentionToast[];
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
   onDismissAll: () => void;
@@ -869,7 +886,7 @@ function AttentionToastItem({
   onDismiss,
 }: {
   toast: AttentionToast;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onDismiss: (id: string) => void;
 }) {
@@ -891,7 +908,12 @@ function AttentionToastItem({
                 attentionTitle(toast.kind, toast.invocation)
               )}
             </strong>
-            <span>{attentionBody(toast.invocation, roomName(toast.invocation.roomId))}</span>
+            <span>
+              {attentionBody(
+                toast.invocation,
+                roomName(toast.invocation.roomId, toast.invocation.sessionId),
+              )}
+            </span>
           </span>
         </Pressable>
       </Tooltip>
@@ -934,7 +956,7 @@ export function AttentionRoomGroup({
   items: readonly AttentionItem[];
   incidents?: readonly IncidentAttentionItem[];
   filter?: AttentionGroupFilter | undefined;
-  roomName: (roomId: string) => string;
+  roomName: (roomId: string, sessionId?: string) => string;
   onOpen: (invocation: Invocation) => void;
   onOpenIncident?: (item: IncidentAttentionItem) => void;
 }) {
@@ -959,7 +981,7 @@ export function AttentionRoomGroup({
               >
                 <span className="attention-kind">{attentionLabels[item.kind]}</span>
                 <span className="attention-row-text">
-                  {item.invocation.agentName} · # {roomName(item.roomId)}
+                  {item.invocation.agentName} · # {roomName(item.roomId, item.invocation.sessionId)}
                 </span>
               </Pressable>
             </Tooltip>

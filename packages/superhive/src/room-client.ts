@@ -9,6 +9,7 @@ import type {
   AgentQuotaEvent,
   AgentQuotaResultEvent,
   AgentReplyEvent,
+  AgentTypingEvent,
   ApprovalRequestEvent,
   ChatMessage,
   Invocation,
@@ -209,7 +210,7 @@ export class RoomClient {
   /** 这个房间当前的 Provider 会话：重连后再报一次 */
   private session?: { sessionId: string; cwd: string };
   /** 正在干活：重连后服务端会把状态重置成在线，要再报一次，否则成员列表显示空闲、对话流里却还在执行 */
-  private typing = false;
+  private typing: AgentTypingEvent = { type: "agent.typing", active: false };
   /** 房主暂停了这个访客 Agent：重连拉长间隔，直到重新加入成功 */
   private paused = false;
 
@@ -236,9 +237,9 @@ export class RoomClient {
     this.pending.clear();
   }
 
-  setTyping(active: boolean): void {
-    this.typing = active;
-    this.sendRaw({ type: "agent.typing", active });
+  setTyping(active: boolean, turn?: AgentTypingEvent["turn"]): void {
+    this.typing = { type: "agent.typing", active, ...(turn ? { turn } : {}) };
+    this.sendRaw(this.typing);
   }
 
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
@@ -395,12 +396,17 @@ export class RoomClient {
     return response.text();
   }
 
-  async fetchMessageAt(seq: number, id: string): Promise<ChatMessage | undefined> {
+  async fetchMessageAt(
+    seq: number,
+    id: string,
+    sessionId?: string,
+  ): Promise<ChatMessage | undefined> {
     const url = new URL(
       `/api/rooms/${encodeURIComponent(this.options.roomId)}/messages`,
       this.options.serverUrl,
     );
     url.searchParams.set("afterSeq", String(seq - 1));
+    if (sessionId) url.searchParams.set("sessionId", sessionId);
     url.searchParams.set("limit", "1");
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${this.options.token}` },
@@ -408,7 +414,9 @@ export class RoomClient {
     });
     if (!response.ok) throw new Error(`无法读取子任务结果 (${response.status})`);
     const payload = (await response.json()) as MessagesResponse;
-    return payload.messages.find((message) => message.id === id && message.seq === seq);
+    return payload.messages.find(
+      (message) => message.id === id && message.seq === seq && message.sessionId === sessionId,
+    );
   }
 
   /** 按 ID 读一条消息（不知道序号时用，例如手打回复的提问）；不在本房间或读不到时返回 undefined */
@@ -429,7 +437,8 @@ export class RoomClient {
     return payload.messages.find((message) => message.id === id);
   }
 
-  async fetchMessages(afterSeq: number): Promise<{ messages: ChatMessage[]; latestSeq: number }> {
+  async fetchMessages(afterSeq: number, sessionId = "all"): Promise<MessagesResponse> {
+    let sessionSource: ChatMessage | undefined;
     const all: ChatMessage[] = [];
     let cursor = afterSeq;
     let latestSeq = afterSeq;
@@ -439,6 +448,7 @@ export class RoomClient {
         this.options.serverUrl,
       );
       url.searchParams.set("afterSeq", String(cursor));
+      url.searchParams.set("sessionId", sessionId);
       url.searchParams.set("limit", "500");
       // 每一页各自计时：卡住的那一页按时限放弃，已经拉到的页不白等
       const response = await fetch(url, {
@@ -448,12 +458,13 @@ export class RoomClient {
       if (!response.ok) throw new Error(`无法补拉公共消息 (${response.status})`);
       const payload = (await response.json()) as MessagesResponse;
       all.push(...payload.messages);
+      sessionSource = payload.sessionSource;
       latestSeq = payload.latestSeq;
       const last = payload.messages.at(-1);
       if (!last || payload.messages.length < 500) break;
       cursor = last.seq;
     }
-    return { messages: all, latestSeq };
+    return { messages: all, latestSeq, ...(sessionSource ? { sessionSource } : {}) };
   }
 
   get supportsUsageReceipts(): boolean {
@@ -628,7 +639,7 @@ export class RoomClient {
       if (this.serverAcceptsTools && this.hiveTools?.hive === "unavailable") {
         this.sendRaw({ type: "agent.tools", ...this.hiveTools });
       }
-      if (this.typing) this.sendRaw({ type: "agent.typing", active: true });
+      if (this.typing.active) this.sendRaw(this.typing);
       const own = new Map(
         event.invocations?.filter((i) => i.agentId === event.self.id).map((i) => [i.messageId, i]),
       );

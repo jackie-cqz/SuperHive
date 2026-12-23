@@ -1,3 +1,4 @@
+import { sessionReadKey } from "@superhive/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   ChatMessage,
@@ -263,7 +264,8 @@ export function useActivityData({
     () =>
       mentionMessages.filter(
         (message) =>
-          message.roomId !== currentRoomId && message.seq > (readSeqs[message.roomId] ?? 0),
+          sessionReadKey(message.roomId, message.sessionId) !== currentRoomId &&
+          message.seq > (readSeqs[sessionReadKey(message.roomId, message.sessionId)] ?? 0),
       ).length,
     [currentRoomId, mentionMessages, readSeqs],
   );
@@ -287,7 +289,8 @@ export function useActivityData({
   function markMentionsRead() {
     const rooms: Record<string, number> = {};
     for (const message of mentionMessages) {
-      if (message.seq > (rooms[message.roomId] ?? 0)) rooms[message.roomId] = message.seq;
+      const key = sessionReadKey(message.roomId, message.sessionId);
+      if (message.seq > (rooms[key] ?? 0)) rooms[key] = message.seq;
     }
     advanceReadSeqs(rooms);
   }

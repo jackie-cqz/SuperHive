@@ -69,7 +69,7 @@ function Harness({
     messageListRef,
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
-    nearBottomRef: useRef(true),
+    releaseBottomPin: vi.fn(),
   } as unknown as MessageScroll;
   jump = useMessageJump({
     messages,
@@ -149,6 +149,41 @@ function delayNextPage() {
 }
 
 describe("attention message navigation", () => {
+  it.each([200, 500])("新的定位优先，忽略旧请求的内容和错误 (%s)", async (status) => {
+    const older = message(1);
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateMessage({ messageId: older.id, messageSeq: older.seq });
+    });
+    act(() => jump.jumpToMessage(trigger.id));
+    await act(async () => {
+      finish(status === 200 ? respond([older]) : new Response(null, { status }));
+      await pending;
+    });
+    expect(latestMessages).toEqual([trigger]);
+    expect(jump.highlightedMessageId).toBe(trigger.id);
+    expect(setError).not.toHaveBeenCalled();
+    expect(setGotoNotice).not.toHaveBeenCalled();
+  });
+
+  it("切走又切回时不再恢复旧的提醒定位，重新点提醒仍可定位", async () => {
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    act(() => jump.locateAttention(invocation));
+    act(() => {
+      jump.beginNavigation("other");
+      jump.beginNavigation("other");
+    });
+    await act(async () => finish(respond([question])));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(latestMessages).toEqual([trigger]);
+    vi.mocked(fetch).mockResolvedValueOnce(respond([question]));
+    act(() => jump.locateAttention(invocation));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(question.id));
+  });
+
   it("从详情跳出时等目标挂载后聚焦消息，不选中可提交的选项，普通定位不抢焦点", async () => {
     const snapshot = [
       trigger,

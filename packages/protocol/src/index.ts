@@ -454,6 +454,7 @@ export const messageQuoteSchema = z.object({
 });
 
 export const chatMessageSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   seq: z.number().int().positive(),
@@ -557,6 +558,8 @@ export const AGENT_FEATURES = {
   settings: "settings",
   models: "models",
   newSession: "new-session",
+  roomSessions: "room-sessions",
+  activeTurn: "active-turn",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
   mcpToolStats: "mcp-tool-stats",
@@ -627,6 +630,7 @@ export const roomSwitchEventSchema = z.object({
 });
 
 export const messageSendEventSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   type: z.literal("message.send"),
   clientMessageId: z.string().min(1).max(100),
   // 只发附件时正文可以为空；正文与附件都为空由服务端拒绝
@@ -649,6 +653,11 @@ export const heartbeatEventSchema = z.object({ type: z.literal("presence.heartbe
 export const typingEventSchema = z.object({
   type: z.literal("agent.typing"),
   active: z.boolean(),
+  /** 当前实际执行的批次。等待自动重试时仍显示忙，但 turn 为空。 */
+  turn: z
+    .array(z.object({ messageId: z.string().uuid(), attempt: z.number().int().positive() }))
+    .max(500)
+    .optional(),
 });
 export const messageAckEventSchema = z.object({
   type: z.literal("message.ack"),
@@ -676,7 +685,10 @@ export const questionAnswerEventSchema = z.object({
 });
 
 /** 人开启新话题：服务端插入一条 kind=topic 的分隔消息 */
-export const topicStartEventSchema = z.object({ type: z.literal("topic.start") });
+export const topicStartEventSchema = z.object({
+  type: z.literal("topic.start"),
+  sessionId: z.string().uuid().optional(),
+});
 
 /**
  * 一次 @ 唤醒对应一条 invocation：服务端在派发 agent.mentioned 时创建，
@@ -925,6 +937,7 @@ export type UsageSummary = z.infer<typeof usageSummarySchema>;
 export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 
 export const invocationSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   gitHandoff: gitHandoffSchema.optional(),
   gitHead: gitShaSchema.optional(),
   /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
@@ -1669,7 +1682,23 @@ export const roomIdSchema = z
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+/** 主对话沿用原消息和房间已读键，子会话由房间内的 UUID 区分。 */
+export const roomSessionSchema = z.object({
+  id: z.union([z.literal("main"), z.string().uuid()]),
+  title: z.string().max(80),
+  archived: z.boolean(),
+  firstSeq: z.number().int().nonnegative(),
+  latestSeq: z.number().int().nonnegative(),
+  unreadSeq: z.number().int().nonnegative(),
+  source: messageQuoteSchema.optional(),
+});
+export type RoomSession = z.infer<typeof roomSessionSchema>;
+export function sessionReadKey(roomId: string, sessionId = "main"): string {
+  return sessionId === "main" ? roomId : `${roomId}/${sessionId}`;
+}
+
 export const roomSummarySchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   id: roomIdSchema,
   name: z.string().min(1).max(64),
   createdAt: z.string().datetime(),
@@ -1836,6 +1865,7 @@ export const mentionEventSchema = z.object({
 export type MentionEvent = z.infer<typeof mentionEventSchema>;
 
 export const roomActivityEventSchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   type: z.literal("room.activity"),
   roomId: z.string(),
   latestSeq: z.number().int().nonnegative(),
@@ -1865,7 +1895,10 @@ export const readStateSchema = z.object({
 /** 写已读状态：只带变了的部分；比 Server 上旧的值会被忽略 */
 export const readStateUpdateSchema = z.object({
   rooms: z
-    .record(roomIdSchema, z.number().int().nonnegative())
+    .record(
+      z.union([roomIdSchema, z.string().regex(/^[A-Za-z0-9_-]{1,64}\/[a-f0-9-]{36}$/)]),
+      z.number().int().nonnegative(),
+    )
     .refine((rooms) => Object.keys(rooms).length <= 1000)
     .optional(),
   schedulesSeenAt: z.string().datetime().optional(),
@@ -2030,6 +2063,7 @@ export const serverEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export const messagesResponseSchema = z.object({
+  sessionSource: chatMessageSchema.optional(),
   messages: z.array(chatMessageSchema),
   latestSeq: z.number().int().nonnegative(),
   /** 房间现存最早一条的 seq（没有消息为 0）：网页往上翻时据此判断是否已经到最早。旧服务端不带 */

@@ -129,6 +129,26 @@ describe("whiteboard lifecycle wire compatibility", () => {
 });
 
 describe("automatic delivery and usage confirmation", () => {
+  it("distinguishes a legacy busy signal, retry wait and an executing dispatch", () => {
+    const busy = { type: "agent.typing", active: true };
+    const messageId = "00000000-0000-4000-8000-000000000001";
+    for (const event of [
+      busy,
+      { ...busy, turn: [] },
+      { ...busy, turn: [{ messageId, attempt: 2 }] },
+    ]) {
+      expect(clientEventSchema.parse(event)).toEqual(event);
+    }
+    for (const invalid of [
+      { messageId },
+      { messageId, attempt: 0 },
+      { messageId, attempt: 1.5 },
+      { messageId: "bad", attempt: 1 },
+    ]) {
+      expect(clientEventSchema.safeParse({ ...busy, turn: [invalid] }).success).toBe(false);
+    }
+  });
+
   it("scopes reports, automatic replies and terminal acknowledgements to a positive dispatch attempt", () => {
     const messageId = "00000000-0000-4000-8000-000000000001";
     const report = { type: "invocation.report", messageId, attempt: 2, status: "completed" };

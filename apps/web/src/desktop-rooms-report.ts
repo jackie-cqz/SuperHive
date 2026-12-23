@@ -1,3 +1,4 @@
+import { sessionReadKey } from "@superhive/protocol";
 /**
  * 页面把自己知道的房间汇报给桌面端主进程：别人服务器窗口里的页面 → 本机侧栏「别人的服务器」那一组。
  *
@@ -40,6 +41,7 @@ export type RoomsReportInput = {
     archivedAt?: string;
     latestSeq: number;
     unreadSeq?: number;
+    sessions?: import("@superhive/protocol").RoomSession[];
     /** 最近一条消息的时间；没有消息的房间用创建时间（和本机侧栏排序同一个口径，见 roomActivity） */
     lastActivityAt?: string;
     createdAt?: string;
@@ -47,7 +49,7 @@ export type RoomsReportInput = {
   currentRoomId: string;
   readSeqs: Readonly<Record<string, number>>;
   /** @ 我的消息（已经拉到的那份） */
-  mentionMessages: readonly { roomId: string; seq: number }[];
+  mentionMessages: readonly { roomId: string; seq: number; sessionId?: string | undefined }[];
   /** 每个房间进行中的任务数（转圈），和侧栏房间行同一个口径 */
   taskCounts: ReadonlyMap<string, { running: number }>;
   /**
@@ -61,7 +63,10 @@ export type RoomsReportInput = {
 export function buildRoomsReport(input: RoomsReportInput): RoomsReport {
   const mentioned = new Set(
     input.mentionMessages
-      .filter((message) => message.seq > (input.readSeqs[message.roomId] ?? 0))
+      .filter(
+        (message) =>
+          message.seq > (input.readSeqs[sessionReadKey(message.roomId, message.sessionId)] ?? 0),
+      )
       .map((message) => message.roomId),
   );
   const rooms: RoomsReportRoom[] = [];
@@ -74,7 +79,9 @@ export function buildRoomsReport(input: RoomsReportInput): RoomsReport {
     rooms.push({
       id: room.id,
       name: room.name,
-      unread: room.id !== input.currentRoomId && roomHasUnread(room, input.readSeqs),
+      unread:
+        (room.id !== input.currentRoomId || !!room.sessions?.length) &&
+        roomHasUnread(room, input.readSeqs),
       mention: mentioned.has(room.id),
       attention: input.attentionCounts.get(room.id)?.count ?? 0,
       running: input.taskCounts.get(room.id)?.running ?? 0,
