@@ -362,6 +362,34 @@ describe("彻底删除房间", () => {
       "INSERT INTO read_positions(reader, room_id, seq, updated_at) VALUES('owner', 'scratch', 1, ?)",
       now,
     );
+    // 话题收件箱按外键级联，已读位置用「房间/话题」复合键，单查 room_id 覆盖不到。
+    const removedSession = randomUUID();
+    const keptSession = randomUUID();
+    for (const [roomId, sessionId] of [
+      ["scratch", removedSession],
+      ["keep", keptSession],
+    ] as const) {
+      insert(
+        "INSERT INTO room_sessions(id, room_id, title) VALUES(?, ?, '同名话题')",
+        sessionId,
+        roomId,
+      );
+      insert(
+        "INSERT INTO session_inbox(agent_id, session_id, seq) SELECT id, ?, 1 FROM participants WHERE room_id = ? LIMIT 1",
+        sessionId,
+        roomId,
+      );
+      insert(
+        "INSERT INTO read_positions(reader, room_id, seq, updated_at) VALUES('owner', ?, 1, ?)",
+        roomId + "/" + sessionId,
+        now,
+      );
+    }
+    expect(
+      db
+        .prepare("SELECT count(*) AS n FROM session_inbox WHERE session_id IN (?, ?)")
+        .get(removedSession, keptSession),
+    ).toEqual({ n: 2 });
     insert(
       "INSERT INTO meta(key, value) VALUES('setting:schedules-seen-at:guest:scratch:guest', ?)",
       now,
@@ -579,6 +607,7 @@ describe("彻底删除房间", () => {
         "read_positions",
         "room_deletions",
         "room_relays",
+        "room_sessions",
         "room_todos",
         "rule_proposals",
         "schedules",
@@ -603,6 +632,16 @@ describe("彻底删除房间", () => {
       room_deletions: 1,
       rule_proposals: 1,
     });
+    expect(
+      after
+        .prepare("SELECT session_id FROM session_inbox WHERE session_id IN (?, ?)")
+        .all(removedSession, keptSession),
+    ).toEqual([{ session_id: keptSession }]);
+    expect(
+      after
+        .prepare("SELECT room_id FROM read_positions WHERE room_id IN (?, ?)")
+        .all("scratch/" + removedSession, "keep/" + keptSession),
+    ).toEqual([{ room_id: "keep/" + keptSession }]);
     expect(after.prepare("SELECT status FROM rule_proposals").all()).toEqual([
       { status: "approved" },
     ]);
