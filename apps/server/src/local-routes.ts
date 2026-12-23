@@ -1838,9 +1838,13 @@ export function registerLocalAgentRoutes(
     if (!parsed.success)
       return reply.code(400).send({ ...errorText(serverText("error.request.invalid")) });
     try {
-      if (parsed.data.profileId && requiresClaudeLogin(parsed.data.profileId))
-        await rooms.runtimeProfiles?.requireClaudeLogin();
       const before = supervisor!.get(request.params.id);
+      if (
+        before.provider === "claude" &&
+        parsed.data.profileId &&
+        requiresClaudeLogin(parsed.data.profileId)
+      )
+        await rooms.runtimeProfiles?.requireClaudeLogin();
       const agent = supervisor!.updateSettings(request.params.id, parsed.data);
       if (parsed.data.profileId !== undefined && before.profileId !== agent.profileId)
         request.log.info(

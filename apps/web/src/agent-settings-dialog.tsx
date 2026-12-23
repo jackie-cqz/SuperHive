@@ -416,17 +416,18 @@ export function AgentSettingsDialog({
     [agent.id],
   );
 
-  const modelProfile = useRef(agent.resolvedProfileId);
+  const profileSource = agent.profileRevision ?? agent.resolvedProfileId;
+  const modelProfile = useRef(profileSource);
   useEffect(() => {
-    if (modelProfile.current === agent.resolvedProfileId) return;
-    modelProfile.current = agent.resolvedProfileId;
+    if (modelProfile.current === profileSource) return;
+    modelProfile.current = profileSource;
     confirmed.current.model = agent.model;
     setModel(agent.model ?? "");
-  }, [agent.resolvedProfileId, agent.model]);
+  }, [profileSource, agent.model]);
 
   useEffect(() => {
     void loadModels(false);
-  }, [loadModels, agent.resolvedProfileId, agent.cwd]);
+  }, [loadModels, profileSource, agent.cwd]);
 
   // 运行时能切思考强度才显示、才保存（不支持的运行时 Server 也会拒绝）。列表没读到前按运行时判断，读完不跳版
   const effortSupported = models
@@ -448,7 +449,7 @@ export function AgentSettingsDialog({
     if (!local.canManage) return;
     const withEffort = effortSupported;
     modelSave.save(async () => {
-      if (modelProfile.current !== agent.resolvedProfileId) return false;
+      if (modelProfile.current !== profileSource) return false;
       const current = confirmed.current;
       const patch: { model?: string | null; effort?: string | null } = {};
       const modelValue = nextModel.trim() || null;
@@ -456,7 +457,7 @@ export function AgentSettingsDialog({
       if (withEffort && (nextEffort || null) !== current.effort) patch.effort = nextEffort || null;
       if (Object.keys(patch).length === 0) return false;
       const updated = await local.updateSettings(agent.id, patch);
-      if (modelProfile.current !== agent.resolvedProfileId) return false;
+      if (modelProfile.current !== profileSource) return false;
       confirmed.current = {
         ...confirmed.current,
         model: updated.model ?? null,
@@ -717,9 +718,7 @@ export function AgentSettingsDialog({
             />
           )}
           <AgentAccessSettings agent={agent} local={local} roomWorkspace={roomWorkspace} />
-          {agent.provider === "claude" && agent.profileId && (
-            <AgentProfileSettings agent={agent} local={local} />
-          )}
+          {agent.profileId && <AgentProfileSettings agent={agent} local={local} />}
           <section className="agent-model" aria-labelledby="agent-model-title">
             <h3 id="agent-model-title">{effortSupported ? t("模型与思考强度") : t("模型")}</h3>
             <div className={effortSupported ? "agent-settings-fields" : "agent-settings-field"}>

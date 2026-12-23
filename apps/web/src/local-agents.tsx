@@ -58,6 +58,7 @@ import type {
   RuleProposalDecisionRequest,
   RuntimeCredentialField,
   RuntimeCredentialProvider,
+  RuntimeProfileProvider,
   RuntimeConfig,
   RuntimeCredentials,
   McpCatalog,
@@ -270,6 +271,7 @@ export type LocalAgentsState = {
     id: string,
     settings: {
       profileId?: string;
+      hiveTools?: "full" | "compact";
       mcpDisabled?: string[];
       autoSteer?: boolean;
       model?: string | null;
@@ -419,18 +421,18 @@ export type LocalAgentsState = {
     baseHash: string | null,
   ): Promise<RuntimeConfigResult & { hash: string | null }>;
   /** 本机：运行时的多套供应商与官方订阅 */
-  runtimeProfiles(provider: RuntimeCredentialProvider): Promise<RuntimeProfilesResult>;
+  runtimeProfiles(provider: RuntimeProfileProvider): Promise<RuntimeProfilesResult>;
   createRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     input: CreateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   updateRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
     input: UpdateRuntimeProfileRequest,
   ): Promise<RuntimeProfilesResult>;
   deleteRuntimeProfile(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
   ): Promise<RuntimeProfilesResult>;
   switchRuntimeProfile(
@@ -525,7 +527,7 @@ export type RuntimeConfigResult = {
   agents: RuntimeCredentialsWithAgents["agents"];
 };
 
-export type RuntimeProfilesResult = RuntimeConfigResult & {
+export type RuntimeProfilesResult = Partial<RuntimeConfigResult> & {
   profiles: RuntimeProfiles;
   /** 切换前自动存下的原配置的名字 */
   saved?: string;
@@ -1071,6 +1073,7 @@ export function useLocalAgents(
       id: string,
       settings: {
         profileId?: string;
+        hiveTools?: "full" | "compact";
         mcpDisabled?: string[];
         autoSteer?: boolean;
         model?: string | null;
@@ -1588,16 +1591,16 @@ export function useLocalAgents(
     [request],
   );
   const runtimeProfiles = useCallback(
-    (provider: RuntimeCredentialProvider) => profilesRequest(`${provider}/profiles`),
+    (provider: RuntimeProfileProvider) => profilesRequest(`${provider}/profiles`),
     [profilesRequest],
   );
   const createRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, input: CreateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, input: CreateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles`, { method: "POST", body: JSON.stringify(input) }),
     [profilesRequest],
   );
   const updateRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string, input: UpdateRuntimeProfileRequest) =>
+    (provider: RuntimeProfileProvider, id: string, input: UpdateRuntimeProfileRequest) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, {
         method: "PUT",
         body: JSON.stringify(input),
@@ -1605,7 +1608,7 @@ export function useLocalAgents(
     [profilesRequest],
   );
   const deleteRuntimeProfile = useCallback(
-    (provider: RuntimeCredentialProvider, id: string) =>
+    (provider: RuntimeProfileProvider, id: string) =>
       profilesRequest(`${provider}/profiles/${encodeURIComponent(id)}`, { method: "DELETE" }),
     [profilesRequest],
   );

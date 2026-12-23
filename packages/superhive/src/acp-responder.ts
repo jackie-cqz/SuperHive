@@ -22,6 +22,7 @@ import {
   type StdioTransport,
   type StdioTransportFactory,
 } from "./stdio-transport.js";
+import { verifyFixedAuth, type FixedAuth } from "./google-profile.js";
 import { stderrHeadline } from "./runtime-stderr.js";
 
 const { lstatSync, readlinkSync } = userFs;
@@ -89,6 +90,7 @@ export type AcpResponderOptions = {
    * authenticate 后重试；否则以 hint 提示人去终端登录，不自动重试
    */
   auth?: { hint: string; apiKeyMethod?: string; hasApiKey?: boolean };
+  fixedAuth?: FixedAuth;
   /** 没指定模型的回合用的模型：启动参数里没法指定模型的 Agent（agy）用它，按会话切换 */
   defaultModel?: string;
   /**
@@ -1005,7 +1007,9 @@ export class AcpResponder implements AgentResponder {
     return (
       classifiedFailure(
         kind,
-        error.message.slice(0, 240),
+        this.options.fixedAuth && kind === "auth"
+          ? this.options.fixedAuth.hint
+          : error.message.slice(0, 240),
         turn.sessionId,
         turn.toolTitles.size > 0,
       ) ?? error
@@ -1267,9 +1271,17 @@ export class AcpResponder implements AgentResponder {
 
   /** 打开会话的请求：Agent 说要先登录时，能用 API key 就 authenticate 后重试一次，否则提示人去登录 */
   private async sessionRequest(agent: AgentProcess, method: string, params: unknown): Promise<any> {
+    const fixed = this.options.fixedAuth;
+    fixed?.check?.();
     try {
       return await this.request(agent, method, params, true);
     } catch (error) {
+      if (
+        fixed &&
+        error instanceof AcpRpcError &&
+        (error.code === -32000 || classifyText(error.reason) === "auth")
+      )
+        throw new AgentNonRetryableError(fixed.hint);
       const auth = this.options.auth;
       if (!auth || !(error instanceof AcpRpcError) || !isAuthRequired(error)) throw error;
       const methodId = auth.apiKeyMethod;
@@ -1288,7 +1300,9 @@ export class AcpResponder implements AgentResponder {
     const existing = this.agent;
     if (existing && !existing.dead) return existing.ready.then(() => existing);
 
+    this.options.fixedAuth?.check?.();
     const transport = this.createTransport(this.options.command, this.options.args, {
+      ...(this.options.fixedAuth ? { silentStderr: true } : {}),
       cwd: this.options.cwd,
       ...(this.options.env ? { env: this.options.env } : {}),
     });
@@ -1356,6 +1370,18 @@ export class AcpResponder implements AgentResponder {
       agent.capabilities = result.agentCapabilities ?? {};
       agent.authMethods = Array.isArray(result.authMethods) ? result.authMethods : [];
       agent.steering = result._meta?.steering?.supported === true;
+      if (this.options.fixedAuth) {
+        try {
+          await verifyFixedAuth(this.options.fixedAuth, agent.authMethods, (methodId) =>
+            this.request(agent, "authenticate", { methodId }, true),
+          );
+          agent.authenticated = true;
+        } catch (error) {
+          this.teardown(agent, error as Error);
+          transport.kill();
+          throw error;
+        }
+      }
       const methodId = this.options.auth?.apiKeyMethod;
       if (this.useApiKeyAuth && methodId && offersAuth(agent, methodId)) {
         try {
@@ -1411,7 +1437,18 @@ export class AcpResponder implements AgentResponder {
     if (!trimmed.startsWith("{")) return;
     let message: any;
     try {
-      message = JSON.parse(trimmed);
+      const key = this.options.fixedAuth && this.options.env?.GEMINI_API_KEY;
+      // 一些本机接口使用很短的占位 key，不能改写 ACP 的方法、ID 或权限类型。
+      message = key
+        ? JSON.parse(trimmed, (field, value) =>
+            typeof value === "string" &&
+            !/^(id|method|sessionId|sessionUpdate|type|kind|optionId|toolCallId)$/.test(field) &&
+            (key.length >= 8 || /^(text|message|data|details|description|title)$/.test(field)) &&
+            value.includes(key)
+              ? value.replaceAll(key, "[redacted]")
+              : value,
+          )
+        : JSON.parse(trimmed);
     } catch {
       return;
     }

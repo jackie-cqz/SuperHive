@@ -56,8 +56,32 @@ async function connect(overrides: Partial<HiveMcpContext>) {
       isError?: boolean;
       content: Array<{ type: string; text: string }>;
     };
-  return { call, reportError };
+  return { call, reportError, client };
 }
+
+it("精简只注册十个协作工具，默认清单和原有权限互不影响", async () => {
+  const full = await connect({});
+  const small = await connect({ compact: true });
+  const tools = (await small.client.listTools()).tools;
+  expect(tools.map((tool) => tool.name).sort()).toEqual(
+    [
+      "hive_room_read",
+      "hive_message_send",
+      "hive_members_list",
+      "hive_attachment_read",
+      "hive_ask_human",
+      "hive_question_withdraw",
+      "hive_invoke",
+      "hive_wait",
+      "hive_board_read",
+      "hive_board_update",
+    ].sort(),
+  );
+  const original = (await full.client.listTools()).tools;
+  expect(original.length).toBeGreaterThan(tools.length);
+  for (const tool of tools) expect(original).toContainEqual(tool);
+  expect((await small.call("hive_todo_add", { title: "unavailable" })).isError).toBe(true);
+});
 
 describe("Agent 传错参数不记故障单", () => {
   it("补读的 offset 超出正文时把原话告诉 Agent，不当成 Hive 的问题", async () => {

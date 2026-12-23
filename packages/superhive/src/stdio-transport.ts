@@ -29,7 +29,7 @@ export type StdioTransport = {
 export type StdioTransportFactory = (
   command: string,
   args: string[],
-  options: { cwd: string; env?: Record<string, string> },
+  options: { cwd: string; env?: Record<string, string>; silentStderr?: boolean },
 ) => StdioTransport;
 
 const STDERR_TAIL_LIMIT = 4_000;
@@ -59,6 +59,7 @@ export const spawnStdioTransport: StdioTransportFactory = (command, args, option
     for (const listener of lineListeners) listener(line);
   });
   child.stderr!.on("data", (chunk: Buffer) => {
+    if (options.silentStderr) return;
     process.stderr.write(chunk);
     stderrTail = (stderrTail + chunk.toString("utf8")).slice(-STDERR_TAIL_LIMIT);
   });

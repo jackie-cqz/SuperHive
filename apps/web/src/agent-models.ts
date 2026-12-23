@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { LocalAgent, LocalAgentModelsResponse, Participant } from "@superhive/protocol";
+import {
+  isGoogleAgent,
+  type LocalAgent,
+  type LocalAgentModelsResponse,
+  type Participant,
+} from "@superhive/protocol";
 
-function modelSource(agent: Pick<LocalAgent, "provider" | "resolvedProfileId">) {
+function modelSource(
+  agent: Pick<LocalAgent, "provider" | "resolvedProfileId" | "profileRevision">,
+) {
   return agent.resolvedProfileId && agent.resolvedProfileId !== "cli"
-    ? agent.provider + ":" + agent.resolvedProfileId
+    ? agent.provider + ":" + (agent.profileRevision ?? agent.resolvedProfileId)
     : agent.provider;
 }
 
@@ -15,7 +22,9 @@ export type RuntimeModelLists = ReadonlyMap<string, LocalAgentModelsResponse>;
  * 不会每个 Agent 都跑一遍 CLI）。拉不到的就没有，显示时退回模型 id。
  */
 export function useRuntimeModels(
-  agents: ReadonlyArray<Pick<LocalAgent, "id" | "provider" | "resolvedProfileId">>,
+  agents: ReadonlyArray<
+    Pick<LocalAgent, "id" | "provider" | "resolvedProfileId" | "profileRevision">
+  >,
   load: ((id: string) => Promise<LocalAgentModelsResponse>) | undefined,
 ): RuntimeModelLists {
   const [lists, setLists] = useState<Map<string, LocalAgentModelsResponse>>(() => new Map());
@@ -74,13 +83,28 @@ export function modelDisplayName(id: string, list?: LocalAgentModelsResponse): s
  */
 export function memberModel(
   participant: Pick<Participant, "username" | "provider" | "lastModel">,
-  localAgents: ReadonlyArray<Pick<LocalAgent, "name" | "model" | "provider" | "resolvedProfileId">>,
+  localAgents: ReadonlyArray<
+    Pick<
+      LocalAgent,
+      | "name"
+      | "model"
+      | "provider"
+      | "resolvedProfileId"
+      | "profileRevision"
+      | "profilePendingRestart"
+    >
+  >,
   lists: RuntimeModelLists,
 ): { id: string; name: string } | undefined {
   const name = participant.username.toLocaleLowerCase();
-  const local = localAgents.find((agent) => agent.name.toLocaleLowerCase() === name);
+  const local = localAgents.find(
+    (agent) =>
+      agent.name.toLocaleLowerCase() === name &&
+      (!participant.provider || participant.provider === agent.provider),
+  );
   const provider = local ? modelSource(local) : participant.provider;
-  const list = provider ? lists.get(provider) : undefined;
+  const switching = isGoogleAgent(local?.provider) && local?.profilePendingRestart;
+  const list = provider && !switching ? lists.get(provider) : undefined;
   const id =
     participant.lastModel?.id ||
     local?.model ||

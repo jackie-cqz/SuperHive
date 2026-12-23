@@ -298,6 +298,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
       picli: { type: "string", default: "pi" },
       model: { type: "string" },
       "agent-settings": { type: "string" },
+      "google-profile": { type: "string" },
       "renamed-from": { type: "string", multiple: true },
       background: { type: "boolean", default: false },
       help: { type: "boolean", short: "h" },
@@ -359,6 +360,8 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
     );
   }
   const provider = providerValue as AgentProvider;
+  const googleProfile = parsed.values["google-profile"];
+  const profileOptions = googleProfile !== undefined ? { googleProfile } : {};
   const accessValue = parsed.values.access;
   const supportedAccessModes: AgentAccessMode[] = ["read-only", "workspace", "full"];
   if (!supportedAccessModes.includes(accessValue as AgentAccessMode)) {
@@ -629,6 +632,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "gemini":
         return createGeminiResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -638,6 +642,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         });
       case "agy":
         return createAgyResponder({
+          ...profileOptions,
           command,
           cwd,
           hive,
@@ -860,6 +865,7 @@ export async function run(defaultProvider: "codex" | "echo"): Promise<void> {
         username: username!,
         persona: roomPersona?.roomId === stackRoomId ? roomPersona.persona : persona,
         provider,
+        ...profileOptions,
         token: token!,
         access,
         attachmentCacheDir,

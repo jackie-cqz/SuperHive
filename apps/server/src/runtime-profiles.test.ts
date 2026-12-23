@@ -59,6 +59,60 @@ const CLAUDE_SETTINGS = {
   enabledPlugins: { "figma@claude-plugins-official": true },
 };
 
+describe("RuntimeProfileStore: per-agent Google profiles", () => {
+  it.each(["agy", "gemini"] as const)(
+    "encrypts %s keys, strips ambient routes and rolls back invalid edits",
+    async (provider) => {
+      const { home, db, store, credentials } = fixture();
+      try {
+        Object.assign(credentials.env, {
+          GEMINI_API_KEY: "terminal",
+          Google_Api_Key: "other",
+          GOOGLE_GENAI_USE_VERTEXAI: "true",
+          GOOGLE_GEMINI_BASE_URL: "https://cli.example",
+          GEMINI_MODEL: "terminal-only",
+        });
+        const existing = readdirSync(home);
+        const baseUrl = "https://gateway.example/v1";
+        const id = store.create(provider, { name: "Gateway", baseUrl, apiKey: GW_KEY });
+        expect(JSON.stringify(db.prepare("SELECT * FROM runtime_profiles").all())).not.toContain(
+          GW_KEY,
+        );
+        expect(JSON.stringify(await store.list(provider))).not.toContain(GW_KEY);
+        expect(store.googleLaunch(provider, "cli")).toBeUndefined();
+        const official = store.googleLaunch(provider, "official")!;
+        expect(official.unset).toEqual(
+          expect.arrayContaining([
+            "GEMINI_API_KEY",
+            "Google_Api_Key",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GEMINI_MODEL",
+          ]),
+        );
+        expect(official.set).toEqual({});
+        for (const url of [
+          "https://gateway.example/?key=x",
+          "https://u:p@gateway.example",
+          "file:///example",
+          "https://gateway.example/#token",
+        ]) {
+          expect(() => store.update(provider, id, { apiKey: KIMI_KEY, baseUrl: url })).toThrow();
+          expect(store.profileStamp(provider, id)).toBe(id);
+          expect(store.googleLaunch(provider, id)?.set).toEqual({
+            GEMINI_API_KEY: GW_KEY,
+            GOOGLE_GEMINI_BASE_URL: baseUrl,
+          });
+        }
+        expect(credentials.env.GEMINI_API_KEY).toBe("terminal");
+        expect(readdirSync(home)).toEqual(existing);
+      } finally {
+        db.close();
+      }
+    },
+  );
+});
+
 describe("RuntimeProfileStore: Claude Code", () => {
   it("uses the matching API-key header on old profiles and lets a gateway override it without changing the terminal", async () => {
     const { store, db, settings, readJson } = fixture();
@@ -77,9 +131,9 @@ describe("RuntimeProfileStore: Claude Code", () => {
       claudeAuth: "api-key",
     });
     expect(store.claudeLaunch(another)?.set.ANTHROPIC_API_KEY).toBe(CC_KEY);
-    const first = store.claudeStamp(manual);
+    const first = store.profileStamp("claude", manual);
     store.update("claude", manual, { claudeAuth: "bearer" });
-    expect(store.claudeStamp(manual)).not.toBe(first);
+    expect(store.profileStamp("claude", manual)).not.toBe(first);
     expect(store.claudeLaunch(manual)?.set.ANTHROPIC_AUTH_TOKEN).toBe(KIMI_KEY);
     expect(store.claudeLaunch(manual)?.set).not.toHaveProperty("ANTHROPIC_API_KEY");
     const list = await store.list("claude");

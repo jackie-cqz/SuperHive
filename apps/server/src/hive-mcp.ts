@@ -93,6 +93,8 @@ export type PostToRoomResult =
     };
 
 export type HiveMcpContext = {
+  /** 仅缩小本次请求注册的工具集，仍走各工具原有的权限与预算。 */
+  compact?: boolean;
   roomId: string;
   username: string;
   readMessages: (
@@ -369,6 +371,19 @@ function baseToolError(error: unknown) {
   };
 }
 
+const compactTools = new Set([
+  "hive_room_read",
+  "hive_members_list",
+  "hive_message_send",
+  "hive_attachment_read",
+  "hive_invoke",
+  "hive_wait",
+  "hive_ask_human",
+  "hive_question_withdraw",
+  "hive_board_read",
+  "hive_board_update",
+]);
+
 export function createHiveMcpServer(context: HiveMcpContext): McpServer {
   const server = new McpServer({ name: "superhive", version: "0.2.0" });
   let currentTool = "";
@@ -382,14 +397,16 @@ export function createHiveMcpServer(context: HiveMcpContext): McpServer {
     name: string,
     config: unknown,
     handler: (...args: unknown[]) => unknown,
-  ) =>
-    register(name, config, (...args: unknown[]) => {
+  ) => {
+    if (context.compact && !compactTools.has(name)) return;
+    return register(name, config, (...args: unknown[]) => {
       currentTool = name;
       if (untimed(name, args[0])) return handler(...args);
       return slowOps.track(`MCP ${name}`, { roomId: context.roomId, kind: "request" }, async () =>
         handler(...args),
       );
     });
+  };
 
   server.registerTool(
     "hive_room_read",

@@ -7,7 +7,12 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import type { AgentCliAction, AgentCliJob, LocalProviderInfo } from "@superhive/protocol";
+import {
+  isGoogleAgent,
+  type AgentCliAction,
+  type AgentCliJob,
+  type LocalProviderInfo,
+} from "@superhive/protocol";
 import { t } from "./i18n";
 import { Icon } from "./app-icons";
 import { Button, IconButton } from "./button";
@@ -246,7 +251,11 @@ export function ProviderChoices({
           size="sm"
           className="provider-config"
           label={t("配置 {0}", { 0: label })}
-          tooltip={t("配置 {0}：模型、供应商、MCP、技能", { 0: label })}
+          tooltip={
+            isGoogleAgent(item)
+              ? t("管理 {0} 的 API 配置", { 0: label })
+              : t("配置 {0}：模型、供应商、MCP、技能", { 0: label })
+          }
           // 和单选项一起轮转：只有当前那张卡片的「配置」在 Tab 顺序里，不用一路 Tab 过十几个
           tabIndex={item === tabStop ? 0 : -1}
           data-config-for={item}

@@ -377,6 +377,7 @@
   align-items: start;
   gap: 16px;
 }
+.launch-fields > :nth-child(5):last-child,
 .launch-fields:not(:has(> :nth-child(4))) > :first-child {
   grid-column: 1/-1;
 }

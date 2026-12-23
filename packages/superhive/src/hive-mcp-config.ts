@@ -8,6 +8,7 @@ export type HiveMcpConnection = {
   roomId: string;
   username: string;
   token: string;
+  compactTools?: boolean;
 };
 
 export function hiveMcpUrl(connection: HiveMcpConnection): string {
@@ -76,7 +77,10 @@ export function acpHiveMcpServer(connection: HiveMcpConnection): AcpMcpServer {
     type: "http",
     name: "hive",
     url: hiveMcpUrl(connection),
-    headers: Object.entries(hiveMcpHeaders(connection)).map(([name, value]) => ({ name, value })),
+    headers: Object.entries({
+      ...hiveMcpHeaders(connection),
+      ...(connection.compactTools ? { "X-Hive-Tools": "compact" } : {}),
+    }).map(([name, value]) => ({ name, value })),
   };
 }
 

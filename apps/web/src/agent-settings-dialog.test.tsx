@@ -69,6 +69,60 @@ describe("AgentSettingsDialog", () => {
     setLocalePreference("zh-CN");
   });
 
+  it.each(["agy", "gemini"] as const)(
+    "changes %s tool mode and reloads models after credential rotation",
+    async (provider) => {
+      const updateSettings = vi.fn(async () => agent);
+      const models = vi.fn(async () => modelList);
+      const local = {
+        canManage: true,
+        mcpServers: async () => ({ ...listed, supported: false, servers: [] }),
+        updateSettings,
+        models,
+        runtimeProfiles: async () => ({
+          profiles: {
+            provider,
+            hiveDefault: "cli",
+            profiles: [{ id: "gateway", name: "Only this agent" }],
+          },
+        }),
+      } as unknown as React.ComponentProps<typeof AgentSettingsDialog>["local"];
+      const view = (revision: string) => (
+        <AgentSettingsDialog
+          agent={{
+            ...agent,
+            provider,
+            profileId: "gateway",
+            resolvedProfileId: "gateway",
+            profileRevision: revision,
+            hiveTools: "full",
+          }}
+          local={local}
+          onClose={vi.fn()}
+        />
+      );
+      const rendered = render(view("gateway"));
+      const picker = await screen.findByRole("combobox", { name: "认证方式" });
+      expect(picker.textContent).toContain("Only this agent");
+      const tools = screen.getByRole("combobox", { name: "Hive 工具" });
+      fireEvent.click(tools);
+      fireEvent.click(await screen.findByRole("option", { name: /精简加载/ }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenCalledWith(agent.id, { hiveTools: "compact" }),
+      );
+      expect(models).toHaveBeenCalledTimes(1);
+      rendered.rerender(view("gateway.v2"));
+      await waitFor(() => expect(models).toHaveBeenCalledTimes(2));
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /当前 Google 登录/ }));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "切换配置" }));
+      await waitFor(() =>
+        expect(updateSettings).toHaveBeenLastCalledWith(agent.id, { profileId: "official" }),
+      );
+    },
+  );
+
   it("blocks a signed-out subscription through both options and drops the previous model after a profile switch", async () => {
     const local = {
       mcpServers: async () => listed,

@@ -136,6 +136,7 @@ type LocalAgentRow = {
   effort?: string | null;
   compact_window?: string | null;
   cache_ttl?: string | null;
+  hive_tools?: "compact" | "full" | null;
   profile_id?: string | null;
   launched_profile?: string | null;
   renamed_from?: string | null;
@@ -143,6 +144,7 @@ type LocalAgentRow = {
 };
 
 export type LocalAgentConfig = {
+  hiveTools?: "full" | "compact";
   profileId?: string;
   /** 实际运行的进程所用版本，用于 Server 交接后继续等待空闲切换。 */
   launchedProfile?: string;
@@ -221,6 +223,7 @@ function mapLocalAgent(row: LocalAgentRow): LocalAgentConfig {
     createdAt: row.created_at,
     pid: row.pid ?? null,
     pidStartedAt: row.pid_started_at ?? null,
+    ...(row.hive_tools ? { hiveTools: row.hive_tools } : {}),
     ...(row.profile_id ? { profileId: row.profile_id } : {}),
     ...(row.launched_profile ? { launchedProfile: row.launched_profile } : {}),
     mcpDisabled: parseNameList(row.mcp_disabled),
@@ -1121,6 +1124,9 @@ export class HiveDatabase {
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
+    if (!localAgentColumns.some((column) => column.name === "hive_tools")) {
+      this.db.exec("ALTER TABLE local_agents ADD COLUMN hive_tools TEXT");
+    }
     if (!localAgentColumns.some((column) => column.name === "profile_id")) {
       this.db.exec("ALTER TABLE local_agents ADD COLUMN profile_id TEXT");
     }
@@ -4431,8 +4437,8 @@ export class HiveDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id, hive_tools)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         config.id,
@@ -4446,8 +4452,13 @@ export class HiveDatabase {
         config.createdAt,
         JSON.stringify(config.mcpDisabled ?? []),
         config.profileId ?? null,
+        config.hiveTools ?? null,
       );
     return config;
+  }
+
+  setLocalAgentHiveTools(id: string, tools: "full" | "compact"): void {
+    this.db.prepare("UPDATE local_agents SET hive_tools = ? WHERE id = ?").run(tools, id);
   }
 
   setLocalAgentProfile(id: string, profile: string): void {

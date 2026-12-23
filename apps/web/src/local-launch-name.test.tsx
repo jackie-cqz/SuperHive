@@ -28,6 +28,72 @@ function nameField(): HTMLInputElement {
 describe("LocalLaunch 默认名建议", () => {
   afterEach(cleanup);
 
+  it.each(["agy", "gemini"] as const)(
+    "loads only the selected %s model source and submits its tool mode",
+    async (provider) => {
+      const { local, create } = makeLocal();
+      local.runtimeProfiles = vi.fn(async () => ({
+        profiles: {
+          provider,
+          hiveDefault: "cli",
+          profiles: Array.from({ length: 16 }, (_, i) => ({ id: "id-" + i, name: "Gateway " + i })),
+        },
+      })) as unknown as LocalAgentsState["runtimeProfiles"];
+      let resolve!: () => void;
+      const pending = new Promise<void>((done) => {
+        resolve = done;
+      });
+      local.launchModels = vi.fn(async (_provider: string, profile?: string) => {
+        if (profile === "official") await pending;
+        return { source: "runtime", models: [{ id: String(profile) + "-model" }], efforts: [] };
+      }) as LocalAgentsState["launchModels"];
+      render(
+        <LocalLaunch
+          local={local}
+          provider={provider}
+          access="read-only"
+          defaultName="agent"
+          providerLabel={provider}
+        >
+          {null}
+        </LocalLaunch>,
+      );
+      const field = (name: string) => screen.getByRole("combobox", { name });
+      const open = async (name: string) =>
+        fireEvent.click(await screen.findByRole("combobox", { name }));
+      const choose = async (name: RegExp) =>
+        fireEvent.click(await screen.findByRole("option", { name }));
+      await screen.findByText("沿用 CLI");
+      expect(local.runtimeProfiles).toHaveBeenCalledWith(provider);
+      expect(field("Hive 工具").textContent).toContain("完整加载");
+      await open("认证方式");
+      expect(screen.queryByRole("option", { name: /跟随默认/ })).toBeNull();
+      await choose(/当前 Google 登录/);
+      await open("模型");
+      fireEvent.keyDown(screen.getByLabelText("过滤模型"), { key: "Escape" });
+      await open("认证方式");
+      fireEvent.change(screen.getByLabelText("过滤配置"), { target: { value: "Gateway 15" } });
+      await choose(/Gateway 15/);
+      await open("模型");
+      await screen.findByRole("option", { name: "id-15-model" });
+      await act(async () => resolve());
+      expect(screen.queryByText("official-model")).toBeNull();
+      await choose(/^id-15-model$/);
+      await open("Hive 工具");
+      await choose(/精简加载/);
+      fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+      await act(async () => undefined);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider,
+          profileId: "id-15",
+          hiveTools: "compact",
+          model: "id-15-model",
+        }),
+      );
+    },
+  );
+
   it("用户手改名字后，重名自增的新建议不再覆盖输入", () => {
     const { local } = makeLocal();
     const view = render(

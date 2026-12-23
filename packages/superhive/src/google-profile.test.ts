@@ -1,0 +1,322 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { tmpdir } from "node:os";
+import { createGeminiResponder } from "./gemini-client.js";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { createAgyResponder } from "./agy-client.js";
+import { googleProfile } from "./google-profile.js";
+import type { StdioTransportFactory } from "./stdio-transport.js";
+import { listModels } from "./models-command.js";
+
+const spawn = vi.hoisted(() => vi.fn<StdioTransportFactory>());
+vi.mock("./stdio-transport.js", () => ({ spawnStdioTransport: spawn }));
+let root: string;
+vi.mock("./home-dir.js", () => ({ superhiveHome: () => root }));
+beforeEach(() => {
+  root = mkdtempSync(path.join(tmpdir(), "hive-google-"));
+  vi.stubEnv("GEMINI_CLI_HOME", path.join(root, "terminal"));
+  vi.stubEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", path.join(root, "managed.json"));
+  vi.stubEnv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", path.join(root, "defaults.json"));
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+const gateway = "00000000-0000-4000-8000-000000000001";
+const key = "fake-key-123456";
+const baseUrl = "https://api.example.test";
+const hive = { serverUrl: "http://localhost", roomId: "test", username: "helper", token: "mock" };
+const turn = { instructions: "rules", prompt: "hello" };
+
+function fake(fail?: string, methods = ["gemini-api-key", "oauth-personal"], echo = false) {
+  const sent: Array<{ method: string; params: any }> = [];
+  const kill = vi.fn();
+  spawn.mockImplementation(() => {
+    let receive: (raw: string) => void;
+    const send = (message: unknown) => receive(JSON.stringify(message));
+    return {
+      onLine(cb) {
+        receive = cb;
+      },
+      onExit() {},
+      kill,
+      write(raw) {
+        const { id, method, params } = JSON.parse(raw);
+        sent.push({ method, params });
+        if (method === fail) {
+          send({ id, error: { code: -32000, message: "Authentication required " + key } });
+          return;
+        }
+        if (method === "initialize")
+          send({
+            id,
+            result: {
+              protocolVersion: 1,
+              authMethods: methods.map((id) => ({ id })),
+              agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+            },
+          });
+        else if (method === "session/prompt") {
+          send({
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text:
+                    fail === "executor"
+                      ? "⚠ agent executor error: Authentication required " + key
+                      : echo
+                        ? key
+                        : "ok",
+                },
+              },
+            },
+          });
+          send({ id, result: { stopReason: "end_turn" } });
+        } else
+          send({
+            id,
+            result: {
+              sessionId: "s",
+              models: {
+                availableModels: [{ modelId: "m", name: echo ? key : "Model" }],
+                currentModelId: "m",
+              },
+            },
+          });
+      },
+    };
+  });
+  return { sent, kill };
+}
+function setup() {
+  vi.stubEnv("GEMINI_API_KEY", key);
+  vi.stubEnv("GOOGLE_GEMINI_BASE_URL", baseUrl);
+}
+afterEach(() => {
+  spawn.mockReset();
+  vi.unstubAllEnvs();
+});
+const agy = (googleProfile: string) =>
+  createAgyResponder({ command: "mock-agy", cwd: import.meta.dirname, hive, googleProfile });
+describe("agy fixed profiles", () => {
+  it("authenticates before both fresh and resumed sessions, including after process recreation", async () => {
+    setup();
+    const { sent } = fake();
+    const responder = agy("agy:" + gateway + ":compact");
+    await responder.reply(turn);
+    responder.close();
+    await responder.reply({ ...turn, threadId: "saved" });
+    responder.close();
+    expect(sent.map((m) => m.method)).toEqual([
+      "initialize",
+      "authenticate",
+      "session/new",
+      "session/prompt",
+      "initialize",
+      "authenticate",
+      "session/resume",
+      "session/prompt",
+    ]);
+    for (const msg of sent.filter((m) => m.method === "authenticate"))
+      expect(msg.params).toEqual({ methodId: "gemini-api-key" });
+    for (const msg of [sent[2]!, sent[6]!]) {
+      expect(msg.params._meta.antigravity.eagerMcpServers).toEqual(["hive"]);
+      expect(msg.params.mcpServers[0].headers).toContainEqual({
+        name: "X-Hive-Tools",
+        value: "compact",
+      });
+    }
+    expect(JSON.stringify(sent)).not.toContain(key);
+    expect(spawn.mock.calls[0]?.[2]).toMatchObject({
+      silentStderr: true,
+      env: { GEMINI_API_KEY: key, GOOGLE_GEMINI_BASE_URL: baseUrl },
+    });
+  });
+  it.each(["authenticate", "session/new", "session/resume"])(
+    "stops after %s is denied",
+    async (fail) => {
+      setup();
+      const { sent } = fake(fail);
+      const responder = agy("agy:" + gateway);
+      await expect(
+        responder.reply({ ...turn, ...(fail === "session/resume" ? { threadId: "saved" } : {}) }),
+      ).rejects.toMatchObject({
+        name: "AgentNonRetryableError",
+        message: expect.not.stringContaining(key),
+      });
+      responder.close();
+      expect(sent.at(-1)?.method).toBe(fail);
+      expect(sent.filter((m) => m.method === "authenticate")).toHaveLength(1);
+    },
+  );
+  it.each(["session/prompt", "executor"])(
+    "points a rejected %s back to the chosen profile without switching",
+    async (failure) => {
+      setup();
+      const { sent } = fake(failure);
+      const responder = agy("agy:" + gateway);
+      await expect(responder.reply(turn)).rejects.toMatchObject({
+        kind: "auth",
+        reason: expect.stringContaining("指定的 API 配置"),
+      });
+      responder.close();
+      expect(sent.map((item) => item.method)).toEqual([
+        "initialize",
+        "authenticate",
+        "session/new",
+        "session/prompt",
+      ]);
+    },
+  );
+  it("redacts echoed credentials and rejects a model list containing the key", async () => {
+    setup();
+    fake(undefined, undefined, true);
+    const responder = agy("agy:" + gateway);
+    await expect(responder.reply(turn)).resolves.toMatchObject({ text: "[redacted]" });
+    responder.close();
+    const result = await listModels({ provider: "agy", googleProfile: "agy:" + gateway });
+    expect(result.models).toEqual([]);
+    expect(result.error).toContain("API 配置");
+    expect(JSON.stringify(result)).not.toContain(key);
+  });
+  it("keeps the ACP authentication method and session identifiers for short local keys", async () => {
+    setup();
+    vi.stubEnv("GEMINI_API_KEY", "key");
+    fake();
+    const responder = agy("agy:" + gateway);
+    await expect(responder.reply(turn)).resolves.toMatchObject({ text: "ok" });
+    responder.close();
+  });
+  it("never starts OAuth or retries an official session with the environment key", async () => {
+    setup();
+    const { sent } = fake("session/new");
+    const responder = agy("agy:official");
+    await expect(responder.reply(turn)).rejects.toThrow("当前 Google 登录");
+    responder.close();
+    expect(sent.map((m) => m.method)).toEqual(["initialize", "session/new"]);
+    expect(spawn.mock.calls[0]?.[2].env).toMatchObject({
+      GEMINI_API_KEY: "",
+      GOOGLE_GEMINI_BASE_URL: "",
+    });
+  });
+  it("does not open a session if the CLI lacks the explicit method", async () => {
+    setup();
+    const { kill, sent } = fake(undefined, ["oauth-personal"]);
+    await expect(agy("agy:" + gateway).reply(turn)).rejects.toThrow("未提供");
+    expect(kill).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(1);
+  });
+  it("rejects a missing key, invalid version or another provider before launching", () => {
+    expect(() => googleProfile("agy", "agy:" + gateway, root, {})).toThrow("API");
+    for (const invalid of ["", "gemini:official", "agy:abc", "agy:../bad", "agy:cli:other"])
+      expect(() => agy(invalid)).toThrow("认证");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+  it.each([undefined, "authenticate", "session/new"])(
+    "applies the same selection to model discovery with failure %s",
+    async (fail) => {
+      setup();
+      const { sent } = fake(fail);
+      const result = await listModels({ provider: "agy", googleProfile: "agy:" + gateway });
+      expect(sent.map((m) => m.method)).toEqual(
+        fail === "authenticate"
+          ? ["initialize", "authenticate"]
+          : ["initialize", "authenticate", "session/new"],
+      );
+      if (fail) expect(result.error).toContain("API 配置");
+      else expect(result.models[0]?.id).toBe("m");
+      expect(JSON.stringify(result)).not.toContain(key);
+    },
+  );
+});
+
+describe("Gemini CLI fixed profiles", () => {
+  const gemini = (googleProfile: string) =>
+    createGeminiResponder({ command: "mock-gemini", cwd: root, hive, googleProfile });
+  const settings = (home: string, selectedType: string) => {
+    const folder = path.join(home, ".gemini");
+    mkdirSync(folder, { recursive: true });
+    const file = path.join(folder, "settings.json");
+    writeFileSync(file, JSON.stringify({ security: { auth: { selectedType } } }));
+    return file;
+  };
+  it("isolates each API revision and models without changing shared Google login or approvals", async () => {
+    setup();
+    const { sent } = fake();
+    const shared = path.join(root, "terminal");
+    const file = settings(shared, "oauth-personal");
+    const before = readFileSync(file, "utf8");
+    writeFileSync(
+      path.join(shared, ".gemini", ".env"),
+      "GEMINI_API_KEY=another\nGOOGLE_GEMINI_BASE_URL=https://other.example\nOTHER_SETTING=shared",
+    );
+    const stamps = ["gemini:" + gateway, "gemini:" + gateway + "." + gateway, "gemini:official"];
+    for (const stamp of stamps) {
+      const responder = gemini(stamp + ":compact");
+      await responder.reply(turn);
+      responder.close();
+      const models = await listModels({ provider: "gemini", googleProfile: stamp });
+      expect(models.models[0]?.id).toBe("m");
+    }
+    const homes = new Set();
+    for (const [index, [, args, options]] of spawn.mock.calls.entries()) {
+      const env = options.env!;
+      expect(env).not.toHaveProperty("OTHER_SETTING");
+      expect(args).toContain("--acp");
+      if (index % 2 === 0) expect(args).toContain("default");
+      if (index < 4) {
+        expect(env.GEMINI_CLI_HOME).not.toBe(shared);
+        homes.add(env.GEMINI_CLI_HOME);
+        expect(env.GEMINI_API_KEY).toBe(key);
+        const data = readFileSync(
+          path.join(env.GEMINI_CLI_HOME!, ".gemini", "settings.json"),
+          "utf8",
+        );
+        expect(JSON.parse(data)).toEqual({
+          security: { auth: { selectedType: "gemini-api-key" } },
+        });
+        expect(data).not.toContain(key);
+      } else
+        expect(env).toMatchObject({
+          GEMINI_CLI_HOME: shared,
+          GEMINI_API_KEY: "",
+          GOOGLE_GEMINI_BASE_URL: "",
+          GEMINI_CLI_AUTH_OVERRIDE: "oauth-personal",
+        });
+    }
+    expect(homes.size).toBe(2);
+    expect(sent.some((m) => m.method === "authenticate")).toBe(false);
+    for (const msg of sent.filter((m) => m.method === "session/new" && m.params.mcpServers.length))
+      expect(msg.params.mcpServers[0].headers).toContainEqual({
+        name: "X-Hive-Tools",
+        value: "compact",
+      });
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(JSON.stringify(sent)).not.toContain(key);
+  });
+  it.each(["workspace", "managed", "login"])("fails closed on %s conflicts", async (conflict) => {
+    setup();
+    fake();
+    if (conflict === "workspace") settings(root, "oauth-personal");
+    if (conflict === "managed")
+      writeFileSync(
+        path.join(root, "managed.json"),
+        JSON.stringify({ security: { auth: { enforcedType: "vertex-ai" } } }),
+      );
+    if (conflict === "login") settings(path.join(root, "terminal"), "gemini-api-key");
+    const responder = gemini("gemini:" + (conflict === "login" ? "official" : gateway));
+    await expect(responder.reply(turn)).rejects.toMatchObject({ name: "AgentNonRetryableError" });
+    expect(spawn).not.toHaveBeenCalled();
+    responder.close();
+  });
+  it("never changes the login after a rejected API session", async () => {
+    setup();
+    const { sent } = fake("session/new");
+    const responder = gemini("gemini:" + gateway);
+    await expect(responder.reply(turn)).rejects.toThrow("API 配置");
+    expect(sent.map((m) => m.method)).toEqual(["initialize", "session/new"]);
+    responder.close();
+  });
+});

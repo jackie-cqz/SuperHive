@@ -8,6 +8,9 @@ import {
   type SkillInstallPreview,
   type SkillInstallResult,
   runtimeCredentialProviderSchema,
+  runtimeProfileProviderSchema,
+  isGoogleAgent,
+  type RuntimeProfileProvider,
   serverText,
   syncRuntimeItemRequestSchema,
   toggleRuntimeSkillRequestSchema,
@@ -167,7 +170,7 @@ export function registerRuntimeConfigRoutes(
       | "import"
       | "login"
       | "verify",
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     target: string[],
   ) {
     request.log.info(
@@ -365,24 +368,28 @@ export function registerRuntimeConfigRoutes(
   const profilesResult = async (
     store: RuntimeConfigStore,
     profiles: RuntimeProfileStore,
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     extra: Record<string, unknown> = {},
   ) => ({
     profiles: await profiles.list(provider),
-    ...result(store, provider),
+    ...(isGoogleAgent(provider) ? {} : result(store, provider)),
     ...extra,
   });
   function beginProfiles(
     request: FastifyRequest<{ Params: { provider: string } }>,
     reply: FastifyReply,
   ) {
-    const ok = begin(request, reply);
-    if (!ok) return undefined;
-    if (!profileStore) {
+    if (!authorizeLocal(request, reply)) return undefined;
+    if (!store || !profileStore || !skills) {
       void reply.code(404).send({ ...errorText(serverText("error.feature.disabled")) });
       return undefined;
     }
-    return { ...ok, profiles: profileStore };
+    const provider = runtimeProfileProviderSchema.safeParse(request.params.provider);
+    if (!provider.success) {
+      void badRequest(reply);
+      return undefined;
+    }
+    return { store, provider: provider.data, profiles: profileStore };
   }
 
   app.get<{ Params: { provider: string } }>(
@@ -431,7 +438,13 @@ export function registerRuntimeConfigRoutes(
             body.data.claudeAuth !== undefined) &&
           supervisor.checkProfileChange(request.params.id, "bound");
         ok.profiles.update(ok.provider, request.params.id, body.data, { validateForHive });
-        if (ok.provider === "claude") supervisor.profilesChanged();
+        if (isGoogleAgent(ok.provider))
+          supervisor.googleProfilesChanged(
+            ok.provider,
+            request.params.id,
+            body.data.apiKey !== undefined || body.data.baseUrl !== undefined,
+          );
+        else if (ok.provider === "claude") supervisor.profilesChanged();
         else supervisor.forgetModels(ok.provider);
         const fields = (["name", "baseUrl", "apiKey", "claudeAuth"] as const).filter(
           (field) => body.data[field] !== undefined,
@@ -495,6 +508,7 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const body = switchRuntimeProfileRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
@@ -516,6 +530,7 @@ export function registerRuntimeConfigRoutes(
     async (request, reply) => {
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const body = importCcSwitchProvidersRequestSchema.safeParse(request.body);
       if (!body.success) return badRequest(reply);
       try {
@@ -540,6 +555,7 @@ export function registerRuntimeConfigRoutes(
       if (!authorizeHere(request, reply)) return reply;
       const ok = beginProfiles(request, reply);
       if (!ok) return reply;
+      if (isGoogleAgent(ok.provider)) return badRequest(reply);
       const command = ok.profiles.loginCommand(ok.provider);
       if (!command) return badRequest(reply);
       try {

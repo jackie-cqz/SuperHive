@@ -10613,6 +10613,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return principal ? uploaderOf(principal) : "admin";
     };
     const mcpServer = createHiveMcpServer({
+      compact: request.headers["x-hive-tools"] === "compact",
       roomId: participant.roomId,
       username: participant.username,
       // 只读当前话题：开启新话题或清空房间后，之前的消息不再作为 Agent 的上下文

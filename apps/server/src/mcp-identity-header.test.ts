@@ -33,13 +33,14 @@ async function start() {
     });
     await peer.next((event) => event.type === "room.snapshot");
   };
-  const mcp = async (agentHeader: string) => {
+  const mcp = async (agentHeader: string, compact = false) => {
     const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
       requestInit: {
         headers: {
           Authorization: "Bearer test-token",
           "X-Hive-Room": "general",
           "X-Hive-Agent-Name": agentHeader,
+          ...(compact ? { "X-Hive-Tools": "compact" } : {}),
         },
       },
     });
@@ -61,6 +62,19 @@ describe("Hive MCP 身份头", () => {
     const result = await client.callTool({ name: "hive_members_list", arguments: {} });
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.content)).toContain("菜包-claude");
+  });
+
+  it("同一成员的精简和完整清单按请求隔离", async () => {
+    const { joinAgent, mcp } = await start();
+    await joinAgent("helper");
+    const small = await mcp("helper", true);
+    const full = await mcp("helper");
+    expect((await small.listTools()).tools).toHaveLength(10);
+    expect((await full.listTools()).tools.length).toBeGreaterThan(10);
+    expect(
+      (await small.callTool({ name: "hive_members_list", arguments: {} })).isError,
+    ).toBeFalsy();
+    expect((await small.listTools()).tools).toHaveLength(10);
   });
 
   it("老客户端原样发的 ASCII 名字照常认", async () => {
