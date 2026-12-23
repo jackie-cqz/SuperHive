@@ -473,7 +473,8 @@ export function Composer({
               </Tooltip>
             </span>
           )}
-          <div className="composer-actions">
+          {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}
+          <div className="composer-actions" key={composer.draftRoom}>
             {draftTooLong ? (
               <span className="char-count danger" role="alert">
                 {t("超出 {0} 字，无法发送", {

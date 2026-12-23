@@ -554,6 +554,7 @@ export function useComposer({
     },
     /** 房间的主 Agent（不 @ 时消息交给它）：新邮件提醒的「交给 Agent」@ 它 */
     leadAgent: currentLeadAgent,
+    draftRoom,
     draft,
     setDraft,
     mentionContext,

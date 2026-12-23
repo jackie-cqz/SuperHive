@@ -2865,6 +2865,62 @@ describe("App mention autocomplete", () => {
     expect(list().textContent).not.toContain("发布正文");
   });
 
+  async function prepareSessionSend() {
+    const user = userEvent.setup();
+    const { row, socket, a, b, sessions, draft, composer } = await renderRoomSessions(true);
+    draft("主对话待确认");
+    fireEvent.click(row("设计稿"));
+    draft("设计稿待校对");
+    const send = () => screen.getByRole("button", { name: "发送" });
+    const sent = () =>
+      socket.sent.map((raw) => JSON.parse(raw)).filter((e) => e.type === "message.send");
+    const remove = (deletedSessionId: string) =>
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          deletedSessionId,
+          room: roomSummary("general", {
+            latestSeq: deletedSessionId === a ? 3 : 2,
+            sessions: sessions.filter((item) => item.id !== deletedSessionId),
+          }),
+        }),
+      );
+    return { user, a, b, composer, row, send, sent, remove };
+  }
+
+  it("按住发送时另一窗口删除当前子话题，松开不发主稿，重新点击才发送", async () => {
+    const { user, a, composer, send, sent, remove } = await prepareSessionSend();
+    await user.pointer({ target: send(), keys: "[MouseLeft>]" });
+    remove(a);
+    await user.pointer({ target: send(), keys: "[/MouseLeft]" });
+    expect(sent()).toEqual([]);
+    expect(composer().value).toBe("主对话待确认");
+    await user.click(send());
+    expect(sent()).toEqual([expect.objectContaining({ content: "主对话待确认" })]);
+    expect(sent()[0]).not.toHaveProperty("sessionId");
+  });
+
+  it.each(["{Enter}", "[Space]"])("聚焦发送时当前子话题被删除，%s 不发主稿", async (key) => {
+    const { user, a, composer, send, sent, remove } = await prepareSessionSend();
+    send().focus();
+    remove(a);
+    const focusAfterDelete = document.activeElement;
+    await user.keyboard(key);
+    expect(sent()).toEqual([]);
+    expect(focusAfterDelete).toBe(document.querySelector(".session-trigger"));
+    expect(composer().value).toBe("主对话待确认");
+  });
+
+  it("按住发送时另一窗口删除其他子话题，松开仍只发送当前子话题的草稿", async () => {
+    const { user, a, b, composer, row, send, sent, remove } = await prepareSessionSend();
+    await user.pointer({ target: send(), keys: "[MouseLeft>]" });
+    remove(b);
+    await user.pointer({ target: send(), keys: "[/MouseLeft]" });
+    expect(sent()).toEqual([expect.objectContaining({ sessionId: a, content: "设计稿待校对" })]);
+    fireEvent.click(row("主对话"));
+    expect(composer().value).toBe("主对话待确认");
+  });
+
   it("同名子话题单独标记，远端删除菜单目标或最后一项后仍能回焦", async () => {
     const { row, socket, a, b, sessions } = await renderRoomSessions(true);
     const same = sessions.map((item) => (item.id === b ? { ...item, title: "设计稿" } : item));

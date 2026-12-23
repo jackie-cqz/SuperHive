@@ -2007,8 +2007,8 @@ export function App({
     }
     if (!removed.size) return;
     if (sessionId && removed.has(sessionId)) {
-      // 另一窗口确实删除了正在编辑的话题，别让下一次回车发出主对话保存的旧稿。
-      if (document.activeElement?.closest("#main-content .composer-input"))
+      // 另一窗口删除当前话题后，编辑器和发送按钮的按键都不能落到主对话草稿上。
+      if (document.activeElement?.closest("#main-content :is(.composer-input, .composer-actions)"))
         sessionTitleButton(currentRoomId)?.focus({ preventScroll: true });
       workspace.switchSession();
     }
