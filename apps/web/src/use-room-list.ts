@@ -192,6 +192,38 @@ export function useRoomList({
     );
   }, []);
 
+  // 写请求的响应可能比 rooms.changed 晚。它只确认本次写的字段，不是新的会话目录。
+  // 这里用发起请求时的 rooms 比对，推送已经改过的字段也不回退。
+  function applyRoomWrite(
+    room: RoomSummary,
+    method: "POST" | "PATCH",
+    fields: Record<string, unknown>,
+  ) {
+    const before = rooms.find((item) => item.id === room.id);
+    setRooms((current) => {
+      const live = current.find((item) => item.id === room.id);
+      if (method === "POST") return live ? current : sortRooms([...current, room]);
+      if (!live || !before || live.createdAt !== before.createdAt) return current;
+      const updated = { ...live };
+      if ("name" in fields && live.name === before.name) updated.name = room.name;
+      if ("workspace" in fields && live.workspace === before.workspace) {
+        updated.workspace = room.workspace;
+        updated.branch = room.branch;
+      }
+      if (
+        ("leadAgent" in fields || "leadMode" in fields) &&
+        live.leadAgent === before.leadAgent &&
+        live.leadMode === before.leadMode
+      ) {
+        updated.leadAgent = room.leadAgent;
+        updated.leadMode = room.leadMode;
+      }
+      if ("archived" in fields && live.archivedAt === before.archivedAt)
+        updated.archivedAt = room.archivedAt;
+      return current.map((item) => (item === live ? updated : item));
+    });
+  }
+
   /** 房间被彻底删除：从列表里拿掉（置顶的位置由服务端随后推来的摘要更新） */
   const removeRoom = useCallback((roomId: string) => {
     setRooms((current) => current.filter((room) => room.id !== roomId));
@@ -270,6 +302,7 @@ export function useRoomList({
     activeRoomCount,
     markRoomRead,
     upsertRoom,
+    applyRoomWrite,
     removeRoom,
     refreshRooms,
     markRoomReadNow,

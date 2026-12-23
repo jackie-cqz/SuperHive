@@ -2737,6 +2737,12 @@ describe("App mention autocomplete", () => {
     expect(within(menu).getByText("删除子话题")).toBeTruthy();
     fireEvent.keyDown(menu, { key: "Escape" });
     expect(document.activeElement).toBe(row("发布包"));
+    fireEvent.contextMenu(row("发布包"));
+    expect(
+      fireEvent(document.body, new MouseEvent("pointerdown", { bubbles: true, cancelable: true })),
+    ).toBe(false);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(row("发布包"));
     expect(current()).toEqual([item]);
     expect(list().textContent).toContain("设计正文");
     const trigger = screen.getByLabelText("子话题「设计稿」的更多操作");
@@ -2875,6 +2881,118 @@ describe("App mention autocomplete", () => {
     expect(document.activeElement).toBe(within(dialog).getByRole("searchbox"));
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(document.activeElement).toBe(main);
+  });
+
+  it("房间改名响应晚于新话题，不撤销选择、草稿、置顶或随后重新进入的能力", async () => {
+    const { row, socket, sessions, draft, composer } = await renderRoomSessions(true);
+    fireEvent.click(screen.getByRole("button", { name: "管理房间 general" }));
+    const dialog = screen.getByRole("dialog", { name: "房间设置 · # general" });
+    fireEvent.change(within(dialog).getByLabelText(/显示名称/), { target: { value: "协作" } });
+    let release!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(
+      new Promise((done) => {
+        release = done;
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+    expect(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.method).toBe("PATCH");
+    const old = { ...roomSummary("general"), name: "协作", latestSeq: 3, sessions };
+    act(() => socket.serverEvent({ type: "rooms.changed", room: old }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    const child = {
+      ...sessions[1]!,
+      id: "00000000-0000-4000-8000-000000000013",
+      title: "并行校对",
+      firstSeq: 4,
+      latestSeq: 4,
+      unreadSeq: 4,
+    };
+    const latest = { ...old, sessions: [...sessions, child], latestSeq: 4 };
+    act(() => socket.serverEvent({ type: "rooms.changed", room: latest }));
+    fireEvent.click(row(child.title));
+    fireEvent.contextMenu(row(child.title));
+    fireEvent.click(screen.getByRole("menuitem", { name: "置顶" }));
+    draft("核对并行草稿");
+    await act(async () => release(jsonResponse({ room: old })));
+    expect(row(child.title)?.getAttribute("aria-current")).toBe("true");
+    expect(composer().value).toBe("核对并行草稿");
+    expect(JSON.parse(localStorage.getItem("superhive.session-pins")!)).toEqual([child.id]);
+    act(() => socket.serverEvent({ type: "rooms.changed", room: latest }));
+    fireEvent.click(row("主对话"));
+    fireEvent.click(row(child.title));
+    expect(composer().value).toBe("核对并行草稿");
+    expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  });
+
+  it.each(["侧栏", "全部", "计数", "标题"])(
+    "从%s打开删除确认，另一窗口删除最后一项后仍能逐层关闭并回焦",
+    async (source) => {
+      const { row, socket, sessions } = await renderRoomSessions(true);
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: { ...roomSummary("general"), sessions: sessions.slice(0, 2), latestSeq: 2 },
+        }),
+      );
+      const parent = row("设计稿").closest(".room-item")!.querySelector(".room-item-main")!;
+      const title = document.querySelector(".session-trigger")!;
+      if (source === "计数") fireEvent.click(screen.getByText("1 个子会话"));
+      if (source === "标题") fireEvent.click(title);
+      if (source === "全部") fireEvent.click(screen.getByText("查看全部会话"));
+      const list = screen.queryByRole("dialog");
+      fireEvent.click(within(list ?? document.body).getByLabelText("子话题「设计稿」的更多操作"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "删除子话题" }));
+      await screen.findByRole("alertdialog");
+      act(() =>
+        socket.serverEvent({
+          type: "rooms.changed",
+          room: roomSummary("general", { latestSeq: 1 }),
+        }),
+      );
+      const user = userEvent.setup();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      if (list) {
+        expect(document.activeElement).toBe(within(list).getByRole("searchbox"));
+        await user.tab();
+        expect(list.contains(document.activeElement)).toBe(true);
+        await user.keyboard("{Escape}");
+        expect(list.isConnected).toBe(false);
+      }
+      expect(document.activeElement).toBe(source === "计数" || source === "标题" ? title : parent);
+      expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    },
+  );
+
+  it("与主对话同名的子话题在两处列表和确认时显示编号，删除最后一项后计数入口回退到标题", async () => {
+    const { row, socket, sessions, a } = await renderRoomSessions(true);
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: {
+          ...roomSummary("general"),
+          sessions: [sessions[0]!, { ...sessions[1]!, title: "主对话" }],
+          latestSeq: 2,
+        },
+      }),
+    );
+    expect(row("主对话").textContent).toBe("主对话");
+    expect(row("主对话 · #2")).toBeTruthy();
+    fireEvent.click(screen.getByText("1 个子会话"));
+    const list = screen.getByRole("dialog");
+    fireEvent.click(within(list).getByLabelText("子话题「主对话 · #2」的更多操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除子话题" }));
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm.textContent).toContain("general / 主对话 · #2");
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({ id: a, room: roomSummary("general", { latestSeq: 1 }) }),
+    );
+    fireEvent.click(within(confirm).getByRole("button", { name: "删除子话题" }));
+    await waitFor(() => expect(document.activeElement).toBe(within(list).getByRole("searchbox")));
+    await userEvent.setup().keyboard("{Escape}");
+    expect(list.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.querySelector(".session-trigger"));
   });
 
   it("子话题菜单随着任务状态禁用和恢复删除，写入冲突不切换会话", async () => {

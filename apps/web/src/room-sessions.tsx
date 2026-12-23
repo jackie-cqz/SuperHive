@@ -228,8 +228,9 @@ function duplicateTitles(room: RoomSummary) {
   const seen = new Set<string>();
   const duplicates = new Set<string>();
   for (const item of room.sessions ?? []) {
-    if (seen.has(item.title)) duplicates.add(item.title);
-    seen.add(item.title);
+    const name = title(item);
+    if (seen.has(name)) duplicates.add(name);
+    seen.add(name);
   }
   return duplicates;
 }
@@ -255,9 +256,10 @@ function SessionRow({
   const entry = useRef<HTMLDivElement>(null);
   const [point, setPoint] = useState<Omit<ContextMenuState, "items">>();
   const [saving, setSaving] = useState(false);
-  const name = duplicate
-    ? title(item) + " · " + (item.firstSeq ? "#" + item.firstSeq : item.id.slice(-6))
-    : title(item);
+  const name =
+    child && duplicate
+      ? title(item) + " · " + (item.firstSeq ? "#" + item.firstSeq : item.id.slice(-6))
+      : title(item);
   const toggleLabel = item.archived ? t("恢复") : t("归档");
 
   // 归档、删除或重新排序会卸载入口。只在焦点仍留在这一行时回到同一列表。
@@ -288,6 +290,7 @@ function SessionRow({
           }
         : contextMenuPoint(event)),
       anchor: trigger,
+      keepFocusOnBlank: true,
       onReturnFocus: () =>
         (trigger.isConnected ? trigger : fallback)?.focus({ preventScroll: true }),
       scrollable: true,
@@ -296,7 +299,10 @@ function SessionRow({
 
   async function change(remove: boolean, click?: MouseEvent<HTMLButtonElement>) {
     if (!canManage || !child || saving || panel?.busy) return;
-    point?.anchor?.focus({ preventScroll: true });
+    const trigger = point?.anchor;
+    // 确认期间另一窗口可能删除这一行。卸载后无法再从入口找到原来的列表。
+    const fallbackFocus = trigger && listFallback(trigger);
+    trigger?.focus({ preventScroll: true });
     if (remove) {
       if (
         !(await confirmAction({
@@ -312,6 +318,7 @@ function SessionRow({
           ),
           confirmLabel: t("删除子话题"),
           danger: true,
+          fallbackFocus,
           ...(click ? { openingClick: click } : {}),
         }))
       )
@@ -333,6 +340,7 @@ function SessionRow({
         message: error instanceof Error ? error.message : String(error),
         confirmLabel: t("知道了"),
         acknowledge: true,
+        fallbackFocus,
       });
     } finally {
       setSaving(false);
@@ -444,7 +452,7 @@ export function SessionBranch({ directory, open }: { directory: SessionDirectory
           key={item.id}
           item={item}
           directory={directory}
-          duplicate={duplicates.has(item.title)}
+          duplicate={duplicates.has(title(item))}
         />
       ))}
       <Button size="sm" variant="ghost" onClick={(event) => open(event.currentTarget)}>
@@ -628,7 +636,7 @@ export function SessionDialog({
             key={item.id}
             directory={directory}
             item={item}
-            duplicate={duplicates.has(item.title)}
+            duplicate={duplicates.has(title(item))}
             panel={{ busy, toggle: () => void write(item) }}
           />
         ))

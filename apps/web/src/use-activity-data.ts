@@ -35,6 +35,7 @@ function applyTask(tasks: Map<string, Invocation>, invocation: Invocation) {
 type TaskRefresh = {
   changes: Map<string, Invocation>;
   removedRooms: Set<string>;
+  removedSessions: Set<string>;
 };
 
 /** 跨房间的数据：提及我的消息、各房间的 Agent 任务、搜索与用量；随全局事件更新 */
@@ -113,11 +114,16 @@ export function useActivityData({
     [authorizedJson],
   );
 
+  const mentionRequest = useRef(0);
+  const lastAppliedMention = useRef(0);
   const refreshMentions = useCallback(async () => {
     if (!username) return;
+    const request = ++mentionRequest.current;
     const payload = await authorizedJson<{ messages: ChatMessage[] }>(
       `/api/mentions?username=${encodeURIComponent(username)}`,
     );
+    if (request <= lastAppliedMention.current) return;
+    lastAppliedMention.current = request;
     setMentionMessages(payload.messages);
   }, [authorizedJson, username]);
 
@@ -125,12 +131,30 @@ export function useActivityData({
   const pendingRefreshes = useRef(new Set<TaskRefresh>());
   useEffect(() => {
     const pending = pendingRefreshes.current;
-    return () => pending.clear();
+    return () => {
+      lastAppliedMention.current = mentionRequest.current;
+      pending.clear();
+    };
   }, [authToken, base, username]);
+
+  // 目录已确认删除，立即按会话 ID 清理。补查即使失败，也不能让之前的快照还原正文。
+  const dropSessionActivity = useCallback((ids: ReadonlySet<string>) => {
+    lastAppliedMention.current = mentionRequest.current;
+    for (const request of pendingRefreshes.current)
+      for (const id of ids) request.removedSessions.add(id);
+    const keep = (item: ChatMessage | Invocation) => !item.sessionId || !ids.has(item.sessionId);
+    setMentionMessages((current) => current.filter(keep));
+    setInvocationMessages((current) => new Map([...current].filter(([, item]) => keep(item))));
+    setActiveInvocations((current) => new Map([...current].filter(([, item]) => keep(item))));
+  }, []);
 
   const refreshTasks = useCallback(async () => {
     const pending = pendingRefreshes.current;
-    const request: TaskRefresh = { changes: new Map(), removedRooms: new Set() };
+    const request: TaskRefresh = {
+      changes: new Map(),
+      removedRooms: new Set(),
+      removedSessions: new Set(),
+    };
     pending.add(request);
     try {
       const payload = await authorizedJson<{
@@ -144,10 +168,12 @@ export function useActivityData({
         if (!olderThan(item, tasks.get(item.id))) applyTask(tasks, item);
       }
       const messages = new Map(payload.messages.map((message) => [message.id, message]));
-      if (request.removedRooms.size) {
-        for (const [id, task] of tasks) if (request.removedRooms.has(task.roomId)) tasks.delete(id);
-        for (const [id, message] of messages)
-          if (request.removedRooms.has(message.roomId)) messages.delete(id);
+      if (request.removedRooms.size || request.removedSessions.size) {
+        const removed = (item: ChatMessage | Invocation) =>
+          request.removedRooms.has(item.roomId) ||
+          (item.sessionId && request.removedSessions.has(item.sessionId));
+        for (const [id, task] of tasks) if (removed(task)) tasks.delete(id);
+        for (const [id, message] of messages) if (removed(message)) messages.delete(id);
       }
       for (const earlier of pending) {
         if (earlier === request) break;
@@ -223,6 +249,7 @@ export function useActivityData({
         mentionTimer = debounced(mentionTimer, refreshMentions, 800);
       },
       onRoomDeleted: (roomId) => {
+        lastAppliedMention.current = mentionRequest.current;
         for (const request of pendingRefreshes.current) request.removedRooms.add(roomId);
         setActiveInvocations((current) => {
           const next = new Map(
@@ -304,6 +331,7 @@ export function useActivityData({
     mergeInvocation,
     onlineInvocationIds,
     loadUsage,
+    dropSessionActivity,
     refreshMentions,
     refreshTasks,
     searchMessages,

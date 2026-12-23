@@ -408,11 +408,11 @@ export function App({
   const readState = useReadState({ base, authToken, meta });
   const [sessionId, setSessionId] = useState<string>();
   const [sessionPanel, setSessionPanel] = useState<SessionPanel>();
-  const rememberSessionTitle = useReturnFocusOnClose(!!sessionPanel, (roomId) =>
+  const sessionTitleButton = (roomId: string) =>
     roomId === currentRoomId
       ? document.querySelector<HTMLButtonElement>("#main-content .session-trigger")
-      : null,
-  );
+      : null;
+  const rememberSessionTitle = useReturnFocusOnClose(!!sessionPanel, sessionTitleButton);
   const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>({});
   const [sessionPins, setSessionPins] = useState<Set<string>>(() => {
     try {
@@ -508,6 +508,7 @@ export function App({
     activeRoomCount,
     markRoomRead,
     upsertRoom,
+    applyRoomWrite,
     removeRoom,
     refreshRooms,
     markRoomReadNow,
@@ -1137,6 +1138,7 @@ export function App({
     mergeInvocation,
     onlineInvocationIds,
     loadUsage,
+    dropSessionActivity,
     refreshMentions,
     refreshTasks,
     searchMessages,
@@ -1178,8 +1180,8 @@ export function App({
       id: sessionId,
       select: setSessionId,
       browse: (trigger, archived = false) => {
-        // 恢复当前会话会卸载底部入口。关窗后若焦点丢失，退回同房间的会话标题。
-        if (archived) rememberSessionTitle(currentRoomId);
+        // 恢复归档或删掉最后一个子话题时，底部入口或计数会消失。
+        rememberSessionTitle(currentRoomId);
         setSessionPanel({ roomId: currentRoomId, trigger, archived });
       },
       create: (source) => setSessionPanel({ roomId: currentRoomId, create: true, source }),
@@ -2009,6 +2011,7 @@ export function App({
     if (currentRoom?.sessions !== before.find((item) => item.id === currentRoomId)?.sessions)
       setArtifactsEpoch((value) => value + 1);
     room.dropSessions(removed);
+    dropSessionActivity(removed);
     attentionRef.current?.markRoomsSeen([], removed);
     for (const pending of pendingRef.current?.pending ?? [])
       if (pending.payload.sessionId && removed.has(pending.payload.sessionId))
@@ -2501,7 +2504,7 @@ export function App({
 
   async function roomRequest(
     path: string,
-    method: string,
+    method: "POST" | "PATCH",
     body: Record<string, unknown>,
   ): Promise<RoomSummary> {
     if (!meta) throw new Error(t("尚未连接 Hive Server。"));
@@ -2523,6 +2526,7 @@ export function App({
       throw new Error(serverError(failure) ?? t("房间操作失败 ({0})", { 0: response.status }));
     }
     const payload = (await response.json()) as { room: RoomSummary };
+    applyRoomWrite(payload.room, method, body);
     if (body.agentChanges && local.enabled) void local.refreshAgents().catch(() => undefined);
     return payload.room;
   }
@@ -2543,7 +2547,6 @@ export function App({
         createdBy: username,
         ...(roomDialogWorkspace.trim() ? { workspace: roomDialogWorkspace.trim() } : {}),
       });
-      upsertRoom(room);
       closeRoomDialog();
       switchRoom(room.id);
     } catch (reason) {
@@ -2625,7 +2628,11 @@ export function App({
   function closeSessionPanel() {
     setSessionPanel(undefined);
     if (sessionPanel?.trigger)
-      returnFocus(sessionPanel.trigger.isConnected ? sessionPanel.trigger : sessionPanel.fallback);
+      returnFocus(
+        sessionPanel.trigger.isConnected
+          ? sessionPanel.trigger
+          : (sessionPanel.fallback ?? sessionTitleButton(sessionPanel.roomId)),
+      );
   }
   function selectSession(roomId: string, id: string) {
     if (room.sessionRemoved(id)) return;
@@ -3328,11 +3335,9 @@ export function App({
 
   async function setLeadAgent(name: string | null) {
     try {
-      upsertRoom(
-        await roomRequest(`/api/rooms/${encodeURIComponent(currentRoomId)}`, "PATCH", {
-          leadAgent: name,
-        }),
-      );
+      await roomRequest(`/api/rooms/${encodeURIComponent(currentRoomId)}`, "PATCH", {
+        leadAgent: name,
+      });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -3737,14 +3742,14 @@ export function App({
     setRoomDialogError(undefined);
     try {
       const workspace = roomDialogWorkspace.trim();
-      const updated = await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
+      const dialog = roomDialogRef.current;
+      await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
         name,
         ...(workspace !== (room.workspace ?? "") ? { workspace: workspace || null } : {}),
         ...leadPatchOf(room, roomDialogLead),
         ...agentChanges(),
       });
-      upsertRoom(updated);
-      closeRoomDialog();
+      if (dialog && roomDialogRef.current === dialog) closeRoomDialog();
     } catch (reason) {
       setRoomDialogError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -3804,11 +3809,11 @@ export function App({
     setRoomDialogBusy(true);
     setRoomDialogError(undefined);
     try {
-      const updated = await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
+      const dialog = roomDialogRef.current;
+      await roomRequest(`/api/rooms/${encodeURIComponent(room.id)}`, "PATCH", {
         archived,
       });
-      upsertRoom(updated);
-      closeRoomDialog();
+      if (dialog && roomDialogRef.current === dialog) closeRoomDialog();
       if (archived && room.id === currentRoomId) switchRoom("general");
     } catch (reason) {
       setRoomDialogError(reason instanceof Error ? reason.message : String(reason));

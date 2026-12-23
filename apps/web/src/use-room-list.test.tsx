@@ -93,6 +93,32 @@ afterEach(() => {
   setError.mockClear();
 });
 
+it("房间写入只更新提交的字段，迟到的创建或设置回包不还原已删话题和旧活动", async () => {
+  const earlier = {
+    ...room("general", 3),
+    sessions: [
+      { id: "gone", title: "旧话题", archived: false, firstSeq: 1, latestSeq: 2, unreadSeq: 2 },
+    ],
+  };
+  installRooms([earlier]);
+  const { result } = renderList({});
+  await waitFor(() => expect(result.current.rooms).toEqual([earlier]));
+  const pending = result.current.applyRoomWrite;
+  const latest = { ...room("general", 1), name: "新的名字", onlineCount: 8, latestSeq: 5 };
+  act(() => result.current.upsertRoom(latest));
+  act(() => pending(earlier, "POST", {}));
+  act(() =>
+    pending({ ...earlier, name: "旧的名字", leadAgent: "worker", leadMode: "manual" }, "PATCH", {
+      name: "旧的名字",
+      leadAgent: "worker",
+    }),
+  );
+  expect(result.current.rooms).toEqual([{ ...latest, leadAgent: "worker", leadMode: "manual" }]);
+  act(() => result.current.removeRoom("general"));
+  act(() => pending(earlier, "PATCH", { archived: true }));
+  expect(result.current.rooms).toEqual([]);
+});
+
 it("拉列表期间新建或删除子话题，迟到的响应不覆盖新目录，其他房间仍正常加载", async () => {
   const empty = room("general", 1);
   const full = {

@@ -36,6 +36,8 @@ export type ContextMenuState = {
   anchor?: HTMLElement;
   /** 从可切换的按钮打开时，同步展开状态，第二次点击由按钮自己关。 */
   onTriggerExpanded?: (open: boolean) => void;
+  /** 右键打开后点空白关闭，也保留列表行的焦点。 */
+  keepFocusOnBlank?: boolean;
   /** 列表滚动后，调用方可把焦点还给仍可见的内容。 */
   onReturnFocus?: (target: HTMLElement | undefined) => void;
 };
@@ -177,7 +179,8 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       // 消息在 shadow root 内，window 收到的 target 是宿主。不能在 click 前把按钮关掉又打开。
       if (menu.onTriggerExpanded && menu.anchor && event.composedPath().includes(menu.anchor))
         return;
-      if (menu.onTriggerExpanded && isBlankPointerDown(event)) event.preventDefault();
+      if ((menu.onTriggerExpanded || menu.keepFocusOnBlank) && isBlankPointerDown(event))
+        event.preventDefault();
       onClose();
     };
     // 只有菜单挂着的那一行跟着滚走了才关；对话流来新消息自己滚到底、别的面板刷新，不碰菜单
@@ -195,7 +198,7 @@ export function ContextMenu({ menu, onClose }: { menu: ContextMenuState; onClose
       window.removeEventListener("resize", onClose);
       window.removeEventListener("blur", onClose);
     };
-  }, [menu.anchor, menu.onTriggerExpanded, onClose]);
+  }, [menu.anchor, menu.onTriggerExpanded, menu.keepFocusOnBlank, onClose]);
 
   const run = (index: number, click?: MouseEvent<HTMLButtonElement>) => {
     const item = actions[index];
