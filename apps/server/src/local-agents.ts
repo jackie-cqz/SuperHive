@@ -2016,6 +2016,7 @@ export class LocalAgentSupervisor {
         access: request.access,
         cwd,
         model: request.model ?? null,
+        ...(request.inheritHistory === false ? { inheritHistory: false } : {}),
         ...(profileId ? { profileId } : {}),
         ...(request.mcpDisabled && MCP_SELECTABLE.has(request.provider)
           ? { mcpDisabled: [...new Set(request.mcpDisabled)].sort() }
@@ -2537,6 +2538,7 @@ export class LocalAgentSupervisor {
     return {
       id: config.id,
       ...(roomScope ? { roomScope } : {}),
+      ...(config.inheritHistory === false ? { inheritHistory: false } : {}),
       provider: config.provider,
       name: config.name,
       access: config.access,
@@ -2703,6 +2705,7 @@ export class LocalAgentSupervisor {
         ...(commandPath ? { PATH: commandPath } : {}),
         // token 走环境变量：命令行参数会被同机其他用户通过 ps 看到
         HIVE_AGENT_TOKEN: this.options.joinToken,
+        ...(config.inheritHistory === false ? { HIVE_JOIN_HISTORY: "0" } : {}),
         // 让子进程在 Hive Server 消失（包括被 kill -9）且一段时间内没有回来时自行退出，不留孤儿
         HIVE_SUPERVISOR_PID: String(process.pid),
       },

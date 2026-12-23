@@ -133,6 +133,7 @@ type LocalAgentRow = {
   pid?: number | null;
   pid_started_at?: string | null;
   mcp_disabled?: string | null;
+  inherit_history?: number;
   effort?: string | null;
   compact_window?: string | null;
   cache_ttl?: string | null;
@@ -143,6 +144,7 @@ type LocalAgentRow = {
 };
 
 export type LocalAgentConfig = {
+  inheritHistory?: boolean;
   profileId?: string;
   /** 实际运行的进程所用版本，用于 Server 交接后继续等待空闲切换。 */
   launchedProfile?: string;
@@ -223,6 +225,7 @@ function mapLocalAgent(row: LocalAgentRow): LocalAgentConfig {
     pidStartedAt: row.pid_started_at ?? null,
     ...(row.profile_id ? { profileId: row.profile_id } : {}),
     ...(row.launched_profile ? { launchedProfile: row.launched_profile } : {}),
+    ...(row.inherit_history === 0 ? { inheritHistory: false } : {}),
     mcpDisabled: parseNameList(row.mcp_disabled),
     effort: row.effort ?? null,
     compactWindow: parseCompactWindow(row.compact_window),
@@ -1129,6 +1132,10 @@ export class HiveDatabase {
     }
     if (!localAgentColumns.some((c) => c.name === "room_scope"))
       this.db.exec("ALTER TABLE local_agents ADD COLUMN room_scope TEXT");
+    if (!localAgentColumns.some((c) => c.name === "inherit_history"))
+      this.db.exec(
+        "ALTER TABLE local_agents ADD COLUMN inherit_history INTEGER NOT NULL DEFAULT 1",
+      );
     if (!localAgentColumns.some((column) => column.name === "pid")) {
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid INTEGER");
       this.db.exec("ALTER TABLE local_agents ADD COLUMN pid_started_at TEXT");
@@ -4431,8 +4438,8 @@ export class HiveDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO local_agents(id, provider, name, name_key, access, cwd, model, autostart, created_at, mcp_disabled, profile_id, inherit_history)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         config.id,
@@ -4446,6 +4453,7 @@ export class HiveDatabase {
         config.createdAt,
         JSON.stringify(config.mcpDisabled ?? []),
         config.profileId ?? null,
+        config.inheritHistory === false ? 0 : 1,
       );
     return config;
   }

@@ -60,6 +60,7 @@
   "存为独立配置": "Save as profile",
   "等待加入房间": "Waiting for a room",
   "全部未归档房间（含以后新建的房间）": "All unarchived rooms, including future rooms",
+  "首次接话时带上当前话题的近期消息": "Include recent messages from the current topic on the first turn",
   "指定房间": "Selected rooms",
   "未选中任何房间，Agent 将等待加入。": "No rooms selected. The agent will wait for a room.",
   "已排除未勾选的房间，仍会自动加入新房间。": "Unchecked rooms are excluded. The agent will still join new rooms.",

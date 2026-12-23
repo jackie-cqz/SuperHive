@@ -749,6 +749,23 @@ describe("public context budget", () => {
       ...overrides,
     });
 
+  it("budgets inherited mentions but preserves the current trigger and its reply chain", () => {
+    const parent = at(1, { content: "字".repeat(300) + "直接上文" });
+    const old = at(2, { content: "@agent " + "字".repeat(300) + "历史指令", mentions: ["agent"] });
+    const trigger = at(3, { content: "@agent 当前任务", replyToMessageId: parent.id });
+    const prompt = buildMentionPrompt({
+      messages: [parent, old, trigger],
+      triggers: [trigger],
+      agentName: "agent",
+      historyThroughSeq: 2,
+      contextBudgetTokens: 10,
+    });
+    expect(prompt).toContain("入房前的历史");
+    expect(prompt).toContain("直接上文");
+    expect(prompt).not.toContain("历史指令");
+    expect(prompt).toContain("当前任务");
+  });
+
   it("keeps the newest messages within budget, indexes the next ones and summarises the rest", () => {
     const history = Array.from({ length: 80 }, (_, index) => at(index + 1));
     const trigger = at(100, { content: "@agent 看看", mentions: ["agent"] });

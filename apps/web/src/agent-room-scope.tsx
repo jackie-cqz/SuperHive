@@ -26,8 +26,12 @@ export function AgentRoomPicker({
   current,
   value,
   onChange,
+  inheritHistory,
+  onHistoryChange,
   disabled,
 }: Rooms & {
+  inheritHistory?: boolean;
+  onHistoryChange?: (enabled: boolean) => void;
   value: AgentRoomScope | undefined;
   onChange: (scope: AgentRoomScope) => void;
   disabled: boolean;
@@ -70,6 +74,15 @@ export function AgentRoomPicker({
           ))}
         </div>
       ) : null}
+      {onHistoryChange && (
+        <label>
+          <Checkbox
+            checked={inheritHistory}
+            onChange={(event) => onHistoryChange(event.target.checked)}
+          />
+          {t("首次接话时带上当前话题的近期消息")}
+        </label>
+      )}
       {!active.some((room) => agentJoinsRoom(value, room.id)) && (
         <small>{t("未选中任何房间，Agent 将等待加入。")}</small>
       )}

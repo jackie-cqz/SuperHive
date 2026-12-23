@@ -182,6 +182,25 @@ describe("local agent routes", () => {
     return { app, spawner, session, owner };
   }
 
+  it("passes the room history opt-out only to the selected agent", async () => {
+    const { app, owner, spawner } = await setup();
+    for (const [name, options] of [
+      ["fresh", { inheritHistory: false }],
+      ["standard", {}],
+    ] as const) {
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider: "agy", name, access: "read-only", ...options },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.json().agent).toMatchObject({ name, ...options });
+    }
+    expect(spawner.children[0]!.env).toMatchObject({ HIVE_JOIN_HISTORY: "0" });
+    expect(spawner.children[1]!.env).not.toHaveProperty("HIVE_JOIN_HISTORY");
+  });
+
   async function profileFixture() {
     const home = mkdtempSync(path.join(tmpdir(), "hive-routing-"));
     const runtimeCredentials = new RuntimeCredentialStore({

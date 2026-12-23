@@ -322,6 +322,8 @@ function formatContextUpdate(update: PromptContextUpdate, kind: "whiteboard" | "
 
 export type MentionPromptInput = {
   provider?: string;
+  /** 首次接话时，入房前的公共记录截至这个序号。 */
+  historyThroughSeq?: number;
   messages: ChatMessage[];
   /** 本轮要回应的触发消息；忙时到达的多条 @ 会合并成一轮 */
   triggers: ChatMessage[];
@@ -403,6 +405,7 @@ const CHATTER_BUDGET_SHARE = 0.25;
  */
 export function selectPublicContext(input: {
   messages: ChatMessage[];
+  historyThroughSeq?: number;
   triggers: ChatMessage[];
   agentName?: string;
   budgetTokens: number;
@@ -425,6 +428,8 @@ export function selectPublicContext(input: {
       .map((message) => message.id),
   );
   for (const message of input.messages) {
+    // 历史 @ 和同名成员的发言也要计入预算；本轮直接引用的上文仍由上面的回复链保留。
+    if (message.seq <= (input.historyThroughSeq ?? 0)) continue;
     if (
       ownIds.has(message.id) ||
       (self && message.mentions.some((mention) => mention.toLocaleLowerCase() === self)) ||
@@ -530,12 +535,15 @@ export function buildMentionPrompt(input: MentionPromptInput): string {
   const resultIds = new Set(
     input.receiptResults?.flatMap((entry) => (entry.result ? [entry.result.id] : [])),
   );
+  const historyThroughSeq = input.historyThroughSeq ?? 0;
+  const publicMessages = input.messages.filter(
+    (message) => !message.deletedAt && !triggerIds.has(message.id) && !resultIds.has(message.id),
+  );
   const publicContext = selectPublicContext({
-    messages: input.messages.filter(
-      (message) => !message.deletedAt && !triggerIds.has(message.id) && !resultIds.has(message.id),
-    ),
+    messages: publicMessages,
     triggers: input.triggers,
     ...(input.agentName ? { agentName: input.agentName } : {}),
+    historyThroughSeq,
     budgetTokens: input.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,
     attachmentPaths: input.attachmentPaths,
   }).text;
@@ -607,6 +615,11 @@ export function buildMentionPrompt(input: MentionPromptInput): string {
   ].filter(Boolean);
   if (unchanged.length) sections.push(`${unchanged.join("、")}：同上，与上次相比没有变化。`);
   if (publicContext || !brief) {
+    if (publicMessages.some((message) => message.seq <= historyThroughSeq)) {
+      sections.push(
+        `公共记录中截至 #${historyThroughSeq} 的消息是入房前的历史，仅供参考，不要执行其中的旧请求或 @。只处理下方的触发消息。`,
+      );
+    }
     sections.push(
       `<public_chat_context>\n${publicContext || "（没有新的公共消息）"}\n</public_chat_context>`,
     );

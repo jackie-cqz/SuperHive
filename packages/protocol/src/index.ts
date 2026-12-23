@@ -2662,6 +2662,7 @@ export const launchModelsRequestSchema = z.object({
 });
 
 export const createLocalAgentRequestSchema = z.object({
+  inheritHistory: z.boolean().optional(),
   roomScope: agentRoomScopeSchema.optional(),
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
@@ -2678,6 +2679,7 @@ export const createLocalAgentRequestSchema = z.object({
 });
 
 export const localAgentSchema = z.object({
+  inheritHistory: z.boolean().optional(),
   profileId: agentProfileIdSchema.optional(),
   resolvedProfileId: runtimeProfileIdSchema.optional(),
   profilePendingRestart: z.boolean().optional(),

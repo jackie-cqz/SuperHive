@@ -4129,10 +4129,93 @@ describe("AgentBridge", () => {
     expect(direct.prompt).not.toContain("已派给你的消息仍由你接话");
   });
 
+  it("inherits only the current topic on first join, without moving the dispatch cursor", async () => {
+    const history = [
+      chat({ content: "前一个话题" }),
+      chat({ kind: "topic", content: "话题分隔", mentions: [] }),
+      chat({ content: "原定方案", mentions: [] }),
+      chat({ content: "@agent-a 之前的指令" }),
+      chat({ content: "撤回的内容", mentions: [] }),
+    ];
+    room.messages.push(...history);
+    await startBridge(undefined, [], history);
+    expect((await store.load())?.lastProcessedSeq).toBe(history.at(-1)!.seq);
+    room.messages[4] = { ...history[4]!, deletedAt: new Date().toISOString() };
+    const first = await completePromptTurn();
+    expect(first.prompt).toContain("原定方案");
+    expect(first.prompt).not.toContain("前一个话题");
+    expect(first.prompt).not.toContain("撤回的内容");
+    expect(first.prompt.split("<trigger_message>")[0]).toContain("之前的指令");
+    expect(first.prompt.split("<trigger_message>")[1]).not.toContain("之前的指令");
+    expect(room.statuses(history[3]!.id)).toEqual([]);
+    const next = await completePromptTurn();
+    expect(next.prompt).not.toContain("原定方案");
+  });
+
+  it("keeps the room snapshot boundary across a restart before the first turn", async () => {
+    const before = chat({ content: "快照之前", mentions: [] });
+    const first = chat({ content: "快照开头", mentions: [] });
+    seq += 200; // 其他房间的消息也占用 seq
+    const last = chat({ content: "快照结尾", mentions: [] });
+    room.messages.push(before, first, last);
+    await startBridge(undefined, [], [first, last]);
+    await bridge.stop();
+    await startBridge();
+    const { prompt } = await completePromptTurn();
+    expect(prompt).not.toContain("快照之前");
+    expect(prompt).toContain("快照开头");
+    expect(prompt).toContain("快照结尾");
+    expect(await store.load()).not.toHaveProperty("joinHistoryAfterSeq");
+  });
+
+  it("respects a newer room membership boundary before the first reply", async () => {
+    const old = chat({ content: "上次入房前的消息", mentions: [] });
+    room.messages.push(old);
+    await startBridge(undefined, [], [old]);
+    await bridge.stop();
+    const excluded = chat({ content: "@agent-a 被移出期间的消息" });
+    room.messages.push(excluded);
+    await startBridge(undefined, [], [old, excluded], { ...self, roomSinceSeq: excluded.seq });
+    room.messages.push(chat({ content: "重新加入后的消息", mentions: [] }));
+    const { prompt } = await completePromptTurn();
+    expect(prompt).not.toContain("上次入房前的消息");
+    expect(prompt).not.toContain("被移出期间的消息");
+    expect(prompt).toContain("重新加入后的消息");
+    expect(room.statuses(excluded.id)).toEqual([]);
+  });
+
+  it.each(["opt-out", "opt-out on restart", "new session", "new topic"])(
+    "skips pending join history on %s",
+    async (action) => {
+      const old = chat({ content: "加入前的背景", mentions: [] });
+      room.messages.push(old);
+      if (action === "opt-out on restart") {
+        await startBridge(undefined, [], [old]);
+        await bridge.stop();
+      }
+      if (action.startsWith("opt-out")) {
+        vi.stubEnv("HIVE_JOIN_HISTORY", "0");
+        onTestFinished(() => {
+          vi.unstubAllEnvs();
+        });
+      }
+      await startBridge(undefined, [], [old]);
+      if (action === "new session") {
+        room.handlers.onNewSession?.("00000000-0000-4000-8000-000000000016");
+        await waitUntil(() => room.newSessionAcks.length === 1);
+      }
+      if (action === "new topic") room.messages.push(chat({ kind: "topic", mentions: [] }));
+      room.messages.push(chat({ content: "入房后的新消息", mentions: [] }));
+      const { prompt } = await completePromptTurn();
+      expect(prompt).not.toContain("加入前的背景");
+      expect(prompt).toContain("入房后的新消息");
+    },
+  );
+
   it("picks up queued mentions on first join without replaying older chat", async () => {
+    const outOfWindow = chat({ content: "@agent-a 太早的排队提及" });
     const history = chat({ content: "@agent-a 早就处理过的旧消息" });
     const inWindow = chat({ content: "@agent-a 上线前就排队的" });
-    const outOfWindow = chat({ content: "@agent-a 太早的排队提及" });
     room.messages.push(outOfWindow, history, inWindow);
     const invocation = (message: ChatMessage, status: Invocation["status"]): Invocation => ({
       id: message.id.replace(/0000$/, "ffff"),
@@ -4151,6 +4234,9 @@ describe("AgentBridge", () => {
     );
     await waitUntil(() => responder.calls.length === 1);
     expect(responder.calls[0]!.prompt).toContain("上线前就排队的");
+    expect(responder.calls[0]!.prompt.match(/上线前就排队的/g)).toHaveLength(1);
+    expect(responder.calls[0]!.prompt).toContain("早就处理过的旧消息");
+    expect(responder.calls[0]!.prompt).not.toContain("太早的排队提及");
     expect(room.reports).toContainEqual(
       expect.objectContaining({ messageId: outOfWindow.id, status: "failed" }),
     );

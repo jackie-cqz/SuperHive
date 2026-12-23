@@ -58,6 +58,7 @@ type Draft = {
   name: string;
   manualName: boolean;
   roomScope?: AgentRoomScope;
+  inheritHistory?: boolean;
   cwd: string | undefined;
   access: AgentAccessMode | "";
   identity: string;
@@ -855,6 +856,7 @@ function LaunchForm({
           access: row.access,
           ...(rejoin ? { rejoinParticipantId: rejoin.participantId } : {}),
           ...(row.roomScope ? { roomScope: row.roomScope } : {}),
+          ...(row.inheritHistory === false ? { inheritHistory: false } : {}),
           ...(identity &&
           agentJoinsRoom(row.roomScope, identity.roomId) &&
           role !== (rejoin?.identity ?? "").trim()
@@ -1107,6 +1109,8 @@ function LaunchForm({
                   rooms={rooms}
                   current={identity.roomId}
                   value={draft.roomScope}
+                  inheritHistory={draft.inheritHistory !== false}
+                  onHistoryChange={(inheritHistory) => edit(draft, { inheritHistory })}
                   onChange={(roomScope) => edit(draft, { roomScope })}
                   disabled={submitting}
                 />
@@ -1142,6 +1146,7 @@ function LaunchForm({
           drafts.length === 1 &&
           !!drafts[0]?.access &&
           drafts[0].roomScope?.mode !== "selected" &&
+          drafts[0].inheritHistory !== false &&
           !launched.length &&
           !profileLoading &&
           !profileError &&

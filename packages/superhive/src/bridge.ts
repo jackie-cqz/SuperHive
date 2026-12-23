@@ -706,6 +706,8 @@ export class AgentBridge {
   async start(): Promise<void> {
     const existing = await this.store.load();
     this.stateExisted = Boolean(existing);
+    // 首次接话前也可能重启并关闭历史继承。
+    if (existing && process.env.HIVE_JOIN_HISTORY === "0") delete existing.joinHistoryAfterSeq;
     this.state =
       existing ??
       ({
@@ -1126,9 +1128,21 @@ export class AgentBridge {
         else this.leadMessages.delete(id);
       }
     }
+    // 入房前的公共消息只作首轮背景。seq 跨房间分配，用本房间快照的起点，
+    // 只存边界，等真正被叫到时再拉原文，以便撤回和话题分隔仍能生效。
+    const first = snapshot.messages[0];
+    if (!this.stateExisted && first && process.env.HIVE_JOIN_HISTORY !== "0") {
+      this.state.joinHistoryAfterSeq = first.seq - 1;
+    }
+    // 首轮接话前可能被移出再加回，不能沿用上一次入房的历史范围。
+    if (this.state.joinHistoryAfterSeq !== undefined && snapshot.self.roomSinceSeq) {
+      this.state.joinHistoryAfterSeq = Math.max(
+        this.state.joinHistoryAfterSeq,
+        snapshot.self.roomSinceSeq,
+      );
+    }
     if (!this.stateExisted) {
-      // 首次加入不回放历史聊天，但服务端仍为本 Agent 挂着的 queued 调用要接着做，
-      // 否则这些 @ 永远没人处理，最后被扫成"结果未知"
+      // 任务只接服务端仍为本 Agent 挂着的 queued 调用。
       for (const invocation of snapshot.invocations ?? [])
         if (invocation.agentId === this.ownParticipantId && invocation.laneKey)
           this.laneKeys.set(invocation.messageId, invocation.laneKey);
@@ -1648,6 +1662,7 @@ export class AgentBridge {
     const state = this.state;
     if (!state.newSessionRequested) return;
     delete state.newSessionRequested;
+    delete state.joinHistoryAfterSeq;
     const had = Boolean(state.threadId) || Boolean(state.parkedSessions?.length);
     delete state.parkedSessions;
     this.dropSession();
@@ -2133,7 +2148,8 @@ export class AgentBridge {
       // 还没开工：Server 连不上或卡住不回（读请求到时限放弃）时等它回来，不当成一次失败去累计重试次数
       const context = await this.whenOnline(
         "拉取这一轮的上下文",
-        () => this.room.fetchMessages(this.state.lastProcessedSeq),
+        () =>
+          this.room.fetchMessages(this.state.joinHistoryAfterSeq ?? this.state.lastProcessedSeq),
         { signal: active.controller.signal },
       );
       // 先落盘这次执行意图。目录和分道尚未选定，上一轮的工具记录仍由 pendingTools 保管。
@@ -2803,6 +2819,7 @@ export class AgentBridge {
       const resumedFor = new Map(
         active.messages.map((message) => [message.id, this.state.crashResumes?.[message.id] ?? 0]),
       );
+      delete this.state.joinHistoryAfterSeq;
       this.state.lastProcessedSeq = Math.max(
         this.state.lastProcessedSeq,
         context.latestSeq,
@@ -3751,8 +3768,11 @@ export class AgentBridge {
       loadReceiptResults(triggers, context, (seq, id) => this.room.fetchMessageAt(seq, id)),
       this.answeredQuestions(triggers, context),
     ]);
+    const historyThroughSeq =
+      this.state.joinHistoryAfterSeq === undefined ? 0 : this.state.lastProcessedSeq;
+    // 历史附件只给元数据，避免新成员首次接话就下载整段历史里的文件。
     const attachmentPaths = await this.attachmentPaths([
-      ...context,
+      ...context.filter((message) => message.seq > historyThroughSeq),
       ...triggers,
       ...receiptResults.flatMap((entry) => (entry.result ? [entry.result] : [])),
     ]);
@@ -3762,6 +3782,7 @@ export class AgentBridge {
     const prompt = buildMentionPrompt({
       ...this.dispatchFor(triggers),
       messages: context,
+      historyThroughSeq,
       triggers,
       receiptResults,
       answeredQuestions,

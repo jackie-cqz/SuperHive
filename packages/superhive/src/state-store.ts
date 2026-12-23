@@ -40,6 +40,8 @@ export type AgentState = {
    */
   lane?: string;
   lastProcessedSeq: number;
+  /** 首次加入的快照下界（不含），只用于首轮提示，绝不作为任务补拉游标。 */
+  joinHistoryAfterSeq?: number;
   processedMessageIds: string[];
   /** 已处理消息的原派发轮次，只存第二轮及以后。终态确认后仍可能收到停止请求。 */
   processedAttempts?: Record<string, number>;
