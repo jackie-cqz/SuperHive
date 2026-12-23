@@ -41,6 +41,17 @@ async function checkLayout() {
       throw Error(`点击 (${x}, ${y}) 未命中编辑区`);
   }
 
+  // 几条提醒来自同一个 Agent。横滑到每张卡片时，要能从「# 房间 · 详情」里认出房间。
+  const context = document.createElement("canvas").getContext("2d");
+  for (const body of document.querySelectorAll(
+    ".attention-toast-list .attention-toast-text > span",
+  )) {
+    const room = body.textContent.split(" · ")[0];
+    context.font = getComputedStyle(body).font;
+    if (body.getBoundingClientRect().width < context.measureText(room + "…").width)
+      throw Error(`提醒里看不全房间名 ${room}`);
+  }
+
   // 不能靠藏起提醒通过检查，跳转和关闭都得点得到。
   for (const selector of [
     ".attention-toast-open",
@@ -79,6 +90,7 @@ try {
         [844, 390],
         [390, 844],
         [720, 375],
+        [320, 480],
         [1280, 550],
       ]) {
         console.log(`${mode} ${rich ? "富文本" : "纯文本"} ${width}×${height}`);

@@ -279,7 +279,7 @@
    桌面端的独立窗口和旧版左下角浮层仍用各自的位置。 */
 .corner-dock-anchor > .corner-dock:not(.beside-remote):has(.attention-toast-list > *) {
   inset: calc(var(--header-height) + env(safe-area-inset-top)) 0 auto auto;
-  width: min(384px, 100%);
+  width: min(480px, 100%);
   container: toast-space / size;
   height: min(var(--message-list-height, 40dvh), 40dvh);
   padding: 0 12px;
@@ -317,6 +317,12 @@
 
 /* 浮在消息区时只占一排，保留横滑和键盘逐条查看。 */
 @container toast-space (height > 0px) {
+  /* 只有标题和房间名并排时才用满浮层宽度，其他卡片保持原宽。 */
+  .corner-dock > * {
+    align-self: flex-end;
+    width: min(360px, 100%);
+  }
+
   .attention-toasts:has(.attention-toast-list) {
     flex-direction: row;
     align-items: center;
@@ -365,6 +371,7 @@
 /* 横屏展开长草稿后可能只剩一行字的高度。房间名和标题并排，按钮的中心仍能点。 */
 @container toast-space (height < 62px) {
   .attention-toasts:has(.attention-toast-list) {
+    width: 100%;
     height: min(100cqh, 40px);
     padding-block: 0;
   }
@@ -380,11 +387,13 @@
 
   .attention-toast-list > .attention-toast {
     align-items: center;
+    min-width: min(160px, 100%);
   }
 
   .attention-toast-list .attention-toast-open {
     height: 100%;
-    padding-block: 0;
+    gap: 4px;
+    padding: 0 0 0 6px;
   }
 
   .attention-toast-list .attention-toast-text {
@@ -395,10 +404,17 @@
 
   .attention-toast-list strong {
     flex-shrink: 0;
-    max-width: 75%;
+    /* 给房间名和省略号留出空间，同时保住「等你决定」。 */
+    max-width: max(4.5em, 100% - 6em);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+}
+
+@container toast-space (height < 62px) and (width < 400px) {
+  .attention-toast-list .attention-toast-icon {
+    display: none;
   }
 }
 
