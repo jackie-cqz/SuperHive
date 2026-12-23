@@ -127,10 +127,16 @@ class FakeRoom {
   async fetchInstructions() {
     return "server rules";
   }
-  async fetchMessages(afterSeq: number) {
+  sessionSources = new Map<string, ChatMessage>();
+  async fetchMessages(afterSeq: number, sessionId = "all") {
     this.offline();
     const messages = this.messages.filter((message) => message.seq > afterSeq);
-    return { messages, latestSeq: this.messages.at(-1)?.seq ?? afterSeq };
+    const sessionSource = this.sessionSources.get(sessionId);
+    return {
+      messages,
+      latestSeq: this.messages.at(-1)?.seq ?? afterSeq,
+      ...(sessionSource ? { sessionSource } : {}),
+    };
   }
   async fetchMessageAt(messageSeq: number, id: string) {
     return this.messages.find((message) => message.seq === messageSeq && message.id === id);
@@ -826,6 +832,81 @@ describe("AgentBridge", () => {
     expect(state).toMatchObject({ workspace: checkout, threadId: "task-thread" });
     expect(state?.parkedSessions?.map((item) => item.threadId)).toEqual(["room-thread"]);
   });
+
+  it("brings only the chosen source message into a fresh child thread once", async () => {
+    await startBridge({ ...baseState(), threadId: "main-thread" });
+    const source = chat({ content: "shared requirement", mentions: [] });
+    room.sessionSources.set("child", source);
+    room.messages.push(source, chat({ content: "unselected history", mentions: [] }));
+    for (let i = 0; i < 2; i++) {
+      const mention = chat({ content: "@agent-a review", sessionId: "child" });
+      room.messages.push(mention);
+      room.handlers.onMention(mention, mention.seq, false);
+      await waitUntil(() => responder.calls.length === i + 1);
+      const call = responder.calls[i]!;
+      expect(call.threadId).toBe(i === 0 ? undefined : "child-thread");
+      expect(call.prompt.includes("shared requirement")).toBe(i === 0);
+      expect(call.prompt).not.toContain("unselected history");
+      responder.finish("ok", "child-thread");
+      await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    }
+  });
+
+  it.each(["0", "1"])(
+    "isolates three room sessions across steering, restart and a topic reset (task lanes %s)",
+    async (mode) => {
+      vi.stubEnv("HIVE_TASK_LANES", mode);
+      try {
+        await startBridge({ ...baseState(), threadId: "room-thread" });
+        const mention = (id: string, steer = false) => {
+          const message = chat({
+            content: "@agent-a scope-" + id,
+            ...(id === "main" ? {} : { sessionId: id }),
+          });
+          room.messages.push(message);
+          room.handlers.onMention(message, message.seq, false, steer);
+          return message;
+        };
+        let index = 0;
+        const finish = async (
+          message: ChatMessage,
+          expected: string | undefined,
+          thread: string,
+        ) => {
+          await waitUntil(() => responder.calls.length === index + 1);
+          const call = responder.calls[index++]!;
+          expect(call.threadId).toBe(expected);
+          expect(call.prompt).toContain("scope-" + (message.sessionId ?? "main"));
+          for (const id of ["A", "B", "C", "main"])
+            if (id !== (message.sessionId ?? "main"))
+              expect(call.prompt).not.toContain("scope-" + id);
+          responder.finish("done", thread);
+          await waitUntil(() => room.statuses(message.id).includes("completed"));
+        };
+        const a = mention("A");
+        await waitUntil(() => responder.calls.length === 1);
+        const b = mention("B", true);
+        const c = mention("C");
+        await finish(a, undefined, "thread-A");
+        await finish(b, undefined, "thread-B");
+        await finish(c, undefined, "thread-C");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await bridge.stop();
+        await startBridge();
+        await finish(mention("main"), "room-thread", "room-thread");
+        room.messages.push(
+          chat({ sessionId: "B", content: "new topic", kind: "topic", mentions: [] }),
+        );
+        await finish(mention("C"), "thread-C", "thread-C");
+        await finish(mention("B"), undefined, "new-thread-B");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await finish(mention("main"), "room-thread", "room-thread");
+        await finish(mention("B"), "new-thread-B", "new-thread-B");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("runs a delegated subtask in its own session lane and keeps the room session", async () => {
     await startBridge({ ...baseState(), threadId: "room-thread" });
@@ -4528,7 +4609,7 @@ describe("AgentBridge", () => {
   it("hive join 接进来的：声明 settings 能力，网页上推的模型和强度从下一轮起用，清掉后回到启动参数", async () => {
     remote = new RemoteAgentControl({ provider: "codex", log: (line) => bridgeLogs.push(line) });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["settings", "models", "new-session"]);
+    expect(roomOptions?.features).toEqual(["settings", "models", "new-session", "room-sessions"]);
     await completePromptTurn();
     expect(responder.calls[0]!.model).toBeUndefined();
     bridgeLogs.length = 0;
@@ -4561,10 +4642,10 @@ describe("AgentBridge", () => {
     });
   });
 
-  it("本机 Server 管着的（有设置文件）不声明 settings 能力，只声明认换新会话", async () => {
+  it("本机 Server 管着的（有设置文件）不声明 settings 能力，声明换新会话和房间子会话", async () => {
     await writeSettings({ model: "gpt-main" });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["new-session"]);
+    expect(roomOptions?.features).toEqual(["new-session", "room-sessions"]);
   });
 
   it("never switches models on its own; a retired model fails right away with a hint", async () => {

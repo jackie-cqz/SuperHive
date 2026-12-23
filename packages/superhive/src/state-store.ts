@@ -36,10 +36,12 @@ export type AgentState = {
   threadId?: string;
   /**
    * 当前会话属于哪一道（见 docs/research/task-scoped-sessions.md）：没有就是房间主对话 main，
-   * 否则是开启那件子任务的委派调用 ID。别的道的会话收在 parkedSessions 里。
+   * 子会话以 session/编号/ 开头，委派再按调用 ID 分道。别的道的会话收在 parkedSessions 里。
    */
   lane?: string;
   lastProcessedSeq: number;
+  /** 房间全局游标用来补派，提示词另按主对话、各子会话分别增量读取。 */
+  roomSessionSeqs?: Record<string, number>;
   processedMessageIds: string[];
   /** 已处理消息的原派发轮次，只存第二轮及以后。终态确认后仍可能收到停止请求。 */
   processedAttempts?: Record<string, number>;
@@ -117,7 +119,7 @@ export type AgentState = {
   /** 当前会话有多长：决定主道要不要换新（见 lane-renewal.ts） */
   sessionStats?: SessionStats;
   /**
-   * 换到别的任务目录时先收起来的会话（每个目录一段，最多 8 段）：回到原目录时接回，
+   * 换到别的任务目录时先收起来的会话（每个房间对话分别保留自己的目录和委派）：回到原目录时接回，
    * 不用丢掉原来那段对话。开了新话题后收起的作废。
    */
   parkedSessions?: ParkedSession[];

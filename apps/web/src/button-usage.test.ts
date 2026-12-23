@@ -35,6 +35,10 @@ const RAW_BUTTON_CLASSES = new Set([
   "app-dialog-scrim",
   // 列表行、卡片、条目：整块可点
   "room-item-main",
+  // 房间会话列表行、顶栏标题和摘要跳转链接
+  "session-row",
+  "session-trigger",
+  "session-link",
   "room-item-manage",
   "worktree-switcher-row",
   "workspace-tree-row",

@@ -761,6 +761,7 @@ const roomParamsSchema = z.object({
  */
 const messagesQuerySchema = z
   .object({
+    sessionId: z.union([z.string().uuid(), z.literal("main"), z.literal("all")]).optional(),
     messageId: z.string().uuid().optional(),
     afterSeq: z.coerce.number().int().min(0).optional(),
     beforeSeq: z.coerce.number().int().min(1).optional(),
@@ -1370,6 +1371,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     for (const connection of connections) {
       const participant = connection.participant;
       if (!participant) continue;
+      if (
+        participant.type === "agent" &&
+        "message" in event &&
+        typeof event.message === "object" &&
+        event.message.sessionId &&
+        !connection.features?.includes(AGENT_FEATURES.roomSessions)
+      )
+        continue;
       if (participant.roomId === roomId) deliver(connection);
       else if (
         overview &&
@@ -1602,9 +1611,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   function broadcastRoomActivity(roomId: string): void {
+    const sessions = database.sessions(roomId);
     broadcastAll({
       type: "room.activity",
       roomId,
+      ...(sessions.length ? { sessions } : {}),
       latestSeq: database.latestSeq(roomId),
       unreadSeq: database.unreadSeq(roomId),
       onlineCount: database.onlineCount(roomId),
@@ -3960,6 +3971,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const target = onlineAgent(message.roomId, agent.username);
     if (!target) return;
     const invocation = database.getInvocationFor(message.id, agent.id);
+    if (message.sessionId && !target.features?.includes(AGENT_FEATURES.roomSessions)) {
+      if (invocation && invocation.status === "queued")
+        emitInvocation(
+          database.updateInvocation(invocation.id, {
+            status: "failed",
+            finishedAt: new Date(clock()).toISOString(),
+            detail: "请升级 Agent 的 Bridge 后重试子会话任务。",
+          }),
+        );
+      return;
+    }
     if (invocation?.gitHandoff && target.gitProject !== invocation.gitHandoff.project) {
       emitInvocation(
         database.updateInvocation(invocation.id, {
@@ -4014,7 +4036,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (invocation.status !== "queued") {
       throw new HiveError("STEER_UNAVAILABLE", serverText("error.steer.notQueued"));
     }
-    const running = runningInvocations(agent, invocation.id);
+    const running = runningInvocations(agent, invocation.id).filter(
+      (item) => item.sessionId === message.sessionId,
+    );
     if (running.length === 0) {
       throw new HiveError(
         "STEER_UNAVAILABLE",
@@ -4235,7 +4259,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     imHub.onMessageCreated(message);
     if (message.kind === "topic") {
       supersedeStale(message.roomId);
-      forgetAgentSessions(message.roomId);
+      if (!message.sessionId) forgetAgentSessions(message.roomId);
     }
     // 房间提示（自动设了主 Agent）只是告知：不推进调用，也不唤醒任何人
     if (message.kind === "notice") return result;
@@ -4388,7 +4412,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           message.kind !== "schedule" &&
           !answered &&
           (options.steer === true || autoSteers(agent)) &&
-          runningInvocations(agent, invocation.id).length > 0);
+          runningInvocations(agent, invocation.id).some(
+            (item) => item.sessionId === message.sessionId,
+          ));
       if (steer && !answeredInTurn) {
         emitInvocation(
           database.updateInvocation(invocation.id, {
@@ -4918,11 +4944,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   function withdrawQuestion(
     agent: Participant,
     input: { questionMessageId: string; reason: string },
+    sessionId?: string,
   ): { question: ChatMessage; invocation?: Invocation; already: boolean } {
     const question = database.getMessage(input.questionMessageId);
     if (
       !question ||
       question.roomId !== agent.roomId ||
+      question.sessionId !== sessionId ||
       question.kind !== "question" ||
       question.deletedAt
     ) {
@@ -7488,7 +7516,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       emitInvocation(invocation);
     }
     if (report.contextSeq !== undefined) {
-      inboxCursors.set(agent.id, Math.max(inboxCursors.get(agent.id) ?? 0, report.contextSeq));
+      inboxCursors.set(
+        agent.id,
+        Math.max(inboxCursors.get(agent.id, invocation.sessionId) ?? 0, report.contextSeq),
+        invocation.sessionId,
+      );
     }
     // 用量先记账，与调用后续状态如何落定无关：迟到或已停止的回合同样花了钱
     if (report.usage) {
@@ -7628,12 +7660,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return;
     }
     if (isTerminal(invocation)) return;
+    const reported = report.replyMessageId ? database.getMessage(report.replyMessageId) : undefined;
+    const replyMessageId =
+      reported && reported.roomId === agent.roomId && reported.sessionId === invocation.sessionId
+        ? reported.id
+        : undefined;
     // 提问后这一轮正常结束：保持等人回答，只记下回复与结束时间；失败或停止照常落定
     if (invocation.status === "waiting_human" && report.status === "completed") {
       emitInvocation(
         database.updateInvocation(invocation.id, {
           finishedAt: now,
-          ...(report.replyMessageId ? { replyMessageId: report.replyMessageId } : {}),
+          ...(replyMessageId ? { replyMessageId } : {}),
         }),
       );
       return;
@@ -7647,7 +7684,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         reportDetail(report) ??
         terminalDetail(invocation, report.status),
       failure: report.failure,
-      ...(report.replyMessageId ? { replyMessageId: report.replyMessageId } : {}),
+      ...(replyMessageId ? { replyMessageId } : {}),
     });
     const cleaned =
       report.detailText?.key === "bridge.worktreeCleaned" && finished.status === "completed"
@@ -7796,27 +7833,34 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    * 下次调用会把游标重置到最新，重启前后那段消息 Agent 就再也收不到了
    */
   const inboxCursors = {
-    get: (agentId: string) => database.getInboxCursor(agentId),
-    set: (agentId: string, seq: number) => database.setInboxCursor(agentId, seq),
+    get: (agentId: string, sessionId?: string) => database.getInboxCursor(agentId, sessionId),
+    set: (agentId: string, seq: number, sessionId?: string) =>
+      database.setInboxCursor(agentId, seq, sessionId),
   };
 
-  function takeInbox(agent: Participant): InboxDigest | undefined {
-    const cursor = inboxCursors.get(agent.id);
+  function takeInbox(agent: Participant, sessionId?: string): InboxDigest | undefined {
+    const scope = sessionId ?? "main";
+    const cursor = inboxCursors.get(agent.id, sessionId);
     if (cursor === undefined) {
-      inboxCursors.set(agent.id, database.latestSeq(agent.roomId));
+      inboxCursors.set(agent.id, database.latestSeq(agent.roomId, scope), sessionId);
       return undefined;
     }
     const fresh = database
-      .getMessages(agent.roomId, cursor, 200)
+      .getMessages(
+        agent.roomId,
+        Math.max(cursor, database.currentTopicSeq(agent.roomId, scope) - 1),
+        200,
+        scope,
+      )
       .filter((message) => !message.deletedAt && message.senderId !== agent.id);
-    const latest = database.latestSeq(agent.roomId);
+    const latest = database.latestSeq(agent.roomId, scope);
     if (fresh.length === 0) {
-      inboxCursors.set(agent.id, Math.max(cursor, latest));
+      inboxCursors.set(agent.id, Math.max(cursor, latest), sessionId);
       return undefined;
     }
     // 飞书群刷屏时不让闲聊挤掉 @ 了它的消息：不是闲聊的先列，闲聊只附最近几条
     const picked = pickInbox(fresh)!;
-    inboxCursors.set(agent.id, picked.cursorSeq);
+    inboxCursors.set(agent.id, picked.cursorSeq, sessionId);
     const name = agent.username.toLocaleLowerCase();
     return {
       messages: picked.messages.map((message) => {
@@ -7916,6 +7960,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ? input.task
       : `@${target.username} ${input.task}`;
     const existing = database.findMessageByClientId(requester.id, input.clientMessageId);
+    if (existing && parent && existing.sessionId !== parent.sessionId)
+      throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
     let gitHandoff = existing?.gitHandoff;
     if (
       existing &&
@@ -8013,9 +8059,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   async function waitForInvocation(
     caller: Participant,
     input: { invocationId: string; timeoutMs: number; signal: AbortSignal },
+    sessionId?: string,
   ): Promise<Record<string, unknown>> {
     const deadline = Date.now() + input.timeoutMs;
     const id = input.invocationId;
+    // 不让别的会话的等待占用回执或带回其它会话的结果。
+    const target = database.getInvocation(id);
+    if (!target || target.roomId !== caller.roomId || target.sessionId !== sessionId)
+      throw new HiveError("INVOCATION_NOT_FOUND", serverText("error.invocation.notInRoom"));
     activeWaits.set(id, (activeWaits.get(id) ?? 0) + 1);
     try {
       return await pollInvocation(caller, input, deadline);
@@ -10612,6 +10663,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const principal = requestPrincipal(request);
       return principal ? uploaderOf(principal) : "admin";
     };
+    // 本次工具调用（包括等待后附上的新消息）固定使用发起那一轮的会话。
+    const trigger = inferExecutingParent(participant);
+    const sessionId = trigger?.sessionId;
+    const scope = sessionId ?? "main";
     const mcpServer = createHiveMcpServer({
       roomId: participant.roomId,
       username: participant.username,
@@ -10620,26 +10675,35 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         messages: database
           .getMessages(
             participant.roomId,
-            Math.max(afterSeq, database.currentTopicSeq(participant.roomId) - 1),
+            Math.max(afterSeq, database.currentTopicSeq(participant.roomId, scope) - 1),
             limit,
+            scope,
           )
           .filter((message) => !message.deletedAt),
-        latestSeq: database.latestSeq(participant.roomId),
+        latestSeq: database.latestSeq(participant.roomId, scope),
       }),
       readMessage: (id) => {
         const message = database.getMessage(id);
+        const topic = database.currentTopicSeq(participant.roomId, scope);
+        // 长消息在提示中可能只有索引。只允许补读创建时明确带进来的那一条。
+        const source =
+          sessionId &&
+          !topic &&
+          database.session(participant.roomId, sessionId)?.source_message_id === id;
         if (
           !message ||
           message.roomId !== participant.roomId ||
           message.deletedAt ||
-          message.seq < database.currentTopicSeq(participant.roomId)
+          (message.sessionId !== sessionId && !source) ||
+          message.seq < topic
         ) {
           throw new HiveError("MESSAGE_NOT_FOUND", serverText("error.message.unreadable"));
         }
         return message;
       },
       questionReplyId: (question) => {
-        if (!question.parentMessageId || question.withdrawn) return undefined;
+        if (question.sessionId !== sessionId || !question.parentMessageId || question.withdrawn)
+          return undefined;
         const task = database.getInvocationFor(question.parentMessageId, question.senderId);
         if (
           task?.questionMessageId !== question.id ||
@@ -10656,6 +10720,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           reply.deletedAt ||
           reply.kind ||
           reply.roomId !== question.roomId ||
+          reply.sessionId !== question.sessionId ||
           reply.seq <= question.seq ||
           reply.createdAt > task.finishedAt ||
           reply.senderId !== question.senderId ||
@@ -10690,11 +10755,19 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       },
       listMembers: () => participantsOf(participant.roomId),
       sendMessage: async ({ progress, toImGroup, attachmentIds, ...input }) => {
+        if (
+          trigger &&
+          input.parentMessageId &&
+          database.getMessage(input.parentMessageId)?.sessionId !== sessionId
+        )
+          throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         // 发进群：先核对是房主本人发起的任务、房间有现在能发的群，不行就整条都不发（房间里也不出现）
         const requester = toImGroup ? imGroupPostTask(participant).requester : undefined;
         if (toImGroup) imHub.checkGroupPost(participant.roomId);
         // 重试同一条（同一个 clientMessageId）直接用已发的那条，不再复制附件
         const sent = database.findMessageByClientId(participant.id, input.clientMessageId);
+        if (sent && trigger && sent.sessionId !== sessionId)
+          throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         const files =
           !sent && attachmentIds?.length
             ? await reattachForAgent(participant, mcpUploader(), attachmentIds)
@@ -10709,7 +10782,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             { fromTool: true },
           ).message;
         } else {
-          const parent = inferExecutingParent(participant);
+          const parent = trigger;
           message = createAndDispatchMessage(
             participant,
             { ...input, ...files, ...(parent ? { parentMessageId: parent.id } : {}) },
@@ -10841,12 +10914,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         }
         return worktrees.remove(workspace, input);
       },
-      takeInbox: () => takeInbox(participant),
+      takeInbox: () => takeInbox(participant, sessionId),
       markRead: (seq) =>
-        inboxCursors.set(participant.id, Math.max(inboxCursors.get(participant.id) ?? 0, seq)),
+        inboxCursors.set(
+          participant.id,
+          Math.max(inboxCursors.get(participant.id, sessionId) ?? 0, seq),
+          sessionId,
+        ),
       invoke: (input) => invokeOnce(participant, input),
       askHuman: (input) => askHuman(participant, input),
-      withdrawQuestion: (input) => withdrawQuestion(participant, input),
+      withdrawQuestion: (input) => withdrawQuestion(participant, input, sessionId),
       now: clock,
       timeZone: serverTimeZone,
       createSchedule: (input) => createSchedule(participant, input),
@@ -10856,7 +10933,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       postToRoom: (input) => postToRoomForAgent(participant, input),
       setIdentity: (input) => setIdentityForAgent(participant, input),
       formatScheduleTime,
-      wait: (input) => waitForInvocation(participant, input),
+      wait: (input) => waitForInvocation(participant, input, sessionId),
       readAttachment: (input) => readAttachmentForAgent(participant, input),
       reportError: (error, tool) =>
         recordServerError(error, `MCP ${tool || "?"}`, participant.roomId),
@@ -10976,6 +11053,53 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   }
 
+  app.post<{ Params: { roomId: string } }>(
+    "/api/rooms/:roomId/sessions",
+    async (request, reply) => {
+      const roomId = request.params.roomId;
+      const principal = guard(request, reply, roomId);
+      if (!principal) return reply;
+      if (principal.kind === "guest" && principal.access.kind !== "human")
+        return reply.code(403).send(errorText(serverText("error.auth.roomForbidden")));
+      const room = database.getRoom(roomId);
+      if (!room || room.archivedAt)
+        return reply.code(404).send(errorText(serverText("error.room.notFoundOrArchived")));
+      const body = z
+        .union([
+          z
+            .object({
+              title: z.string().trim().min(1).max(80),
+              sourceMessageId: z.string().uuid().optional(),
+            })
+            .strict(),
+          z.object({ id: z.string().uuid(), archived: z.boolean() }).strict(),
+        ])
+        .safeParse(request.body);
+      if (!body.success)
+        return reply.code(400).send(errorText(serverText("error.request.invalid")));
+      try {
+        const input = body.data;
+        if ("id" in input && principal.kind !== "admin")
+          return reply
+            .code(403)
+            .send({ ...errorText(serverText("error.auth.ownerOnly")), code: "OWNER_ONLY" });
+        const id =
+          "id" in input
+            ? input.id
+            : database.createSession(roomId, input.title, input.sourceMessageId);
+        if ("id" in input && !database.archiveSession(roomId, id, input.archived))
+          return reply.code(404).send(errorText(serverText("error.request.invalid")));
+        const summary = withBranch(room);
+        broadcastAll({ type: "rooms.changed", room: summary });
+        return { id, sessions: summary.sessions };
+      } catch (error) {
+        if (error instanceof HiveError)
+          return reply.code(400).send(errorText(serverText("error.request.invalid")));
+        throw error;
+      }
+    },
+  );
+
   app.get<{
     Params: { roomId: string };
     Querystring: { afterSeq?: string; beforeSeq?: string; limit?: string; messageId?: string };
@@ -10990,17 +11114,32 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (query.data.messageId && (!anchor || anchor.roomId !== params.data.roomId))
       return reply.code(404).send({ ...errorText(serverText("error.request.invalid")) });
     const roomId = params.data.roomId;
+    // 未升级的 Bridge 只读主对话。新版在追赶全房间派发时显式请求 all。
+    const requested = query.data.sessionId ?? (anchor ? "all" : "main");
+    const scope = requested === "all" ? undefined : requested;
+    const session = scope && scope !== "main" ? database.session(roomId, scope) : undefined;
+    if (
+      (scope && scope !== "main" && !session) ||
+      (scope && anchor && (anchor.sessionId ?? "main") !== scope)
+    )
+      return reply.code(404).send(errorText(serverText("error.request.invalid")));
+    const source =
+      session?.source_message_id && !database.currentTopicSeq(roomId, scope)
+        ? database.getMessage(session.source_message_id)
+        : undefined;
     return {
+      ...(source && !source.deletedAt && source.roomId === roomId ? { sessionSource: source } : {}),
       messages:
         query.data.beforeSeq === undefined
           ? database.getMessages(
               roomId,
               anchor ? anchor.seq - 1 : (query.data.afterSeq ?? 0),
               query.data.limit,
+              scope,
             )
-          : database.getMessagesBefore(roomId, query.data.beforeSeq, query.data.limit),
-      latestSeq: database.latestSeq(roomId),
-      firstSeq: database.firstSeq(roomId),
+          : database.getMessagesBefore(roomId, query.data.beforeSeq, query.data.limit, scope),
+      latestSeq: database.latestSeq(roomId, scope),
+      firstSeq: database.firstSeq(roomId, scope),
       ...optionalSeq("prunedThrough", database.prunedThrough(roomId)),
     };
   });
@@ -11752,6 +11891,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
    */
   const roomBranches = new Map<string, string | undefined>();
   function withBranch(room: RoomSummary): RoomSummary {
+    const sessions = database.sessions(room.id);
+    if (sessions.length) room = { ...room, sessions };
     const pins = roomPins();
     const pinIndex = pins.indexOf(room.id);
     const imGroups = imStore.groupsOfRoom(room.id).length;
@@ -11907,7 +12048,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const reader = readerOf(principal);
     const rooms = Object.fromEntries(
       Object.entries(database.readPositions(reader)).filter(([roomId]) =>
-        canAccessRoom(principal, roomId),
+        canAccessRoom(principal, roomId.split("/")[0]!),
       ),
     );
     const schedulesSeenAt = database.getSetting(schedulesSeenKey(reader));
@@ -11938,7 +12079,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       reader,
       Object.fromEntries(
         Object.entries(body.data.rooms ?? {}).filter(([roomId]) =>
-          canAccessRoom(principal, roomId),
+          canAccessRoom(principal, roomId.split("/")[0]!),
         ),
       ),
       now,
@@ -12139,10 +12280,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       // 每个进二十多个房间，按网页的完整快照算（全房间 200 条调用、白板、待办、定时）会把主线程占满几秒，
       // 监听队列溢出、新连接被重置，Agent 跟着重试又加重负担。白板、待办、定时 Agent 用工具按需读
       const agent = participant.type === "agent";
-      const messages = database.getRecentMessages(roomId);
+      const legacyAgent = agent && !connection.features?.includes(AGENT_FEATURES.roomSessions);
+      const messages = database.getRecentMessages(roomId, 100, legacyAgent ? "main" : undefined);
       const invocations = visibleInvocations(
         agent
-          ? database.listAgentInvocations(roomId, participant.id)
+          ? database
+              .listAgentInvocations(roomId, participant.id)
+              .filter((item) => !legacyAgent || !item.sessionId)
           : database.listInvocations(roomId),
       );
       // 新调用按派发时的标记接话。只为旧版未落定的调用补算，避免重连时逐条查库。
@@ -12205,6 +12349,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           "session",
           "tools",
           "room.switch",
+          AGENT_FEATURES.roomSessions,
           "new-session",
           ...(agent && connection.principal?.kind === "admin"
             ? ["quota", AGENT_FEATURES.quotaPools]
@@ -13005,11 +13150,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           });
           return;
         }
+        if (
+          event.sessionId &&
+          database.session(participant.roomId, event.sessionId)?.archived !== 0
+        ) {
+          send(socket, {
+            type: "error",
+            code: "SESSION_UNAVAILABLE",
+            ...wsText(serverText("error.request.invalid")),
+          });
+          return;
+        }
         const started = serverText("topic.started", { name: participant.username });
         createAndDispatchMessage(participant, {
           content: zhText(started),
           text: started,
           clientMessageId: `topic-${randomUUID()}`,
+          ...(event.sessionId ? { sessionId: event.sessionId } : {}),
           kind: "topic",
         });
         return;
@@ -13055,6 +13212,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       try {
         // 重发同一条消息（断线重试）直接返回已有结果，附件此时已经绑定在那条消息上
         const sent = database.findMessageByClientId(participant.id, event.clientMessageId);
+        if (sent && event.sessionId && sent.sessionId !== event.sessionId)
+          throw new HiveError("SESSION_MISMATCH", serverText("error.request.invalid"));
         if (sent) {
           send(socket, { type: "message.created", message: sent });
           return;
@@ -13087,6 +13246,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           {
             content: event.content,
             clientMessageId: event.clientMessageId,
+            ...(event.sessionId ? { sessionId: event.sessionId } : {}),
             ...(event.replyToMessageId ? { replyToMessageId: event.replyToMessageId } : {}),
             ...(event.parentMessageId ? { parentMessageId: event.parentMessageId } : {}),
             ...(event.quotedMessageId ? { quotedMessageId: event.quotedMessageId } : {}),

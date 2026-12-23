@@ -21,6 +21,59 @@ describe("HiveDatabase", () => {
 
   afterEach(() => db.close());
 
+  it("keeps sparse histories, source references and inbox positions scoped through archive and clear", () => {
+    const source = db.createMessage(human, {
+      clientMessageId: "original",
+      content: "Brief",
+    }).message;
+    const other = db.upsertParticipant({ roomId: "other", username: "Other", type: "human" });
+    expect(() => db.createSession(other.roomId, "copy", source.id)).toThrow(HiveError);
+    const a = db.createSession(human.roomId, "A", source.id);
+    const b = db.createSession(human.roomId, "B");
+    expect(() =>
+      db.createMessage(other, { clientMessageId: "bad", content: "hello", sessionId: a }),
+    ).toThrow(HiveError);
+    for (let i = 1; i <= 120; i++)
+      db.createMessage(human, {
+        clientMessageId: String(i),
+        content: String(i),
+        sessionId: i % 40 ? b : a,
+      });
+    expect(
+      db.getMessagesBefore("general", Number.MAX_SAFE_INTEGER, 2, a).map((m) => m.content),
+    ).toEqual(["80", "120"]);
+    expect(db.getMessages("general", 0, 100, "main").map((m) => m.id)).toEqual([source.id]);
+    expect(db.archiveSession("other", a, true)).toBe(false);
+    expect(db.archiveSession("general", a, true)).toBe(true);
+    expect(() =>
+      db.createMessage(human, { clientMessageId: "archived", content: "hello", sessionId: a }),
+    ).toThrow(HiveError);
+    const parent = db.getMessages("general", 0, 1, a)[0]!;
+    expect(() =>
+      db.createMessage(agentA, {
+        parentMessageId: parent.id,
+        clientMessageId: "wrong",
+        content: "reply",
+        sessionId: b,
+      }),
+    ).toThrow(HiveError);
+    expect(
+      db.createMessage(agentA, {
+        parentMessageId: parent.id,
+        clientMessageId: "reply",
+        content: "ok",
+      }).message.sessionId,
+    ).toBe(a);
+    db.setInboxCursor(agentA.id, 120, a);
+    expect(db.getInboxCursor(agentA.id, b)).toBeUndefined();
+    expect(db.getInboxCursor(agentA.id, a)).toBe(120);
+    db.deleteMessage(human, source.id);
+    expect(db.sessions("general").find((item) => item.id === a)?.source).toBeUndefined();
+    db.clearRoom("general");
+    expect(db.sessions("general")).toEqual([]);
+    expect(db.getInboxCursor(agentA.id, a)).toBeUndefined();
+  });
+
   it("pages backwards by seq within one room through the room/seq index", () => {
     const other = db.upsertParticipant({ roomId: "other", username: "Bob", type: "human" });
     const seqs: number[] = [];

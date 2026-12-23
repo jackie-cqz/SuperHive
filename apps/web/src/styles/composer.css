@@ -87,7 +87,13 @@
   outline: none;
 }
 
+.composer textarea:placeholder-shown {
+  white-space: var(--composer-placeholder-wrap, pre-wrap);
+  mask-image: var(--composer-placeholder-mask, none);
+}
+
 .composer textarea::placeholder {
+  white-space: var(--composer-placeholder-wrap, pre-wrap);
   color: var(--text-tertiary);
 }
 

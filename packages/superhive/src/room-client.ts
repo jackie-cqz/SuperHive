@@ -384,12 +384,17 @@ export class RoomClient {
     return response.text();
   }
 
-  async fetchMessageAt(seq: number, id: string): Promise<ChatMessage | undefined> {
+  async fetchMessageAt(
+    seq: number,
+    id: string,
+    sessionId?: string,
+  ): Promise<ChatMessage | undefined> {
     const url = new URL(
       `/api/rooms/${encodeURIComponent(this.options.roomId)}/messages`,
       this.options.serverUrl,
     );
     url.searchParams.set("afterSeq", String(seq - 1));
+    if (sessionId) url.searchParams.set("sessionId", sessionId);
     url.searchParams.set("limit", "1");
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${this.options.token}` },
@@ -397,7 +402,9 @@ export class RoomClient {
     });
     if (!response.ok) throw new Error(`无法读取子任务结果 (${response.status})`);
     const payload = (await response.json()) as MessagesResponse;
-    return payload.messages.find((message) => message.id === id && message.seq === seq);
+    return payload.messages.find(
+      (message) => message.id === id && message.seq === seq && message.sessionId === sessionId,
+    );
   }
 
   /** 按 ID 读一条消息（不知道序号时用，例如手打回复的提问）；不在本房间或读不到时返回 undefined */
@@ -418,7 +425,8 @@ export class RoomClient {
     return payload.messages.find((message) => message.id === id);
   }
 
-  async fetchMessages(afterSeq: number): Promise<{ messages: ChatMessage[]; latestSeq: number }> {
+  async fetchMessages(afterSeq: number, sessionId = "all"): Promise<MessagesResponse> {
+    let sessionSource: ChatMessage | undefined;
     const all: ChatMessage[] = [];
     let cursor = afterSeq;
     let latestSeq = afterSeq;
@@ -428,6 +436,7 @@ export class RoomClient {
         this.options.serverUrl,
       );
       url.searchParams.set("afterSeq", String(cursor));
+      url.searchParams.set("sessionId", sessionId);
       url.searchParams.set("limit", "500");
       // 每一页各自计时：卡住的那一页按时限放弃，已经拉到的页不白等
       const response = await fetch(url, {
@@ -437,12 +446,13 @@ export class RoomClient {
       if (!response.ok) throw new Error(`无法补拉公共消息 (${response.status})`);
       const payload = (await response.json()) as MessagesResponse;
       all.push(...payload.messages);
+      sessionSource = payload.sessionSource;
       latestSeq = payload.latestSeq;
       const last = payload.messages.at(-1);
       if (!last || payload.messages.length < 500) break;
       cursor = last.seq;
     }
-    return { messages: all, latestSeq };
+    return { messages: all, latestSeq, ...(sessionSource ? { sessionSource } : {}) };
   }
 
   get supportsUsageReceipts(): boolean {

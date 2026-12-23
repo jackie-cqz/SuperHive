@@ -991,6 +991,7 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
       username: string,
       participantType: "human" | "agent",
       gitProject?: string,
+      features?: string[],
     ) => {
       const peer = await TestPeer.connect(`ws://127.0.0.1:${port}/ws`);
       peers.push(peer);
@@ -1000,6 +1001,7 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
         participantType,
         ...(gitProject ? { gitProject } : {}),
         roomId: "general",
+        ...(features ? { features } : {}),
         token: "test-token",
       });
       const snapshot = await peer.next((event) => event.type === "room.snapshot");
@@ -1024,6 +1026,131 @@ describe("invocation lifecycle, budgets, whiteboard and inbox", () => {
     const client = new Client({ name: "hive-mcp-test", version: "0.1.0" });
     return { client, connect: () => client.connect(transport as unknown as Transport) };
   }
+
+  it("keeps session history, MCP tools, pending questions, receipts and read positions scoped", async () => {
+    const { join, port, app } = await startRoom();
+    const { peer: alice } = await join("Alice", "human");
+    const { peer: helper } = await join("helper", "agent", undefined, ["room-sessions"]);
+    const { peer: worker } = await join("worker", "agent", undefined, ["room-sessions"]);
+    const headers = { authorization: "Bearer test-token" };
+    const url = "/api/rooms/general/sessions";
+    const post = async (payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url, headers, payload });
+    const say = async (content: string, sessionId?: string, steer = false) => {
+      const clientMessageId = randomUUID();
+      alice.send({ type: "message.send", content, clientMessageId, sessionId, steer });
+      const event = await alice.next(
+        (e) => e.type === "message.created" && e.message.clientMessageId === clientMessageId,
+      );
+      if (event.type !== "message.created") throw new Error("missing message");
+      return event.message;
+    };
+    const source = await say("source to continue");
+    const a: string = (await post({ title: "A", sourceMessageId: source.id })).json().id;
+    const b: string = (await post({ title: "B" })).json().id;
+    expect((await post({ title: "nested", parentId: a })).statusCode).toBe(400);
+    expect((await post({ title: "none", sourceMessageId: randomUUID() })).statusCode).toBe(400);
+    expect(
+      (await app.inject({ method: "POST", url, payload: { title: "denied" } })).statusCode,
+    ).toBe(401);
+    const main = await say("main private");
+    const first = await say("@helper first", a);
+    expect(await helper.next((e) => e.type === "agent.mentioned")).toMatchObject({
+      message: { sessionId: a },
+    });
+    helper.send({
+      type: "invocation.report",
+      messageId: first.id,
+      status: "running",
+      contextSeq: first.seq,
+    });
+    await alice.next((e) => e.type === "invocation.updated" && e.invocation.status === "running");
+    const side = await say("@helper side private", b, true);
+    const next = await helper.next((e) => e.type === "agent.mentioned");
+    expect(next).toMatchObject({ message: { sessionId: b } });
+    expect(next).not.toHaveProperty("steer");
+    const get = async (query: string) =>
+      (await app.inject({ url: "/api/rooms/general/messages?" + query, headers })).json();
+    expect((await get("sessionId=" + a)).sessionSource.id).toBe(source.id);
+    expect((await get("sessionId=" + b)).messages.map((m: ChatMessage) => m.id)).toEqual([side.id]);
+    expect((await get("afterSeq=0")).messages.map((m: ChatMessage) => m.id)).toContain(main.id);
+    expect((await get("afterSeq=0")).messages.map((m: ChatMessage) => m.id)).not.toContain(side.id);
+    const rooms = {
+      general: side.seq,
+      ["general/" + a]: side.seq,
+      ["general/" + randomUUID()]: side.seq,
+    };
+    expect(
+      (
+        await app.inject({ method: "PUT", url: "/api/read-state", headers, payload: { rooms } })
+      ).json().rooms,
+    ).toEqual({ general: main.seq, ["general/" + a]: first.seq });
+    const api = mcpClient(port, "helper");
+    await api.connect();
+    try {
+      const call = (name: string, args: Record<string, unknown>) =>
+        api.client.callTool({ name, arguments: args });
+      const result = await call("hive_room_read", { afterSeq: 0 });
+      expect(JSON.stringify(result)).toContain("first");
+      expect(JSON.stringify(result)).not.toContain("private");
+      expect(JSON.stringify(await call("hive_room_read", { messageId: source.id }))).toContain(
+        "source to continue",
+      );
+      expect((await call("hive_room_read", { messageId: main.id })).isError).toBe(true);
+      expect((await call("hive_room_read", { messageId: side.id })).isError).toBe(true);
+      const queued = await alice.next(
+        (e) => e.type === "invocation.updated" && e.invocation.messageId === side.id,
+      );
+      if (queued.type !== "invocation.updated") throw new Error("missing queued task");
+      expect(
+        (await call("hive_wait", { invocationId: queued.invocation.id, timeoutSeconds: 1 }))
+          .isError,
+      ).toBe(true);
+      expect(
+        (await call("hive_message_send", { parentMessageId: side.id, content: "wrong thread" }))
+          .isError,
+      ).toBe(true);
+
+      expect((await call("hive_invoke", { agent: "worker", task: "check" })).isError).not.toBe(
+        true,
+      );
+      const work = await worker.next((e) => e.type === "agent.mentioned");
+      if (work.type !== "agent.mentioned") throw new Error("missing work");
+      expect(work.message.sessionId).toBe(a);
+      worker.send({ type: "invocation.report", messageId: work.message.id, status: "running" });
+      worker.send({ type: "invocation.report", messageId: work.message.id, status: "completed" });
+      expect(
+        await helper.next((e) => e.type === "agent.mentioned" && e.message.kind === "receipt"),
+      ).toMatchObject({ message: { sessionId: a } });
+      const ask = await call("hive_ask_human", { question: "choose", options: ["one", "two"] });
+      expect(ask.isError).not.toBe(true);
+      const question = await alice.next(
+        (e) => e.type === "message.created" && e.message.kind === "question",
+      );
+      if (question.type !== "message.created") throw new Error("missing question");
+      expect(question.message.sessionId).toBe(a);
+      expect((await post({ id: a, archived: true })).statusCode).toBe(200);
+      alice.send({
+        type: "question.answer",
+        questionMessageId: question.message.id,
+        clientMessageId: "answer",
+        selected: ["A"],
+      });
+      expect(
+        await helper.next((e) => e.type === "agent.mentioned" && !!e.message.answer),
+      ).toMatchObject({ message: { sessionId: a } });
+      expect((await post({ id: a, archived: false })).statusCode).toBe(200);
+      alice.send({ type: "topic.start", sessionId: a });
+      await alice.next(
+        (e) =>
+          e.type === "message.created" && e.message.kind === "topic" && e.message.sessionId === a,
+      );
+      expect(await get("sessionId=" + a)).not.toHaveProperty("sessionSource");
+      expect((await get("sessionId=" + b)).messages).toHaveLength(1);
+    } finally {
+      await api.client.close();
+    }
+  });
 
   it("托管 Agent 只加入所选房间，建房选择与编辑范围共用持久化规则", async () => {
     const directory = mkdtempSync(path.join(tmpdir(), "hive-room-scope-"));

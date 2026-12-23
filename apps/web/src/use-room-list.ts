@@ -1,3 +1,4 @@
+import { sessionReadKey } from "@superhive/protocol";
 import {
   useCallback,
   useEffect,
@@ -175,8 +176,7 @@ export function useRoomList({
    * 回到前台时再补记
    */
   const markRoomRead = useCallback(
-    (roomId: string) => {
-      const seq = latestSeqRef.current;
+    (roomId: string, seq = latestSeqRef.current) => {
       if (seq <= 0 || document.visibilityState !== "visible") return;
       advanceReadSeqs({ [roomId]: seq });
     },
@@ -204,7 +204,13 @@ export function useRoomList({
     setRooms(sortRooms(payload.rooms));
     setRoomsLoaded(true);
     // 已读位置和 Server 对齐（打开页面、重连时）；对不上只影响未读标记，不报错
-    void syncReadState(payload.rooms.map((room) => room.id)).catch(() => undefined);
+    void syncReadState(
+      payload.rooms.flatMap((room) =>
+        room.sessions?.length
+          ? room.sessions.map((item) => sessionReadKey(room.id, item.id))
+          : [room.id],
+      ),
+    ).catch(() => undefined);
   }, [authToken, base, meta, syncReadState]);
   refreshRoomsRef.current = refreshRooms;
 
@@ -217,7 +223,15 @@ export function useRoomList({
 
   /** 「标为已读」：房间菜单是一个，分组菜单是组里所有房间 */
   function markRoomReadNow(...targets: RoomSummary[]) {
-    advanceReadSeqs(Object.fromEntries(targets.map((room) => [room.id, room.latestSeq])));
+    advanceReadSeqs(
+      Object.fromEntries(
+        targets.flatMap((room) =>
+          room.sessions?.length
+            ? room.sessions.map((item) => [sessionReadKey(room.id, item.id), item.latestSeq])
+            : [[room.id, room.latestSeq]],
+        ),
+      ),
+    );
   }
 
   return {

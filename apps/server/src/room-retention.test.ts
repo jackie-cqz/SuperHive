@@ -432,6 +432,31 @@ describe("按保留设置删旧消息", () => {
     expect(await run({ days: 7, scope: "all" })).toBe(50);
   });
 
+  it("跨会话清理分别保留主对话和子会话的最新话题分隔", async () => {
+    const t = setup({ batchSize: 2 });
+    const a = t.database.createSession("lab", "A");
+    const b = t.database.createSession("lab", "B");
+    const topics = [a, undefined, a, b].map((sessionId, i) => {
+      const { message } = t.database.createMessage(t.rd, {
+        clientMessageId: "topic" + i,
+        content: "new",
+        kind: "topic",
+        ...(sessionId ? { sessionId } : {}),
+      });
+      t.age(message.id, 60);
+      return message.id;
+    });
+    t.recent();
+    const outcome = await t.pruner.prune({
+      roomId: "lab",
+      before: retentionCutoff(7, Date.now()),
+      scope: "all",
+    });
+    expect(outcome.messages).toBe(1);
+    expect(t.ids()).not.toContain(topics[0]);
+    for (const id of topics.slice(1)) expect(t.ids()).toContain(id);
+  });
+
   it("最近 100 条一律不删，开过新话题也一样；当前话题的分隔线不删，话题里的照常删", async () => {
     const t = setup();
     // 新话题之前的 60 条（都超过了期限）、分隔线、话题里的 50 条：最近 100 条横跨新话题前后

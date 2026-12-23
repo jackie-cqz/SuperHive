@@ -208,6 +208,8 @@ export function MessageList({
   openContextMenu,
   locateMessageFromMarkdown,
   onRecordTodo,
+  onContinueSession,
+  onQuoteInMain,
   dockPreview,
   setRetryModelFor,
   localAgentFor,
@@ -259,6 +261,8 @@ export function MessageList({
   /** 消息、执行中卡片的右键菜单：和成员右键用同一个菜单组件 */
   openContextMenu: MenuOpener;
   locateMessageFromMarkdown: (target: { messageId: string; messageSeq: number }) => void;
+  onContinueSession?: ((message: ChatMessage) => void) | undefined;
+  onQuoteInMain?: ((message: ChatMessage) => void) | undefined;
   onRecordTodo?: ((message: ChatMessage) => Promise<void>) | undefined;
   dockPreview: DockPreview;
   setRetryModelFor: Dispatch<SetStateAction<Invocation | undefined>>;
@@ -731,6 +735,8 @@ export function MessageList({
             releaseBottomPin={scroll.releaseBottomPin}
             locateMessageFromMarkdown={locateMessageFromMarkdown}
             onRecordTodo={onRecordTodo}
+            onContinueSession={onContinueSession}
+            onQuoteInMain={onQuoteInMain}
             dockPreview={dockPreview}
             canViewWorkspace={canViewWorkspace}
             openWorkspaceFor={openWorkspaceFor}
@@ -1032,6 +1038,8 @@ function MessageItem({
   releaseBottomPin,
   locateMessageFromMarkdown,
   onRecordTodo,
+  onContinueSession,
+  onQuoteInMain,
   dockPreview,
   canViewWorkspace,
   openWorkspaceFor,
@@ -1077,6 +1085,8 @@ function MessageItem({
   revealRecap: (invocationId: string) => void;
   releaseBottomPin: () => void;
   locateMessageFromMarkdown: (target: { messageId: string; messageSeq: number }) => void;
+  onContinueSession?: ((message: ChatMessage) => void) | undefined;
+  onQuoteInMain?: ((message: ChatMessage) => void) | undefined;
   onRecordTodo?: ((message: ChatMessage) => Promise<void>) | undefined;
   dockPreview: DockPreview;
   canViewWorkspace: boolean;
@@ -1277,6 +1287,14 @@ function MessageItem({
         viewChanges:
           message.senderType === "agent" && canViewWorkspace && currentRoomWorkspace
             ? () => openWorkspaceFor(message.senderName)
+            : undefined,
+        continueSession:
+          onContinueSession && !readOnly && !message.deletedAt
+            ? () => onContinueSession(message)
+            : undefined,
+        quoteInMain:
+          onQuoteInMain && !readOnly && !message.deletedAt && !mailNotice
+            ? () => onQuoteInMain({ ...message, content: bodyContent })
             : undefined,
         recordTodo: onRecordTodo && !readOnly ? () => void onRecordTodo(message) : undefined,
         retries: (readOnly ? [] : own)

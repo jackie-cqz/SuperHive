@@ -68,6 +68,7 @@ export type Participant = {
 export type GitHandoff = { project: string; branch: string; sha: string; excluded: number };
 
 export type ChatMessage = {
+  sessionId?: string;
   id: string;
   roomId: string;
   seq: number;
@@ -149,13 +150,25 @@ export type Attachment = {
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export type MessagesResponse = {
+  sessionSource?: ChatMessage;
   messages: ChatMessage[];
   latestSeq: number;
   /** 房间现存最早一条的 seq（没有消息为 0）；旧服务端不带 */
   firstSeq?: number;
 };
 
+export type RoomSession = {
+  id: string;
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unreadSeq: number;
+  source?: ChatMessage["quote"];
+};
+
 export type RoomSummary = {
+  sessions?: RoomSession[];
   id: string;
   name: string;
   createdAt: string;
@@ -183,6 +196,7 @@ export type InvocationStatus =
 
 /** 服务端对一次 @ 唤醒的追踪记录（Agent 侧只用到其中一部分字段） */
 export type Invocation = {
+  sessionId?: string;
   gitHandoff?: GitHandoff;
   gitHead?: string;
   /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
@@ -283,6 +297,7 @@ export type AgentUsage = UsageBuckets & {
 };
 
 export type AgentReplyEvent = {
+  sessionId?: string;
   type: "message.send";
   content: string;
   clientMessageId: string;
@@ -434,6 +449,7 @@ export type ServerEvent =
  * AGENT_FEATURES.newSession 一致
  */
 export const NEW_SESSION_FEATURE = "new-session";
+export const ROOM_SESSIONS_FEATURE = "room-sessions";
 
 /* 与 @superhive/protocol 的 maskMarkdownCode / maskQuotePairs / maskQuotedText / parseMentions 保持一致 */
 /**

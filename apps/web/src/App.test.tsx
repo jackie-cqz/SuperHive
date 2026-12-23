@@ -2396,6 +2396,112 @@ describe("App mention autocomplete", () => {
     expect(within(memberMenu).getByRole("menuitem", { name: "查看 Agent 任务" })).toBeTruthy();
   });
 
+  it("keeps messages, unread, pending sends and drafts in their room sessions", async () => {
+    localStorage.setItem("superhive.username", "Alice");
+    localStorage.setItem("superhive.send-shortcut", "enter");
+    resetHardwareKeyboardForTest();
+    render(<App />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const socket = FakeWebSocket.instances[0]!;
+    const self = participant("00000000-0000-4000-8000-000000000001", "Alice", "human");
+    const a = "00000000-0000-4000-8000-000000000011";
+    const b = "00000000-0000-4000-8000-000000000012";
+    const message = (seq: number, content: string, sessionId?: string): ChatMessage => ({
+      id: "00000000-0000-4000-8000-00000000002" + seq,
+      roomId: "general",
+      seq,
+      content,
+      senderId: self.id,
+      senderName: "Alice",
+      senderType: "human",
+      mentions: [],
+      traceId: self.id,
+      hopCount: 0,
+      createdAt: self.joinedAt,
+      ...(sessionId ? { sessionId } : {}),
+    });
+    const sessions = ["main", a, b].map((id, index) => ({
+      id,
+      title: ["", "设计稿", "发布包"][index]!,
+      firstSeq: index + 1,
+      latestSeq: index + 1,
+      unreadSeq: index + 1,
+      archived: false,
+      ...(id === a
+        ? { source: { messageId: message(1, "").id, seq: 1, senderName: "Alice" } }
+        : {}),
+    }));
+    act(() => socket.open());
+    await act(async () =>
+      socket.serverEvent({
+        type: "room.snapshot",
+        self,
+        participants: [self],
+        messages: [message(1, "原始需求"), message(2, "设计正文", a), message(3, "发布正文", b)],
+        latestSeq: 3,
+      }),
+    );
+    act(() =>
+      socket.serverEvent({
+        type: "rooms.changed",
+        room: { ...roomSummary("general"), latestSeq: 3, sessions },
+      }),
+    );
+    // jsdom 没有布局和滚动实现。
+    document.querySelector<HTMLElement>(".message-list")!.scrollTo = vi.fn();
+    const list = () => document.querySelector(".message-list")!.shadowRoot!;
+    const row = (title: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>(".session-branch .session-row")].find(
+        (button) => button.textContent?.includes(title),
+      )!;
+    const composer = () => screen.getByLabelText<HTMLTextAreaElement>("消息");
+    const draft = (value: string) => fireEvent.change(composer(), { target: { value } });
+    expect(list().textContent).toContain("原始需求");
+    expect(list().textContent).not.toContain("设计正文");
+    draft("主对话草稿");
+    expect(row("设计稿").querySelector(".room-unread")).toBeTruthy();
+    fireEvent.click(row("设计稿"));
+    expect(list().textContent).toContain("设计正文");
+    expect(list().textContent).not.toContain("发布正文");
+    expect(row("设计稿").querySelector(".room-unread")).toBeNull();
+    expect(row("发布包").querySelector(".room-unread")).toBeTruthy();
+    expect(composer().value).toBe("");
+    draft("设计草稿");
+    fireEvent.click(row("发布包"));
+    draft("发布消息");
+    fireEvent.keyDown(composer(), { key: "Enter", code: "Enter" });
+    const sent = socket.sent
+      .map((raw) => JSON.parse(raw))
+      .reverse()
+      .find((event) => event.type === "message.send");
+    expect(sent).toMatchObject({ sessionId: b, content: "发布消息" });
+    expect(list().querySelector("[data-pending-id]")).toBeTruthy();
+    fireEvent.click(row("设计稿"));
+    expect(list().querySelector("[data-pending-id]")).toBeNull();
+    expect(composer().value).toBe("设计草稿");
+    fireEvent.click(screen.getByRole("button", { name: "原消息 #1" }));
+    await waitFor(() => expect(composer().value).toBe("主对话草稿"));
+    expect(list().textContent).toContain("原始需求");
+    const trigger = screen.getByRole("button", { name: "查看全部会话" });
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "general 的会话" });
+    fireEvent.change(within(dialog).getByRole("searchbox"), { target: { value: "发布" } });
+    expect(within(dialog).queryByText("设计稿")).toBeNull();
+    fireEvent.click(within(dialog).getByText("发布包"));
+    expect(screen.queryByRole("dialog", { name: "general 的会话" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(list().textContent).toContain("发布正文");
+    const original = list().querySelector<HTMLElement>("[data-message-id]")!;
+    fireEvent.contextMenu(original, { clientX: 120, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "引用到主对话" }));
+    await waitFor(() => expect(composer().value).toContain("主对话草稿"));
+    expect(composer().value).toContain("发布正文");
+    expect(list().textContent).toContain("原始需求");
+    expect(
+      socket.sent.map((raw) => JSON.parse(raw)).filter((event) => event.type === "message.send"),
+    ).toHaveLength(1);
+  });
+
   it("先显示自己发的消息：确认后原地换成正式消息，久等不到可重试，被拒可放回输入框", async () => {
     localStorage.setItem("superhive.username", "Alice");
     localStorage.setItem("superhive.send-shortcut", "enter");

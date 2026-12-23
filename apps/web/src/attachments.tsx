@@ -48,6 +48,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export type QueuedAttachment = {
+  sessionId?: string;
   localId: string;
   file: File;
   name: string;
@@ -89,12 +90,14 @@ export function useAttachmentQueue(options: {
   base: string;
   token: string | undefined;
   roomId: string;
+  sessionId?: string | undefined;
 }) {
-  const { base, token, roomId } = options;
-  const [items, setItems] = useState<QueuedAttachment[]>([]);
+  const { base, token, roomId, sessionId } = options;
+  const [allItems, setItems] = useState<QueuedAttachment[]>([]);
+  const items = allItems.filter((item) => item.sessionId === sessionId);
   const requests = useRef(new Map<string, XMLHttpRequest>());
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+  const itemsRef = useRef(allItems);
+  itemsRef.current = allItems;
 
   const patch = useCallback((localId: string, update: Partial<QueuedAttachment>) => {
     setItems((current) =>
@@ -144,7 +147,7 @@ export function useAttachmentQueue(options: {
 
   const add = useCallback(
     (files: File[]): string | undefined => {
-      const current = itemsRef.current;
+      const current = itemsRef.current.filter((item) => item.sessionId === sessionId);
       const room = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
       if (room <= 0) return t("一条消息最多 {0} 个附件", { 0: MAX_ATTACHMENTS_PER_MESSAGE });
       let notice: string | undefined;
@@ -167,6 +170,7 @@ export function useAttachmentQueue(options: {
         const name = nameForPastedFile(file, index);
         const isImage = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
         accepted.push({
+          ...(sessionId ? { sessionId } : {}),
           localId: createClientMessageId(),
           file,
           name,
@@ -182,7 +186,7 @@ export function useAttachmentQueue(options: {
       }
       return notice;
     },
-    [start],
+    [start, sessionId],
   );
 
   const remove = useCallback(
@@ -216,35 +220,40 @@ export function useAttachmentQueue(options: {
   /** 发出后清空队列；预览留给已发出的消息无用，一并释放 */
   const clear = useCallback(() => {
     for (const item of itemsRef.current) {
+      if (item.sessionId !== sessionId) continue;
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       requests.current.get(item.localId)?.abort();
     }
-    requests.current.clear();
-    setItems([]);
-  }, []);
+    setItems((current) => current.filter((item) => item.sessionId !== sessionId));
+  }, [sessionId]);
 
   /** 没发出去的消息放回输入框：已上传的附件原样放回队列，不重新上传 */
-  const restore = useCallback((attachments: readonly UploadedAttachment[]) => {
-    setItems((current) => {
-      const queued = new Set(
-        current.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
-      );
-      const restored = attachments
-        .filter((attachment) => !queued.has(attachment.id))
-        .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - current.length))
-        .map((attachment): QueuedAttachment => ({
-          localId: createClientMessageId(),
-          // 只用来重试上传；已上传完成的不会再传，放个空文件占位
-          file: new File([], attachment.name, { type: attachment.mime }),
-          name: attachment.name,
-          size: attachment.size,
-          status: "done",
-          progress: 1,
-          attachment,
-        }));
-      return restored.length ? [...current, ...restored] : current;
-    });
-  }, []);
+  const restore = useCallback(
+    (attachments: readonly UploadedAttachment[]) => {
+      setItems((current) => {
+        const own = current.filter((item) => item.sessionId === sessionId);
+        const queued = new Set(
+          own.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
+        );
+        const restored = attachments
+          .filter((attachment) => !queued.has(attachment.id))
+          .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - own.length))
+          .map((attachment): QueuedAttachment => ({
+            ...(sessionId ? { sessionId } : {}),
+            localId: createClientMessageId(),
+            // 只用来重试上传；已上传完成的不会再传，放个空文件占位
+            file: new File([], attachment.name, { type: attachment.mime }),
+            name: attachment.name,
+            size: attachment.size,
+            status: "done",
+            progress: 1,
+            attachment,
+          }));
+        return restored.length ? [...current, ...restored] : current;
+      });
+    },
+    [sessionId],
+  );
 
   // 切换房间：待发附件属于原来的房间，丢弃并通知服务端
   const roomRef = useRef(roomId);

@@ -90,7 +90,7 @@ type Candidate = { seq: number; id: string; trace_id: string; created_at: string
  * 一次删除（或预览）开始时算一次、之后每批都用它：最近一段从哪条起（keepFrom 之前的才删）、
  * 当前话题的分隔线是哪条。删的过程中来了新消息，最近一段只会往后挪，用开始时的只会多留、不会多删
  */
-type Window = { keepFrom: number; topicSeq: number };
+type Window = { keepFrom: number; topicSeq: number; sessionTopics: Set<number> };
 
 type Log = {
   info: (object: Record<string, unknown>, message: string) => void;
@@ -309,7 +309,16 @@ export class RoomPruner {
   private window(roomId: string): Window {
     return {
       keepFrom: this.keepFrom(roomId),
-      topicSeq: this.deps.database.currentTopicSeq(roomId),
+      topicSeq: this.deps.database.currentTopicSeq(roomId, "main"),
+      // 每个子会话的新话题也必须保留，否则清理后有机会恢复旧上下文。
+      sessionTopics: new Set(
+        this.db
+          .prepare(
+            "SELECT MAX(seq) FROM messages WHERE room_id=? AND kind='topic' AND session_id IS NOT NULL GROUP BY session_id",
+          )
+          .pluck()
+          .all(roomId) as number[],
+      ),
     };
   }
 
@@ -319,7 +328,7 @@ export class RoomPruner {
    */
   private nextBatch(
     request: PruneRequest,
-    { keepFrom, topicSeq }: Window,
+    { keepFrom, topicSeq, sessionTopics }: Window,
     after: number,
     limit = this.deps.batchSize ?? BATCH,
   ): { rows: Candidate[]; skipped: number; lastSeq: number } | undefined {
@@ -340,7 +349,9 @@ export class RoomPruner {
     if (!rows.length) return undefined;
     const traces = this.protectedTraces(request.roomId);
     const ids = this.protectedIds(request.roomId);
-    const kept = rows.filter((row) => !traces.has(row.trace_id) && !ids.has(row.id));
+    const kept = rows.filter(
+      (row) => !sessionTopics.has(row.seq) && !traces.has(row.trace_id) && !ids.has(row.id),
+    );
     return { rows: kept, skipped: rows.length - kept.length, lastSeq: rows.at(-1)!.seq };
   }
 

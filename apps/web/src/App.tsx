@@ -1,3 +1,11 @@
+import { sessionReadKey } from "@superhive/protocol";
+import {
+  SessionBranch,
+  SessionChevron,
+  SessionDialog,
+  sessionStatuses,
+  type SessionPanel,
+} from "./room-sessions";
 import {
   useCallback,
   useEffect,
@@ -326,6 +334,20 @@ export function App({
   const [error, setError] = useState<string>();
   const room = useRoomData({ base, authToken, currentRoomId, sourceId: LOCAL_SOURCE_ID });
   const readState = useReadState({ base, authToken, meta });
+  const [sessionId, setSessionId] = useState<string>();
+  const [sessionPanel, setSessionPanel] = useState<SessionPanel>();
+  const [expandedSessions, setExpandedSessions] = useState<Record<string, boolean>>({});
+  const [sessionPins, setSessionPins] = useState<Set<string>>(() => {
+    try {
+      return new Set(
+        JSON.parse(localStorage.getItem("superhive.session-pins") ?? "[]") as string[],
+      );
+    } catch {
+      return new Set();
+    }
+  });
+  const readKey = sessionReadKey(currentRoomId, sessionId);
+
   const { participants, messages, setMessages, setInvocations, latestSeqRef } = room;
   /**
    * 当前房间的访客身份。四项权限以成员列表里自己那一行为准：房主在成员菜单「改权限…」里改了，Server 推来这一行，
@@ -1049,7 +1071,7 @@ export function App({
     meta,
     authToken,
     username,
-    currentRoomId,
+    currentRoomId: readKey,
     readState,
     attentionRef,
     globalEventsRef,
@@ -1067,6 +1089,13 @@ export function App({
   );
   // 右边那一块（对话流、输入框、右侧栏、代码 / 产物 / 任务目录面板）按房间的状态
   const workspace = useRoomWorkspace({
+    sessionNav: {
+      id: sessionId,
+      select: setSessionId,
+      browse: (trigger, archived = false) =>
+        setSessionPanel({ roomId: currentRoomId, trigger, archived }),
+      create: (source) => setSessionPanel({ roomId: currentRoomId, create: true, source }),
+    },
     source: localSource,
     room,
     currentRoomId,
@@ -1581,6 +1610,11 @@ export function App({
     return () => window.removeEventListener("keydown", handleSettingsKeyDown);
   }, [closeSettings, settingsOpen]);
 
+  const seenSeq = workspace.messages.at(-1)?.seq ?? 0;
+  const markSessionRead = useCallback(
+    () => markRoomRead(readKey, seenSeq),
+    [markRoomRead, readKey, seenSeq],
+  );
   /** 换本机的当前房间；主窗口右边放着别人的房间时不动它（房间被归档、删掉时自动换的走这个） */
   const switchRoomInPlace = useCallback(
     (roomId: string) => {
@@ -1592,7 +1626,7 @@ export function App({
         return;
       }
       // 右边放着别人的房间时本机的当前房间没在看，不算读过
-      if (!awayFromLocal) markRoomRead(currentRoomId);
+      if (!awayFromLocal) markSessionRead();
       enterRoom(roomId);
       setError(undefined);
       setCurrentRoomId(roomId);
@@ -1605,7 +1639,7 @@ export function App({
       setSettingsAgentId(undefined);
       setRemoteSettingsId(undefined);
     },
-    [awayFromLocal, closeMobilePanel, currentRoomId, enterRoom, markRoomRead],
+    [awayFromLocal, closeMobilePanel, currentRoomId, enterRoom, markSessionRead],
   );
   /** 人点了本机的房间（侧栏、搜索、提醒、通知）：右边放着别人的房间时先切回本机 */
   const switchRoom = useCallback(
@@ -1774,17 +1808,17 @@ export function App({
   }, [remoteLink, metaLoaded, remoteRoutesAllowed, localSessionKnown, remoteListsReady]);
 
   useEffect(() => {
-    if (messages.length > 0 && !awayFromLocal) markRoomRead(currentRoomId);
-  }, [awayFromLocal, currentRoomId, markRoomRead, messages]);
+    if (!awayFromLocal) markSessionRead();
+  }, [awayFromLocal, markSessionRead]);
   // 页面在后台时来的消息不算读过（见 markRoomRead），回到前台正看着这个房间时补记
   useEffect(() => {
     if (awayFromLocal) return;
     const onVisible = () => {
-      if (document.visibilityState === "visible") markRoomRead(currentRoomId);
+      if (document.visibilityState === "visible") markSessionRead();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [awayFromLocal, currentRoomId, markRoomRead]);
+  }, [awayFromLocal, markSessionRead]);
   // 切到右边别人的房间：本机铺在对话区上的面板（代码、产物、任务目录、进度总览）和右侧栏抽屉收起来，
   // 不然它们一直盖在那一块上，桌面端只好一直藏着对方的页面
   const remoteShownOrigin =
@@ -1832,7 +1866,16 @@ export function App({
     // 房间被归档、删掉时自动换房间：不把人从右边别人的房间拉回来；点了通知才切回本机
     switchRoom: switchRoomInPlace,
     showRoom: switchRoom,
-    roomName: (roomId) => rooms.find((item) => item.id === roomId)?.name,
+    onRoomCleared: () => {
+      setSessionId(undefined);
+      setSessionPanel(undefined);
+    },
+    showMessage: (roomId, id, seq) => {
+      showLocalRoom();
+      openRoomMessage(roomId, id, seq);
+    },
+    roomName: roomNameOf,
+    currentSessionId: sessionId,
     upsertRoom,
     setRooms,
     onAccessLost,
@@ -2017,7 +2060,12 @@ export function App({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const roomNameOf = (roomId: string) => rooms.find((room) => room.id === roomId)?.name ?? roomId;
+  function roomNameOf(roomId: string, id?: string) {
+    const room = rooms.find((item) => item.id === roomId);
+    const title = id && room?.sessions?.find((item) => item.id === id)?.title;
+    const name = room?.name ?? roomId;
+    return title ? name + " / " + title : name;
+  }
   const attentionAgents = useMemo(() => {
     const names = new Map<string, string>();
     const add = (name: string) => {
@@ -2039,8 +2087,9 @@ export function App({
     isOwner,
     // 右边放着别人的房间时本机没有正看着的房间：当前房间的提醒照常弹
     currentRoomId: viewingRoomId,
+    currentSessionId: sessionId,
     activeInvocations,
-    messages,
+    messages: room.messages,
     preferences: { delivery: attentionDelivery, sound: attentionSound, agent: attentionAgent },
     roomName: roomNameOf,
     onOpen: ({ roomId, invocation }) => {
@@ -2154,6 +2203,14 @@ export function App({
   };
   useAppLoadingStatus(loadingStatus);
 
+  const sessionStatus = useMemo(
+    () =>
+      sessionStatuses(new Map([...activeInvocations, ...room.invocations]).values(), {
+        username,
+        isOwner,
+      }),
+    [activeInvocations, room.invocations, username, isOwner],
+  );
   if (!username) {
     return (
       <LoginDialog
@@ -2404,7 +2461,8 @@ export function App({
       attention: attention.byRoom.get(room.id)?.count ?? 0,
       unseenDone: unseen.length,
       unseenAgents: unseen.map((invocation) => invocation.agentName),
-      unread: room.id !== viewingRoomId && roomHasUnread(room, readSeqs),
+      unread:
+        (room.id !== viewingRoomId || !!room.sessions?.length) && roomHasUnread(room, readSeqs),
     };
   }
 
@@ -2431,12 +2489,35 @@ export function App({
           0: index + 1,
           1: total,
           2: invocation.agentName,
-          3: roomNameOf(invocation.roomId),
+          3: roomNameOf(invocation.roomId, invocation.sessionId),
         }),
       );
     }
     locateAttention(invocation, taskMessageSeq(invocation));
     switchRoom(invocation.roomId);
+  }
+
+  const panelRoom = rooms.find((item) => item.id === sessionPanel?.roomId && !item.archivedAt);
+  function closeSessionPanel() {
+    setSessionPanel(undefined);
+    if (sessionPanel?.trigger) returnFocus(sessionPanel.trigger);
+  }
+  function selectSession(roomId: string, id: string) {
+    closeSessionPanel();
+    if (mobilePanel === "rooms") closeMobilePanel();
+    switchRoom(roomId);
+    workspace.switchSession(id === "main" ? undefined : id, roomId);
+    if (id !== "main") setExpandedSessions((current) => ({ ...current, [roomId]: true }));
+  }
+  function directoryOf(item: RoomSummary) {
+    return {
+      room: item,
+      readSeqs,
+      status: sessionStatus,
+      pins: sessionPins,
+      current: item.id === viewingRoomId ? (sessionId ?? "main") : undefined,
+      select: (id: string) => selectSession(item.id, id),
+    };
   }
 
   /** 房间右键：打开、复制链接 / ID、标为已读、调整顺序、管理 */
@@ -2445,12 +2526,16 @@ export function App({
     const placement = pinned ? roomReorder.itemStyle(room.id, index) : undefined;
     const reorderProps = pinned ? roomReorder.itemProps(room.id) : undefined;
     const status = roomStatusOf(room);
+    const hasSessions = !room.archivedAt && !!room.sessions?.length;
+    const expanded = hasSessions && (expandedSessions[room.id] ?? room.id === viewingRoomId);
     return (
       <div
         key={room.id}
         {...reorderProps}
         {...longPress}
         onPointerDown={(event) => {
+          if ((event.target as Element).closest(".session-branch,.session-expand,.session-add"))
+            return;
           reorderProps?.onPointerDown(event);
           longPress.onPointerDown(event);
         }}
@@ -2462,6 +2547,21 @@ export function App({
           <span className="room-drag-handle" aria-hidden="true" data-no-long-press="">
             <DragDotsGlyph />
           </span>
+        )}
+        {hasSessions && (
+          <IconButton
+            size="sm"
+            className="session-expand"
+            label={
+              expanded
+                ? t("收起 {0} 的会话", { 0: room.name })
+                : t("展开 {0} 的会话", { 0: room.name })
+            }
+            aria-expanded={expanded}
+            onClick={() => setExpandedSessions((current) => ({ ...current, [room.id]: !expanded }))}
+          >
+            <SessionChevron />
+          </IconButton>
         )}
         <Tooltip
           title={room.name}
@@ -2486,7 +2586,7 @@ export function App({
               }
               // 再选当前房间时不会触发切房，抽屉也要关上并还回焦点。
               if (mobilePanel === "rooms") closeMobilePanel();
-              switchRoom(room.id);
+              selectSession(room.id, "main");
             }}
           >
             <span className="room-item-label">
@@ -2556,6 +2656,19 @@ export function App({
             )}
           </Pressable>
         </Tooltip>
+        {!room.archivedAt && (
+          <IconButton
+            size="sm"
+            className="session-add"
+            label={t("在 {0} 新建子会话", { 0: room.name })}
+            aria-haspopup="dialog"
+            onClick={(event) =>
+              setSessionPanel({ roomId: room.id, create: true, trigger: event.currentTarget })
+            }
+          >
+            <Icon name="plus" size={16} />
+          </IconButton>
+        )}
         {/* 触屏没有右键：给一个看得见的入口打开同一份房间菜单（里面有「管理房间…」，所以触屏上不再单放齿轮） */}
         <IconButton
           className="room-item-more"
@@ -2575,6 +2688,12 @@ export function App({
           >
             <Icon name="settings" size={14} />
           </Pressable>
+        )}
+        {expanded && (
+          <SessionBranch
+            directory={directoryOf(room)}
+            open={(trigger) => setSessionPanel({ roomId: room.id, trigger })}
+          />
         )}
       </div>
     );
@@ -2611,7 +2730,8 @@ export function App({
         },
         {
           label: t("标为已读"),
-          disabled: !roomHasUnread(room, readSeqs) || room.id === viewingRoomId,
+          disabled:
+            !roomHasUnread(room, readSeqs) || (room.id === viewingRoomId && !room.sessions?.length),
           onSelect: () => markRoomReadNow(room),
         },
         // 侧栏这一行有 ✓（做完了你还没看）时才有：一次清掉这个房间的，你的其他设备上也一起收起
@@ -2918,7 +3038,8 @@ export function App({
     const index = pinnedIds.indexOf(group.id);
     const move = (to: number) => savePinnedRooms(moveRoom(pinnedIds, group.id, to));
     const unread = group.rooms.filter(
-      (room) => room.id !== viewingRoomId && roomHasUnread(room, readSeqs),
+      (room) =>
+        (room.id !== viewingRoomId || !!room.sessions?.length) && roomHasUnread(room, readSeqs),
     );
     const unseenDone = group.rooms.filter((room) => roomStatusOf(room).unseenDone > 0);
     setContextMenu({
@@ -3897,7 +4018,9 @@ export function App({
           onStartTopic={async () => {
             const confirmed = await confirmAction({
               title: t("开启新话题？"),
-              message: t("房间里的 Agent 都会丢掉之前的会话，从头开始；历史消息保留。"),
+              message: currentRoom?.sessions?.length
+                ? t("在当前对话开启新话题，Agent 从头开始，历史消息保留")
+                : t("房间里的 Agent 都会丢掉之前的会话，从头开始；历史消息保留。"),
               confirmLabel: t("开启新话题"),
             });
             if (confirmed) {
@@ -4027,6 +4150,32 @@ export function App({
         />
       )}
       {shortcutsOpen && <ShortcutsHelp onClose={closeShortcuts} />}
+      {sessionPanel && panelRoom && (
+        <SessionDialog
+          panel={sessionPanel}
+          canArchive={isOwner}
+          directory={directoryOf(panelRoom)}
+          base={base}
+          token={authToken}
+          close={closeSessionPanel}
+          update={(sessions) =>
+            setRooms((current) =>
+              current.map((item) =>
+                item.id === panelRoom.id && item.sessions === panelRoom.sessions
+                  ? { ...item, sessions }
+                  : item,
+              ),
+            )
+          }
+          pin={(id) => {
+            const pins = new Set(sessionPins);
+            if (pins.has(id)) pins.delete(id);
+            else pins.add(id);
+            setSessionPins(pins);
+            localStorage.setItem("superhive.session-pins", JSON.stringify([...pins]));
+          }}
+        />
+      )}
       {contextMenu && <ContextMenu menu={contextMenu} onClose={closeContextMenu} />}
       {gotoNotice && (
         <div className="goto-toast" role="status">

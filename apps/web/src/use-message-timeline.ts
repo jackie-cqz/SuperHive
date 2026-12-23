@@ -97,6 +97,8 @@ export function useMessageWindow({ messages }: { messages: ChatMessage[] }) {
 
 /** 跳到某条消息：扩大渲染窗口、补拉还没载入的更早消息、切房间后再定位，滚过去并短暂高亮 */
 export function useMessageJump({
+  sessionId,
+  switchSession,
   messages,
   messagesLoaded,
   setMessages,
@@ -120,6 +122,8 @@ export function useMessageJump({
 }: {
   messages: ChatMessage[];
   messagesLoaded: boolean;
+  sessionId?: string | undefined;
+  switchSession?: (id?: string) => void;
   setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
   meta: MetaResponse | undefined;
   authToken: string | undefined;
@@ -201,7 +205,7 @@ export function useMessageJump({
     const valid = () => !cancelled && currentRoomIdRef.current === invocation.roomId;
     const request = async (query: string) => {
       const response = await fetch(
-        `${base}/api/rooms/${encodeURIComponent(invocation.roomId)}/messages?${query}`,
+        `${base}/api/rooms/${encodeURIComponent(invocation.roomId)}/messages?${query}${invocation.sessionId ? "&sessionId=" + invocation.sessionId : ""}`,
         {
           headers: { Authorization: `Bearer ${authToken}` },
         },
@@ -223,7 +227,9 @@ export function useMessageJump({
       // （和 locateMessage 一样连续补，不在列表里留空档），不用从触发消息往后一页页找
       const pending = question ? unloadedQuestion(invocation, messagesRef.current) : undefined;
       if (!target && pending) {
-        const earliest = messagesRef.current[0]?.seq ?? Number.MAX_SAFE_INTEGER;
+        const earliest =
+          messagesRef.current.find((m) => m.sessionId === invocation.sessionId)?.seq ??
+          Number.MAX_SAFE_INTEGER;
         let afterSeq = pending.messageSeq - 1;
         for (
           let page = 0;
@@ -264,7 +270,9 @@ export function useMessageJump({
       }
       // 补成连续：补拉的这一段接不上已载入的最早一条时，接着往后取到接上为止。
       // 已载入的消息从最早到最新是连续的，往上翻（beforeSeq=最早一条）才不会漏掉中间的
-      const earliest = messagesRef.current[0]?.seq ?? Number.MAX_SAFE_INTEGER;
+      const earliest =
+        messagesRef.current.find((m) => m.sessionId === invocation.sessionId)?.seq ??
+        Number.MAX_SAFE_INTEGER;
       for (let afterSeq = loaded.at(-1)?.seq; afterSeq !== undefined && afterSeq + 1 < earliest;) {
         if (!valid()) return;
         const page = await request(`afterSeq=${afterSeq}&limit=500`);
@@ -387,6 +395,8 @@ export function useMessageJump({
       jumpToMessage(messageId);
     } else if (messageSeq !== undefined) {
       void locateMessage({ messageId, messageSeq });
+    } else if (switchSession) {
+      void locateMessage({ messageId });
     } else {
       setError(t("这条消息较早，不在最近加载的记录里。"));
     }
@@ -400,16 +410,27 @@ export function useMessageJump({
   });
 
   function jumpToMessage(messageId: string, options?: JumpOptions) {
-    const index = messages.findIndex((message) => message.id === messageId);
+    const message = messages.find((item) => item.id === messageId);
+    if (!message) {
+      if (switchSession) void locateMessage({ messageId });
+      return;
+    }
+    if (switchSession && message.sessionId !== sessionId) {
+      switchSession(message.sessionId);
+      setPendingLocate({ id: messageId, options });
+      return;
+    }
+    const visible = messages.filter((item) => item.sessionId === sessionId);
+    const index = visible.indexOf(message);
     if (index < 0) return;
     // 等提问补拉时又选了原消息或回复，以后一次主动跳转为准。
     if (attentionJump?.options?.focus) setAttentionJump(undefined);
     setOpenMachineIds((current) => new Set(current).add(messageId));
     // 跳到折起来的群闲聊：先把那一段展开（搜索结果、引用、#message 链接都走这里）
-    if (isGroupChatter(messages[index]!))
+    if (isGroupChatter(message))
       setExpandedChatterIds((current) => new Set(current).add(messageId));
     if (currentTopic && index < currentTopic.index) setExpandedTopicId(currentTopic.id);
-    const needed = messages.length - index;
+    const needed = visible.length - index;
     if (needed > visibleLimit) setVisibleLimit(needed + 10);
     setPendingJump({ id: messageId, options });
   }
@@ -457,7 +478,10 @@ export function useMessageJump({
   }
 
   /** messageId 省略时按序号定位 */
-  async function locateMessage(target: { messageId?: string | undefined; messageSeq: number }) {
+  async function locateMessage(target: {
+    messageId?: string | undefined;
+    messageSeq?: number | undefined;
+  }) {
     if (window.matchMedia?.("(max-width: 1100px)").matches) closeMobilePanel(false);
     const matches = (message: ChatMessage) =>
       target.messageId ? message.id === target.messageId : message.seq === target.messageSeq;
@@ -468,28 +492,49 @@ export function useMessageJump({
     }
     if (!meta || !authToken) return;
     const roomId = currentRoomId;
-    const earliest = messages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
+    let earliest = messages[0]?.seq ?? Number.MAX_SAFE_INTEGER;
+    let scope: string | undefined;
     const latest = messages.at(-1)?.seq;
     // 比已载入的最新一条还新：切回有缓存的房间时，快照和断开期间的补拉还没回来，缓存里还没有它。
     // 从最新一条往后补到目标为止，和往前补一样不留空档
-    const newer = latest !== undefined && target.messageSeq > latest;
+    const newer =
+      latest !== undefined && target.messageSeq !== undefined && target.messageSeq > latest;
     const loaded: ChatMessage[] = [];
     let pruned = prunedThrough ?? 0;
     try {
-      let afterSeq = newer ? latest : target.messageSeq - 1;
+      let afterSeq = newer ? latest : (target.messageSeq ?? 1) - 1;
+      if (switchSession) earliest = Number.MAX_SAFE_INTEGER;
       // 一次 500 条：更早的补到接上已载入的最早一条为止，更新的补到目标那条为止
-      while (newer ? afterSeq < target.messageSeq : afterSeq + 1 < earliest) {
+      while (newer ? afterSeq < target.messageSeq! : afterSeq + 1 < earliest) {
+        const cursor =
+          !loaded.length && target.messageId && target.messageSeq === undefined
+            ? "messageId=" + encodeURIComponent(target.messageId)
+            : "afterSeq=" + afterSeq;
         const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${afterSeq}&limit=500`,
+          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?${cursor}&limit=500${switchSession ? "&sessionId=" + (scope ?? "all") : ""}`,
           { headers: { Authorization: `Bearer ${authToken}` } },
         );
         if (!response.ok) throw new Error(t("消息加载失败 ({0})", { 0: response.status }));
         const payload = localizeServerPayload((await response.json()) as MessagesResponse);
         pruned = Math.max(pruned, payload.prunedThrough ?? 0);
+        // 各会话的起点不同。旧消息先定位到目标会话，再只给它补齐历史，
+        // 否则这一页里别的会话会提前推进翻页游标，留下空档。
+        if (switchSession && !newer && !scope) {
+          const source = payload.messages.find(matches);
+          if (!source) break;
+          scope = source.sessionId ?? "main";
+          earliest =
+            messages.find((m) => m.sessionId === source.sessionId)?.seq ?? Number.MAX_SAFE_INTEGER;
+        }
         const next = payload.messages.at(-1)?.seq;
         if (next === undefined || next <= afterSeq) break;
-        loaded.push(...payload.messages);
+        loaded.push(
+          ...(scope
+            ? payload.messages.filter((item) => (item.sessionId ?? "main") === scope)
+            : payload.messages),
+        );
         afterSeq = next;
+        if (next >= payload.latestSeq) break;
         if (roomId !== currentRoomIdRef.current) return;
       }
     } catch (reason) {
@@ -501,7 +546,7 @@ export function useMessageJump({
     if (!found) {
       // 白板、待办、引用、消息链接、产物指着的旧消息被保留设置删掉了：说清是怎么没的
       setGotoNotice(
-        target.messageSeq <= pruned
+        target.messageSeq !== undefined && target.messageSeq <= pruned
           ? t("这条消息已按保留设置删除。")
           : t("这条消息已经不在了，可能被撤回或房间被清空。"),
       );
