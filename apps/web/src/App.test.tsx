@@ -3018,7 +3018,30 @@ describe("App mention autocomplete", () => {
           ({ url, method }) =>
             (url.includes("/agents/") || url.includes("/api/rooms/")) && method !== "GET",
         );
-      return { agent, other, helper, socket, user, row, panel, open, writes };
+      const task = (finished: boolean, patch: Partial<Invocation> = {}) => {
+        const now = new Date().toISOString();
+        const invocation: Invocation = {
+          id: "00000000-0000-4000-8000-0000000000c1",
+          roomId: "general",
+          messageId: "00000000-0000-4000-8000-0000000000c2",
+          agentId: helper.id,
+          agentName: helper.username,
+          requesterName: "Alice",
+          requesterType: "human",
+          status: "waiting_human",
+          attempts: 1,
+          createdAt: now,
+          updatedAt: now,
+          ...(finished ? { finishedAt: now } : {}),
+          ...patch,
+        };
+        crossRoom.invocations = [
+          ...crossRoom.invocations.filter((item) => item.id !== invocation.id),
+          invocation,
+        ];
+        act(() => socket.serverEvent({ type: "invocation.updated", invocation }));
+      };
+      return { agent, other, helper, socket, user, row, panel, open, writes, task };
     }
 
     it.each([
@@ -3085,27 +3108,8 @@ describe("App mention autocomplete", () => {
     });
 
     it.each([true, false])("未结束的提问也阻止移出，结束后可移出，已结束=%s", async (finished) => {
-      const { open, socket, helper, user, writes } = await setup("running", "offline");
-      const now = new Date().toISOString();
-      act(() =>
-        socket.serverEvent({
-          type: "invocation.updated",
-          invocation: {
-            id: "00000000-0000-4000-8000-0000000000c1",
-            roomId: "general",
-            messageId: "00000000-0000-4000-8000-0000000000c2",
-            agentId: helper.id,
-            agentName: helper.username,
-            requesterName: "Alice",
-            requesterType: "human",
-            status: "waiting_human",
-            attempts: 1,
-            createdAt: now,
-            updatedAt: now,
-            ...(finished ? { finishedAt: now } : {}),
-          },
-        }),
-      );
+      const { open, task, user, writes } = await setup("running", "offline");
+      task(finished);
       const dialog = await open();
       expect(dialog.getByRole("button", { name: "移出本房间" })).toHaveProperty(
         "disabled",
@@ -3114,6 +3118,97 @@ describe("App mention autocomplete", () => {
       await user.keyboard("{Escape}");
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
       expect(writes()).toEqual([]);
+    });
+
+    it.each([
+      ["菜单", false],
+      ["菜单", true],
+      ["确认框", false],
+      ["确认框", true],
+    ] as const)("%s 已打开时，移出按钮和说明跟随提问变化，已结束=%s", async (stage, finished) => {
+      const { user, row, task, writes } = await setup("running", "online");
+      if (finished) task(false);
+      fireEvent.contextMenu(row);
+      if (stage === "菜单") task(finished);
+      await user.click(screen.getByRole("menuitem", { name: "移出或删除…" }));
+      const dialog = within(await screen.findByRole("alertdialog"));
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      if (stage === "确认框") {
+        expect(submit).toHaveProperty("disabled", finished);
+        if (!finished) submit.focus();
+        task(finished);
+      }
+      expect(submit).toHaveProperty("disabled", !finished);
+      expect(dialog.getByRole("radio", { name: "仅移出当前房间", checked: true })).toBeTruthy();
+      expect(
+        dialog.getByText(finished ? /退出 #general/ : /请先完成或停止 #general/, {
+          selector: "small",
+        }),
+      ).toBeTruthy();
+      expect(document.activeElement).toBe(dialog.getByRole("button", { name: "取消" }));
+      await user.click(submit);
+      if (!finished) {
+        expect(writes()).toEqual([]);
+        await user.keyboard("{Escape}");
+      } else {
+        await screen.findByText("已移出当前房间。");
+        expect(writes().map((r) => r.body)).toEqual([expect.objectContaining({ scope: "room" })]);
+      }
+    });
+
+    it("弹窗只跟随该成员在本房间的未结束任务，保留所选范围和焦点", async () => {
+      const { user, task, open, writes } = await setup("running", "online");
+      const dialog = await open(true);
+      const submit = () => dialog.getByRole("button", { name: "移出本房间" });
+      task(false, { id: "00000000-0000-4000-8000-0000000000d1", roomId: "design" });
+      task(false, {
+        id: "00000000-0000-4000-8000-0000000000d2",
+        agentId: "00000000-0000-4000-8000-000000000003",
+      });
+      expect(submit()).toHaveProperty("disabled", false);
+      const all = dialog.getByRole("radio", { name: "从所有房间删除" });
+      await user.click(all);
+      task(false);
+      const queued = { id: "00000000-0000-4000-8000-0000000000d3", status: "queued" } as const;
+      task(false, queued);
+      task(true);
+      expect(all).toHaveProperty("checked", true);
+      expect(document.activeElement).toBe(all);
+      expect(dialog.getByRole("button", { name: "下线并删除" })).toHaveProperty("disabled", false);
+      await user.click(dialog.getByRole("radio", { name: "仅移出当前房间" }));
+      expect(submit()).toHaveProperty("disabled", true);
+      task(true, { ...queued, status: "completed" });
+      expect(submit()).toHaveProperty("disabled", false);
+      await user.keyboard("{Escape}");
+      expect(writes()).toEqual([]);
+    });
+
+    it("确认后复查名单期间有新任务，提示原因并拦住移出请求", async () => {
+      const { user, task, open, writes } = await setup("running", "online");
+      const dialog = await open();
+      fireEvent.click(dialog.getByRole("button", { name: "移出本房间" }));
+      task(false);
+      const error = await screen.findByRole("alertdialog", { name: "没能移出 helper" });
+      expect(within(error).getByText(/请先完成或停止 #general/)).toBeTruthy();
+      expect(writes()).toEqual([]);
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(error.isConnected).toBe(false));
+    });
+
+    it("同一连接忙碌转空闲后可以直接移出，提交时仍核对成员和连接版本", async () => {
+      const { socket, helper, open, writes, user } = await setup("running", "busy");
+      const dialog = await open();
+      const submit = dialog.getByRole("button", { name: "移出本房间" });
+      expect(submit).toHaveProperty("disabled", true);
+      const online = { ...helper, status: "online" } as const;
+      localApi.roomAgents = [online];
+      act(() => socket.serverEvent({ type: "presence.changed", participant: online }));
+      expect(submit).toHaveProperty("disabled", false);
+      await user.click(submit);
+      await screen.findByText("已移出当前房间。");
+      expect(writes().map((r) => r.body)).toEqual([
+        expect.objectContaining({ scope: "room", memberStatus: "online", revision }),
+      ]);
     });
 
     it.each(["online", "offline"] as const)(

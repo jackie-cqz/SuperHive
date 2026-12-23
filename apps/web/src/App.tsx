@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { confirmAction, confirmChoice } from "./confirm-dialog";
+import { confirmAction, ConfirmChoice, type ConfirmOptions } from "./confirm-dialog";
 import { useDesktopTerminal } from "./terminal-dock";
 import { useSlowOps } from "./slow-ops";
 import { incidentAttentionForAgent, incidentsAvailable, useIncidents } from "./incidents-panel";
@@ -248,6 +248,31 @@ function matchesLocalMember(
     agentJoinsRoom(agent.roomScope, roomId) &&
     (member.status === "offline" || agent.status === "running")
   );
+}
+
+type MemberRemoval = {
+  agent: LocalAgent;
+  member: Participant & { managedRevision: string };
+  trigger: HTMLElement;
+  openingClick?: ConfirmOptions["openingClick"];
+};
+
+// 与 Server 的未结束任务判断一致。当前房间已收到的结束事件优先于跨房间列表。
+function busyInRoom(
+  member: Participant,
+  invocations: ReadonlyMap<string, Invocation>,
+  active: ReadonlyMap<string, Invocation>,
+) {
+  if (member.status === "busy") return true;
+  const blocksRemoval = (task: Invocation) =>
+    task.roomId === member.roomId &&
+    task.agentId === member.id &&
+    (isInFlight(task) || (task.status === "waiting_human" && !task.finishedAt));
+  for (const task of invocations.values()) if (blocksRemoval(task)) return true;
+  for (const task of active.values()) {
+    if (!invocations.has(task.id) && blocksRemoval(task)) return true;
+  }
+  return false;
 }
 
 // 在线、离线两组切换会重建成员行。按成员 ID 找回同一个入口，已移出时回到「成员」。
@@ -802,8 +827,7 @@ export function App({
   );
   const [settingsAgentId, setSettingsAgentId] = useState<string | undefined>();
   const removingAgents = useRef(new Map<string, string>());
-  const membersRef = useRef(participants);
-  membersRef.current = participants;
+  const [pendingRemoval, setPendingRemoval] = useState<MemberRemoval>();
   /** 从报错的「查看日志」打开设置：日志先展开 */
   const [settingsLogsOpen, setSettingsLogsOpen] = useState(false);
   /** 「换个模型重试」正在选模型的那条调用 */
@@ -1100,6 +1124,10 @@ export function App({
     attentionRef,
     globalEventsRef,
   });
+  // 确认后再读两份名单期间仍可能收到任务事件。
+  const removalState = { participants, invocations: room.invocations, activeInvocations };
+  const removalStateRef = useRef(removalState);
+  removalStateRef.current = removalState;
   // 本机房间的来源：右边那一块按它去问接口、认身份（别人的房间另传一份，见 room-workspace.tsx）
   const localSource = useMemo<RoomSource>(
     () => ({
@@ -1645,6 +1673,7 @@ export function App({
       closeMobilePanel(false);
       // 设置里的身份和重新接入时的草稿都属于原房间，切走就关。
       setContextMenu(undefined);
+      setPendingRemoval(undefined);
       setAgentDialogOpen(false);
       setRejoinAgent(undefined);
       returnToAgentDialogRef.current = false;
@@ -3291,53 +3320,60 @@ export function App({
     ];
   }
 
+  function memberRemovalDialog({ agent, member: original, trigger, openingClick }: MemberRemoval) {
+    // 菜单只锁定操作对象。同一连接可以在忙碌和空闲间切换，断线、重连或换人不能沿用旧确认。
+    const current = participants.find((p) => p.id === original.id);
+    const member =
+      original.status !== "offline" &&
+      current?.status !== "offline" &&
+      current?.managedRevision === original.managedRevision &&
+      matchesLocalMember(current, agent, currentRoomId)
+        ? current
+        : original;
+    const live = agent.status !== "stopped" && agent.status !== "crashed";
+    const busyHere = busyInRoom(member, room.invocations, activeInvocations);
+    return (
+      <ConfirmChoice
+        title={t("移出或删除 {0}？", { 0: agent.name })}
+        message={t("历史消息和白板都会保留。")}
+        {...(openingClick ? { openingClick } : {})}
+        choices={[
+          {
+            value: "room",
+            label: t("仅移出当前房间"),
+            description: busyHere
+              ? t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId })
+              : t("退出 #{0}，保留配置和其他房间。", { 0: currentRoomId }),
+            disabled: busyHere,
+            confirmLabel: t("移出本房间"),
+          },
+          {
+            value: "all",
+            label: t("从所有房间删除"),
+            description: live
+              ? t("中断正在执行的任务，删除本机接入配置。")
+              : t("删除本机接入配置，之后需重新接入。"),
+            confirmLabel: live ? t("下线并删除") : t("删除"),
+            danger: true,
+          },
+        ]}
+        onClose={(scope) => {
+          setPendingRemoval(undefined);
+          focusMember(member.id, trigger);
+          if (scope) void removeMemberAgent(agent, member, trigger, scope);
+        }}
+      />
+    );
+  }
+
   async function removeMemberAgent(
     agent: LocalAgent,
-    member: Participant & { managedRevision: string },
+    member: MemberRemoval["member"],
     trigger: HTMLElement,
-    click?: ReactMouseEvent<HTMLButtonElement>,
+    scope: "room" | "all",
   ) {
-    const live = agent.status !== "stopped" && agent.status !== "crashed";
-    // 本房间有未结束的任务时，Server 会拒绝移出。别的房间在忙不影响这里。
-    const busyHere =
-      member.status === "busy" ||
-      [...activeInvocations.values(), ...room.invocations.values()].some((item) => {
-        const invocation = room.invocations.get(item.id) ?? item;
-        return (
-          invocation.roomId === currentRoomId &&
-          invocation.agentId === member.id &&
-          (isInFlight(invocation) ||
-            (invocation.status === "waiting_human" && !invocation.finishedAt))
-        );
-      });
-    const scope = await confirmChoice({
-      title: t("移出或删除 {0}？", { 0: agent.name }),
-      message: t("历史消息和白板都会保留。"),
-      choices: [
-        {
-          value: "room",
-          label: t("仅移出当前房间"),
-          description: busyHere
-            ? t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId })
-            : t("退出 #{0}，保留配置和其他房间。", { 0: currentRoomId }),
-          disabled: busyHere,
-          confirmLabel: t("移出本房间"),
-        },
-        {
-          value: "all",
-          label: t("从所有房间删除"),
-          description: live
-            ? t("中断正在执行的任务，删除本机接入配置。")
-            : t("删除本机接入配置，之后需重新接入。"),
-          confirmLabel: live ? t("下线并删除") : t("删除"),
-          danger: true,
-        },
-      ],
-      ...(click && (click.clientX || click.clientY) ? { openingClick: click } : {}),
-    });
     if (currentRoomIdRef.current !== currentRoomId) return;
-    focusMember(member.id, trigger);
-    if (!scope || removingAgents.current.has(agent.id)) return;
+    if (removingAgents.current.has(agent.id)) return;
     const roomOnly = scope === "room";
     const progress = roomOnly ? t("正在移出…") : t("正在删除…");
     removingAgents.current.set(agent.id, progress);
@@ -3348,6 +3384,7 @@ export function App({
         local.refreshAgent(agent.id),
         loadRoomAgents(currentRoomId),
       ]);
+      const latest = removalStateRef.current;
       const sameMember = (item: Participant) =>
         item.id === member.id &&
         item.managedRevision === member.managedRevision &&
@@ -3363,9 +3400,12 @@ export function App({
         current.startedAt !== agent.startedAt ||
         !matchesLocalMember(member, current, currentRoomId) ||
         !roster.some(sameMember) ||
-        !membersRef.current.some(sameMember)
+        !latest.participants.some(sameMember)
       ) {
         throw new Error(t("Agent 状态已变化，请重新打开成员菜单确认。"));
+      }
+      if (roomOnly && busyInRoom(member, latest.invocations, latest.activeInvocations)) {
+        throw new Error(t("请先完成或停止 #{0} 的任务，再移出。", { 0: currentRoomId }));
       }
       // GET 后仍可能发生重连。两种范围都让 Server 在真正操作时核对原确认。
       await local.remove(agent.id, {
@@ -3427,7 +3467,16 @@ export function App({
       items.push("separator", {
         label: removing ?? t("移出或删除…"),
         disabled: !!removing,
-        onSelect: (click) => void removeMemberAgent(agent, participant, trigger, click),
+        onSelect: (click) =>
+          setPendingRemoval({
+            agent,
+            member: participant,
+            trigger,
+            openingClick:
+              click && (click.clientX || click.clientY)
+                ? { clientX: click.clientX, clientY: click.clientY, timeStamp: click.timeStamp }
+                : undefined,
+          }),
       });
     }
     setContextMenu({
@@ -4207,6 +4256,7 @@ export function App({
       )}
       {shortcutsOpen && <ShortcutsHelp onClose={closeShortcuts} />}
       {contextMenu && <ContextMenu menu={contextMenu} onClose={closeContextMenu} />}
+      {pendingRemoval && memberRemovalDialog(pendingRemoval)}
       {gotoNotice && (
         <div className="goto-toast" role="status">
           {gotoNotice}

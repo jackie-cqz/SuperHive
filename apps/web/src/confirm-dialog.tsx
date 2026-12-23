@@ -14,8 +14,9 @@
  * - 和 ConfirmPopover 的分工：只影响眼前这一个控件、点错了也好改回来的，用就地气泡 ConfirmPopover；
  *   收不回、影响别人或整个房间的（删除、撤销、断开、中断任务），用这个弹窗。
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { trapTab } from "./app-dialog";
 import { Button } from "./button";
@@ -50,28 +51,45 @@ type Choice<T extends string = string> = Pick<ConfirmOptions, "confirmLabel" | "
   disabled?: boolean;
 };
 
-/** 同一个动作有不同影响范围时，先选范围再确认。默认选第一项，焦点始终从取消开始。 */
-export async function confirmChoice<T extends string>({
+function confirmHost() {
+  return [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].at(-1) ?? document.body;
+}
+
+/** 范围选项随调用方的状态刷新，弹窗不重建，保留用户已选的范围和焦点。 */
+export function ConfirmChoice<T extends string>({
   choices,
+  onClose,
   ...options
 }: Pick<ConfirmOptions, "title" | "message" | "openingClick"> & {
   choices: [Choice<T>, Choice<T>];
-}): Promise<T | undefined> {
-  const index = await showConfirm({ ...options, confirmLabel: choices[0].confirmLabel, choices });
-  return index === undefined ? undefined : choices[index]?.value;
+  onClose: (value?: T) => void;
+}) {
+  const [host] = useState(confirmHost);
+  const [id] = useState(() => Symbol("choice"));
+  useLayoutEffect(() => {
+    stack.push(id);
+    return () => {
+      stack.splice(stack.indexOf(id), 1);
+    };
+  }, [id]);
+
+  return createPortal(
+    <ConfirmDialog
+      {...options}
+      choices={choices}
+      confirmLabel={choices[0].confirmLabel}
+      stackId={id}
+      onConfirm={(index) => onClose(choices[index]?.value)}
+      onCancel={() => onClose()}
+    />,
+    host,
+  );
 }
 
-export async function confirmAction(options: ConfirmOptions): Promise<boolean> {
-  return (await showConfirm(options)) !== undefined;
-}
-
-type DialogOptions = ConfirmOptions & { choices?: Choice[] };
-
-function showConfirm(options: DialogOptions): Promise<number | undefined> {
-  if (typeof document === "undefined") return Promise.resolve(undefined);
+export function confirmAction(options: ConfirmOptions): Promise<boolean> {
+  if (typeof document === "undefined") return Promise.resolve(false);
   const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const host =
-    [...document.querySelectorAll<HTMLDialogElement>("dialog[open]")].at(-1) ?? document.body;
+  const host = confirmHost();
   const container = document.createElement("div");
   host.append(container);
   const root = createRoot(container);
@@ -80,7 +98,7 @@ function showConfirm(options: DialogOptions): Promise<number | undefined> {
 
   return new Promise((resolve) => {
     let settled = false;
-    const settle = (result?: number) => {
+    const settle = (result: boolean) => {
       if (settled) return;
       settled = true;
       stack.splice(stack.indexOf(id), 1);
@@ -96,9 +114,9 @@ function showConfirm(options: DialogOptions): Promise<number | undefined> {
     root.render(
       <ConfirmDialog
         {...options}
-        isTop={() => stack.at(-1) === id}
-        onConfirm={settle}
-        onCancel={() => settle()}
+        stackId={id}
+        onConfirm={() => settle(true)}
+        onCancel={() => settle(false)}
       />,
     );
   });
@@ -113,11 +131,12 @@ function ConfirmDialog({
   choices,
   openingClick,
   acknowledge = false,
-  isTop,
+  stackId,
   onConfirm,
   onCancel,
-}: DialogOptions & {
-  isTop: () => boolean;
+}: ConfirmOptions & {
+  choices?: Choice[];
+  stackId: symbol;
   onConfirm: (index: number) => void;
   onCancel: () => void;
 }) {
@@ -130,11 +149,22 @@ function ConfirmDialog({
   const choice = choices?.[selected];
   const destructive = choice?.danger ?? danger;
 
+  // 聚焦着的确认按钮变为禁用时，浏览器可能会把焦点丢到页面主体。
+  useLayoutEffect(() => {
+    if (
+      choice?.disabled &&
+      stack.at(-1) === stackId &&
+      (document.activeElement === confirmRef.current || document.activeElement === document.body)
+    ) {
+      cancelRef.current?.focus({ preventScroll: true });
+    }
+  }, [choice?.disabled, stackId]);
+
   useEffect(() => {
     const initial = (choices || danger) && !acknowledge ? cancelRef : confirmRef;
     initial.current?.focus({ preventScroll: true });
     const onKey = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || !isTop()) return;
+      if (event.isComposing || event.defaultPrevented || stack.at(-1) !== stackId) return;
       // 点到标题、说明后，Tab 仍从打开时的安全位置开始，不穿透到下层弹窗。
       if (
         event.key === "Tab" &&
@@ -202,7 +232,9 @@ function ConfirmDialog({
                 />
                 <span>
                   <strong>{option.label}</strong>
-                  <small id={messageId + i}>{option.description}</small>
+                  <small id={messageId + i} aria-live="polite">
+                    {option.description}
+                  </small>
                 </span>
               </label>
             ))}
