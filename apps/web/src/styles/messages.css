@@ -607,7 +607,8 @@
 .message-body .message-mention {
   display: inline-block;
   max-width: 100%;
-  padding: 0 6px;
+  /* 有无头像都留出 28px，成员加入或改名时历史消息不会重新换行。 */
+  padding: 0 14px;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   font-weight: var(--weight-semibold);
@@ -617,6 +618,7 @@
 .message-mention:has(> .mention-avatar) {
   position: relative;
   padding-inline-start: 22px;
+  padding-inline-end: 6px;
 }
 
 .message-mention .mention-avatar {
