@@ -1169,7 +1169,6 @@ export function App({
   // 条件同下面 workspace 的 members-collapsed
   const {
     widths: panelWidths,
-    membersAsDrawer,
     resize: resizePanel,
     restore: restorePanelWidth,
   } = usePanelWidths({
@@ -3865,14 +3864,14 @@ export function App({
             }}
           />
         )}
-        {/* 常驻提醒与侧栏共用工作区的网格。右边放着别人的房间时盖到对方页面上面（见 corner-dock.tsx） */}
+        {/* 提醒悬浮在工作区上，不参与网格排版。桌面端嵌入别人的房间时见 corner-dock.tsx。 */}
         <CornerDock
+          messageList={attention.toasts.length > 0 && !awayFromLocal ? scroll.shadowHost : null}
           over={remoteFrame && remoteDock ? reportDock : undefined}
           besideWidth={remoteFrame && !roomsCollapsed ? panelWidths.rooms - 24 : undefined}
         >
           <AttentionToasts
             toasts={attention.toasts}
-            dockQuestions={membersAsDrawer}
             roomName={roomNameOf}
             onOpen={attention.open}
             onDismiss={attention.dismissToast}

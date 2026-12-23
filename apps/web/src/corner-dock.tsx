@@ -190,8 +190,11 @@ function mirrorRoot(doc: Document): () => void {
 export function CornerDock({
   over,
   besideWidth,
+  messageList,
   children,
 }: {
+  /** 本机任务提醒浮在对话上时，只能用消息列表的高度，不能盖住下面的输入框。 */
+  messageList?: HTMLElement | null;
   /**
    * 右边放着别人的房间、桌面端能把这一列盖上去（remote.dock）：这一列挪进盖在对方页面上的那一块，
    * 位置、大小报给它（没有提示时报 null）。要是稳定的函数：变了会重新挪一遍
@@ -228,6 +231,24 @@ export function CornerDock({
     if (beside === undefined) host.style.removeProperty("--dock-width");
     else host.style.setProperty("--dock-width", `${beside}px`);
   }, [host, beside]);
+
+  useLayoutEffect(() => {
+    if (!messageList || overlay || beside !== undefined) return;
+    // 草稿、附件、状态栏和终端都会改变消息列表的高度。只量列表，不改它的布局。
+    const measure = () => {
+      host.style.setProperty(
+        "--message-list-height",
+        `${messageList.getBoundingClientRect().height}px`,
+      );
+    };
+    measure();
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measure);
+    resize?.observe(messageList, { box: "border-box" });
+    return () => {
+      resize?.disconnect();
+      host.style.removeProperty("--message-list-height");
+    };
+  }, [messageList, host, overlay, beside]);
 
   useLayoutEffect(() => {
     if (!overlay) return;

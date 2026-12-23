@@ -112,7 +112,6 @@ export function usePanelWidths({
   );
   return {
     widths: shown === widths.rooms ? widths : { ...widths, rooms: shown },
-    membersAsDrawer: viewport <= MEMBERS_DRAWER_WIDTH,
     resize,
     restore,
   };
