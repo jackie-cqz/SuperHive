@@ -305,6 +305,15 @@ describe("房间被删", () => {
     expect(result.current.toasts).toHaveLength(1);
     act(() => result.current.markRoomsSeen(["design"]));
     expect(result.current.unseenByRoom.get("frontend")).toBe(1);
+    const child = { ...running, id: "child", sessionId: "child-session" };
+    act(() => {
+      result.current.seed([child]);
+      result.current.observe({ ...child, status: "completed", finishedAt: done.finishedAt });
+    });
+    expect(result.current.unseenByRoom.get("frontend")).toBe(2);
+    act(() => result.current.markRoomsSeen([], new Set(["child-session"])));
+    expect(result.current.unseenByRoom.get("frontend")).toBe(1);
+    expect(result.current.toasts.map((toast) => toast.invocation.id)).toEqual([done.id]);
     act(() => result.current.markRoomsSeen(["frontend"]));
     expect(result.current.unseenByRoom.get("frontend")).toBeUndefined();
     expect(result.current.toasts).toHaveLength(0);
@@ -717,6 +726,33 @@ describe("停下来等人的提醒一直留着", () => {
     expect(lines()).toEqual([
       { kind: "toast-close", roomId: waiting.roomId, tag: `attention-${ids.question}` },
     ]);
+  });
+
+  it("待答和待放行混排时，短标题区分状态，跳转按钮仍读出完整姓名、状态和详情", () => {
+    const question = { ...toast(1), kind: "question" as const };
+    const approval = { ...toast(2), kind: "approval" as const };
+    question.invocation.agentName = "Mira";
+    question.invocation.detail = "请确认素材";
+    approval.invocation.agentName = "Lin";
+    approval.invocation.detail = "请核对请求";
+    const onOpen = vi.fn();
+    render(
+      <AttentionToasts
+        toasts={[approval, question]}
+        roomName={() => "web"}
+        onOpen={onOpen}
+        onDismiss={() => {}}
+        onDismissAll={() => {}}
+      />,
+    );
+    const openQuestion = screen.getByRole("button", { name: "Mira 在等你回答 # web · 请确认素材" });
+    const openApproval = screen.getByRole("button", {
+      name: "Lin 的任务等你放行 # web · 请核对请求",
+    });
+    expect(openQuestion.querySelector(".attention-toast-short")?.textContent).toBe("Mira 等回答");
+    expect(openApproval.querySelector(".attention-toast-short")?.textContent).toBe("Lin 等放行");
+    openApproval.click();
+    expect(onOpen).toHaveBeenCalledWith(approval.invocation);
   });
 
   it("堆多了：等你回答的排最前，不会被后来的完成提醒顶掉", () => {

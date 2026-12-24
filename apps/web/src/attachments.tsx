@@ -41,13 +41,17 @@ export const MAX_MESSAGE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (Math.round(bytes / 1024) < 1024)
+    return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  // 剩几 KB 就满时，避免显示成「1024.0 MB / 1.0 GB」。
+  const mb = (bytes / 1024 / 1024).toFixed(1);
+  if (Number(mb) < 1024) return `${mb} MB`;
   // 房间附件、数据目录的用量会到 GB
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
 export type QueuedAttachment = {
+  sessionId?: string;
   localId: string;
   file: File;
   name: string;
@@ -57,6 +61,8 @@ export type QueuedAttachment = {
   progress: number;
   attachment?: UploadedAttachment;
   error?: string;
+  /** 只识别服务端房间超额错误；旧服务端可能没给用量。 */
+  quota?: { used?: number; limit?: number; updated?: boolean };
   /** 本地图片预览（object URL），不经服务器 */
   previewUrl?: string;
 };
@@ -69,16 +75,23 @@ export function nameForPastedFile(file: File, index: number): string {
   return t("粘贴图片-{0}{1}.{2}", { 0: stamp, 1: index ? `-${index + 1}` : "", 2: ext });
 }
 
-function uploadError(status: number, body: string): string {
+function uploadError(status: number, body: string): Pick<QueuedAttachment, "error" | "quota"> {
   try {
-    const message = serverError(JSON.parse(body));
-    if (message) return message;
+    const response = JSON.parse(body);
+    if (response?.code === "ROOM_ATTACHMENT_QUOTA") {
+      const { attachmentBytes: used, attachmentQuotaBytes: limit } = response;
+      const valid =
+        Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit) && limit >= 0;
+      return { error: t("房间附件空间不足"), quota: valid ? { used, limit } : {} };
+    }
+    const message = serverError(response);
+    if (message) return { error: message };
   } catch {
     // 非 JSON 响应按状态码说明
   }
-  if (status === 413) return t("文件太大或空间已满");
-  if (status === 401 || status === 403) return t("没有上传权限");
-  return t("上传失败（{0}）", { 0: status || t("网络错误") });
+  if (status === 413) return { error: t("文件太大或空间已满") };
+  if (status === 401 || status === 403) return { error: t("没有上传权限") };
+  return { error: t("上传失败（{0}）", { 0: status || t("网络错误") }) };
 }
 
 /**
@@ -89,12 +102,14 @@ export function useAttachmentQueue(options: {
   base: string;
   token: string | undefined;
   roomId: string;
+  sessionId?: string | undefined;
 }) {
-  const { base, token, roomId } = options;
-  const [items, setItems] = useState<QueuedAttachment[]>([]);
+  const { base, token, roomId, sessionId } = options;
+  const [allItems, setItems] = useState<QueuedAttachment[]>([]);
+  const items = allItems.filter((item) => item.sessionId === sessionId);
   const requests = useRef(new Map<string, XMLHttpRequest>());
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
+  const itemsRef = useRef(allItems);
+  itemsRef.current = allItems;
 
   const patch = useCallback((localId: string, update: Partial<QueuedAttachment>) => {
     setItems((current) =>
@@ -127,7 +142,7 @@ export function useAttachmentQueue(options: {
         } else {
           patch(localId, {
             status: "error",
-            error: uploadError(request.status, request.responseText),
+            ...uploadError(request.status, request.responseText),
           });
         }
       };
@@ -144,7 +159,7 @@ export function useAttachmentQueue(options: {
 
   const add = useCallback(
     (files: File[]): string | undefined => {
-      const current = itemsRef.current;
+      const current = itemsRef.current.filter((item) => item.sessionId === sessionId);
       const room = MAX_ATTACHMENTS_PER_MESSAGE - current.length;
       if (room <= 0) return t("一条消息最多 {0} 个附件", { 0: MAX_ATTACHMENTS_PER_MESSAGE });
       let notice: string | undefined;
@@ -167,6 +182,7 @@ export function useAttachmentQueue(options: {
         const name = nameForPastedFile(file, index);
         const isImage = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
         accepted.push({
+          ...(sessionId ? { sessionId } : {}),
           localId: createClientMessageId(),
           file,
           name,
@@ -182,7 +198,7 @@ export function useAttachmentQueue(options: {
       }
       return notice;
     },
-    [start],
+    [start, sessionId],
   );
 
   const remove = useCallback(
@@ -206,45 +222,64 @@ export function useAttachmentQueue(options: {
   const retry = useCallback(
     (localId: string) => {
       const item = itemsRef.current.find((entry) => entry.localId === localId);
-      if (!item || item.status !== "error") return;
-      patch(localId, { status: "uploading", progress: 0, error: undefined });
+      if (!item || item.status !== "error" || requests.current.has(localId)) return;
+      patch(localId, { status: "uploading", progress: 0, error: undefined, quota: undefined });
       start(localId, item.file, item.name);
     },
     [patch, start],
   );
 
+  const updateQuota = useCallback((used: number, limit: number) => {
+    setItems((current) =>
+      current.map((item) =>
+        item.quota
+          ? {
+              ...item,
+              quota: { used, limit, updated: true },
+              error: used + item.size <= limit ? t("请重试上传") : t("房间附件空间不足"),
+            }
+          : item,
+      ),
+    );
+  }, []);
+
   /** 发出后清空队列；预览留给已发出的消息无用，一并释放 */
   const clear = useCallback(() => {
     for (const item of itemsRef.current) {
+      if (item.sessionId !== sessionId) continue;
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       requests.current.get(item.localId)?.abort();
     }
-    requests.current.clear();
-    setItems([]);
-  }, []);
+    setItems((current) => current.filter((item) => item.sessionId !== sessionId));
+  }, [sessionId]);
 
   /** 没发出去的消息放回输入框：已上传的附件原样放回队列，不重新上传 */
-  const restore = useCallback((attachments: readonly UploadedAttachment[]) => {
-    setItems((current) => {
-      const queued = new Set(
-        current.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
-      );
-      const restored = attachments
-        .filter((attachment) => !queued.has(attachment.id))
-        .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - current.length))
-        .map((attachment): QueuedAttachment => ({
-          localId: createClientMessageId(),
-          // 只用来重试上传；已上传完成的不会再传，放个空文件占位
-          file: new File([], attachment.name, { type: attachment.mime }),
-          name: attachment.name,
-          size: attachment.size,
-          status: "done",
-          progress: 1,
-          attachment,
-        }));
-      return restored.length ? [...current, ...restored] : current;
-    });
-  }, []);
+  const restore = useCallback(
+    (attachments: readonly UploadedAttachment[]) => {
+      setItems((current) => {
+        const own = current.filter((item) => item.sessionId === sessionId);
+        const queued = new Set(
+          own.flatMap((item) => (item.attachment ? [item.attachment.id] : [])),
+        );
+        const restored = attachments
+          .filter((attachment) => !queued.has(attachment.id))
+          .slice(0, Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - own.length))
+          .map((attachment): QueuedAttachment => ({
+            ...(sessionId ? { sessionId } : {}),
+            localId: createClientMessageId(),
+            // 只用来重试上传；已上传完成的不会再传，放个空文件占位
+            file: new File([], attachment.name, { type: attachment.mime }),
+            name: attachment.name,
+            size: attachment.size,
+            status: "done",
+            progress: 1,
+            attachment,
+          }));
+        return restored.length ? [...current, ...restored] : current;
+      });
+    },
+    [sessionId],
+  );
 
   // 切换房间：待发附件属于原来的房间，丢弃并通知服务端
   const roomRef = useRef(roomId);
@@ -266,6 +301,7 @@ export function useAttachmentQueue(options: {
     add,
     remove,
     retry,
+    updateQuota,
     clear,
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "error"),
@@ -313,6 +349,13 @@ export function PaperclipIcon() {
   );
 }
 
+function queuedFileStatus(item: QueuedAttachment) {
+  // 房间额度说明已在队列旁显示，文件卡保留短状态，悬停可核对完整文件名。
+  if (item.status === "error") return item.quota ? t("上传失败") : item.error;
+  if (item.status === "uploading") return t("上传中 {0}%", { 0: Math.round(item.progress * 100) });
+  return formatBytes(item.size);
+}
+
 /** 输入框上方的待发附件：缩略图或文件卡片、上传进度、移除与重试 */
 export function ComposerAttachments({
   items,
@@ -332,7 +375,10 @@ export function ComposerAttachments({
   return (
     <ul className="composer-attachments" aria-label={t("待发送的附件")}>
       {items.map((item) => (
-        <Tooltip key={item.localId} content={item.error ?? item.name}>
+        <Tooltip
+          key={item.localId}
+          content={item.quota && !item.previewUrl ? item.name : (item.error ?? item.name)}
+        >
           <li className={`composer-attachment ${item.status}${item.previewUrl ? " image" : ""}`}>
             {item.previewUrl ? (
               <Pressable
@@ -350,13 +396,7 @@ export function ComposerAttachments({
             {!item.previewUrl && (
               <span className="composer-attachment-copy">
                 <strong>{item.name}</strong>
-                <small>
-                  {item.status === "error"
-                    ? item.error
-                    : item.status === "uploading"
-                      ? t("上传中 {0}%", { 0: Math.round(item.progress * 100) })
-                      : formatBytes(item.size)}
-                </small>
+                <small>{queuedFileStatus(item)}</small>
               </span>
             )}
             {item.status === "uploading" && (

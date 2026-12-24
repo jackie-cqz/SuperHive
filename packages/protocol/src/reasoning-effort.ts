@@ -9,6 +9,7 @@ import { z } from "zod";
  * - codex：app-server turn/start 的 `effort`（会沿用到后续回合，没指定的回合要传回会话原值）
  * - copilot：每轮 `--reasoning-effort <level>`
  * - omp：ACP 会话 configOptions 里 category 为 thought_level 的选项，用 session/set_config_option 切换
+ * - agy：同 omp，ACP 会话 configOptions 里 category 为 thought_level（agy 1.6.3 实测按模型列出 low～xhigh，Orchestrator 无档位；CLI 支持 none～max）
  * - grok：同 omp，ACP 会话 configOptions 里的 reasoning_effort（grok 1.0.98 实测按模型列出 low～xhigh）
  * - kimi：同 omp，ACP 会话 configOptions 里的 thinking（Kimi Code 2.9.0 实测：off 加上模型声明的档位）
  * - dsh：同 omp，ACP 会话 configOptions 里的 reasoning_effort（dsh 0.2.2-rc.5 实测 off / low / high / max）
@@ -29,6 +30,7 @@ export const RUNTIME_REASONING_EFFORTS = {
   codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   copilot: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   omp: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"],
+  agy: ["none", "low", "medium", "high", "xhigh", "max"],
   grok: ["low", "medium", "high", "xhigh"],
   kimi: ["off", "low", "medium", "high", "max"],
   mcode: ["default", "low", "medium", "high", "xhigh", "max"],

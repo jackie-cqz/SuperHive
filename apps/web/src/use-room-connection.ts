@@ -80,6 +80,9 @@ export function useRoomConnection({
   refreshRooms,
   switchRoom,
   showRoom = switchRoom,
+  showMessage,
+  currentSessionId,
+  onRoomCleared,
   roomName,
   upsertRoom,
   setRooms,
@@ -116,9 +119,12 @@ export function useRoomConnection({
   switchRoom: (roomId: string) => void;
   /** 人点了通知要去的房间：桌面端主窗口右边放着别人的房间时先切回本机；不给就是 switchRoom */
   showRoom?: (roomId: string) => void;
+  showMessage?: (roomId: string, messageId: string, seq: number) => void;
+  onRoomCleared?: () => void;
   /** 房间名：别的房间里 @ 你的通知上写明是哪个房间；不给、查不到就写房间 ID */
-  roomName?: (roomId: string) => string | undefined;
-  upsertRoom: (room: RoomSummary) => void;
+  currentSessionId?: string | undefined;
+  roomName?: (roomId: string, sessionId?: string) => string | undefined;
+  upsertRoom: (event: Extract<ServerEvent, { type: "rooms.changed" | "room.activity" }>) => void;
   setRooms: Dispatch<SetStateAction<RoomSummary[]>>;
   onAccessLost: ((reason: "expired" | "revoked") => void) | undefined;
   setConnectionState: Dispatch<SetStateAction<"connecting" | "online" | "offline">>;
@@ -159,6 +165,8 @@ export function useRoomConnection({
   const {
     setParticipants,
     setMessages,
+    resetMessages,
+    clearAttachments,
     setFirstSeq,
     setPrunedThrough,
     setMessagesLoaded,
@@ -189,10 +197,23 @@ export function useRoomConnection({
     switchRoom,
     showRoom,
     upsertRoom,
+    showMessage,
+    currentSessionId,
+    onRoomCleared,
     onAccessLost,
     roomName,
   });
-  callbacksRef.current = { refreshRooms, switchRoom, showRoom, upsertRoom, onAccessLost, roomName };
+  callbacksRef.current = {
+    refreshRooms,
+    switchRoom,
+    showRoom,
+    showMessage,
+    currentSessionId,
+    onRoomCleared,
+    upsertRoom,
+    onAccessLost,
+    roomName,
+  };
   const remoteCallbacksRef = useRef({ onRemoteError, onClosed, onRoomGone });
   remoteCallbacksRef.current = { onRemoteError, onClosed, onRoomGone };
   /** 别人的房间里当前房间没了：交给 onRoomGone 就地写，返回 true；本机房间返回 false，照旧换房间 */
@@ -219,6 +240,7 @@ export function useRoomConnection({
       afterSeq: number,
       epoch: number,
       cachedMessages: typeof room.messages,
+      allSessions: boolean,
     ) => {
       if (!meta || !authToken) return;
       let cursor = afterSeq;
@@ -236,7 +258,7 @@ export function useRoomConnection({
       };
       while (activeRoomIdRef.current === roomId && roomEpochRef.current === epoch) {
         const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500`,
+          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500${allSessions ? "&sessionId=all" : ""}`,
           { headers: { Authorization: `Bearer ${authToken}` } },
         );
         if (!response.ok) throw new Error(t("增量消息拉取失败 ({0})", { 0: response.status }));
@@ -256,7 +278,7 @@ export function useRoomConnection({
         roomEpochRef.current === epoch
       ) {
         const response = await fetch(
-          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500`,
+          `${base}/api/rooms/${encodeURIComponent(roomId)}/messages?afterSeq=${cursor}&limit=500${allSessions ? "&sessionId=all" : ""}`,
           {
             headers: { Authorization: `Bearer ${authToken}` },
           },
@@ -431,6 +453,7 @@ export function useRoomConnection({
               beforeReconnect,
               roomEpochRef.current,
               cachedMessages,
+              event.features?.includes("room-sessions") === true,
             ).catch((reason: unknown) => {
               if (activeRoomIdRef.current === currentRoomId) setError(String(reason));
             });
@@ -444,7 +467,11 @@ export function useRoomConnection({
             );
           }
           // 房主清空了房间：本地的消息和调用记录一并丢弃，只留清空后的话题分隔
-          setMessages([event.message]);
+          resetMessages([event.message]);
+          if (handlesGlobal) {
+            callbacksRef.current.onRoomCleared?.();
+            void callbacksRef.current.refreshRooms().catch(() => undefined);
+          }
           setFirstSeq(event.message.seq);
           setPrunedThrough(undefined);
           setArtifactsEpoch((current) => current + 1);
@@ -452,6 +479,10 @@ export function useRoomConnection({
           setPendingNewMessages(0);
           setRecallCandidateId(undefined);
           latestSeqRef.current = Math.max(latestSeqRef.current, event.message.seq);
+        } else if (event.type === "attachments.pruned") {
+          if (event.roomId !== currentRoomId) return;
+          clearAttachments(event.seqs);
+          setArtifactsEpoch((current) => current + 1);
         } else if (event.type === "messages.pruned") {
           // 按保留设置或房主手动删了一批旧消息：从已载入的里去掉；删掉的地方那行提示只在那一段已经载入时放进来，
           // 没载入的放进来会在中间留出断档（同 message.updated），往上翻到那里时自然拿到
@@ -523,10 +554,19 @@ export function useRoomConnection({
               preferences.messageNotifications === "all" ||
               (preferences.messageNotifications === "mentions" && mentioned);
             // 页面可见、窗口也有焦点才算人在看；窗口被别的盖着、露出一角也要弹
-            if (shouldNotify && !pageLooking()) {
+            if (
+              shouldNotify &&
+              (!pageLooking() || event.message.sessionId !== callbacksRef.current.currentSessionId)
+            ) {
               const roomId = event.message.roomId;
               showMessageNotice({
                 roomId,
+                ...(event.message.sessionId
+                  ? {
+                      roomName:
+                        callbacksRef.current.roomName?.(roomId, event.message.sessionId) ?? roomId,
+                    }
+                  : {}),
                 senderName: event.message.senderName,
                 mentioned,
                 content: event.message.content,
@@ -537,7 +577,9 @@ export function useRoomConnection({
                   // 点了通知：回到页面、切到那个房间；开在桌面端「别人的服务器」窗口里时再让主进程打开这个房间、把窗口提到前面
                   window.focus();
                   announceOpenRoom(roomId);
-                  callbacksRef.current.showRoom(roomId);
+                  if (callbacksRef.current.showMessage)
+                    callbacksRef.current.showMessage(roomId, event.message.id, event.message.seq);
+                  else callbacksRef.current.showRoom(roomId);
                 },
               });
             }
@@ -563,7 +605,9 @@ export function useRoomConnection({
             onClick: () => {
               window.focus();
               announceOpenRoom(roomId);
-              callbacksRef.current.showRoom(roomId);
+              if (callbacksRef.current.showMessage)
+                callbacksRef.current.showMessage(roomId, event.messageId, event.seq);
+              else callbacksRef.current.showRoom(roomId);
             },
           });
         } else if (!handlesGlobal && isGlobalOnlyEvent(event)) {
@@ -721,7 +765,7 @@ export function useRoomConnection({
             );
           }
         } else if (event.type === "rooms.changed") {
-          callbacksRef.current.upsertRoom(event.room);
+          callbacksRef.current.upsertRoom(event);
           if (
             event.room.id === currentRoomId &&
             event.room.archivedAt &&
@@ -775,19 +819,7 @@ export function useRoomConnection({
           globalEventsRef.current.onReadState(state);
         } else if (event.type === "room.activity") {
           globalEventsRef.current.onRoomActivity();
-          setRooms((current) =>
-            current.map((room) =>
-              room.id === event.roomId
-                ? {
-                    ...room,
-                    latestSeq: event.latestSeq,
-                    ...(event.unreadSeq !== undefined ? { unreadSeq: event.unreadSeq } : {}),
-                    onlineCount: event.onlineCount,
-                    ...(event.lastActivityAt ? { lastActivityAt: event.lastActivityAt } : {}),
-                  }
-                : room,
-            ),
-          );
+          callbacksRef.current.upsertRoom(event);
         } else if (event.type === "error") {
           if (event.code.startsWith("REMOTE_") && remoteCallbacksRef.current.onRemoteError) {
             remoteCallbacksRef.current.onRemoteError(event.code, event.message);

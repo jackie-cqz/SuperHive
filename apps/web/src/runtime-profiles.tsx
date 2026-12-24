@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type {
-  RuntimeCredentialProvider,
-  RuntimeProfile,
-  RuntimeProfiles,
-} from "@superhive/protocol";
+import type { RuntimeProfileProvider, RuntimeProfile, RuntimeProfiles } from "@superhive/protocol";
+import { isGoogleAgent } from "@superhive/protocol";
 import { ProfilePicker, profileLabel } from "./agent-profile";
 import { confirmAction } from "./confirm-dialog";
 import { Button, IconButton } from "./button";
@@ -64,17 +61,19 @@ export function ProfilesSection({
   fallback,
 }: {
   api: RuntimeProfilesApi;
-  provider: RuntimeCredentialProvider;
+  provider: RuntimeProfileProvider;
   label: string;
   /** 变了就重新读（CLI 的地址或 key 在别处改过） */
   revision?: string;
   /** 切换成功：换上最新配置，显示要不要重启 */
-  onSaved: (next: RuntimeConfigResult) => void;
+  onSaved?: (next: RuntimeConfigResult) => void;
   /** 正在用的那一套（或还没存的当前配置）下面显示的内容：CLI 现在的地址和 key */
   current?: (activeProfileId: string | undefined) => ReactNode;
   /** 没有哪一套在用时（读不懂、地址由环境变量提供……）列表下面显示的内容 */
   fallback?: ReactNode;
 }) {
+  const google = isGoogleAgent(provider);
+  const [filter, setFilter] = useState("");
   const [data, setData] = useState<RuntimeProfiles>();
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState<string>();
@@ -138,7 +137,14 @@ export function ProfilesSection({
       </div>
     );
   }
-  const official = data.official;
+  const official = google ? null : data.official;
+  const searchable = google && data.profiles.length > 8;
+  const query = searchable ? filter.trim().toLowerCase() : "";
+  const visible = query
+    ? data.profiles.filter((p) =>
+        [p.name, p.baseUrl].some((value) => value?.toLowerCase().includes(query)),
+      )
+    : data.profiles;
   const hiveDefault = provider === "claude" ? data.hiveDefault : undefined;
   const changeDefault = async (id: string) => {
     if (
@@ -166,6 +172,7 @@ export function ProfilesSection({
   const activeKey = official?.active ? OFFICIAL : activeProfile?.id;
 
   const switchTo = async (key: string) => {
+    if (google) return;
     setSwitching(key);
     const before = activeKey ? { key: activeKey, name: nameOf(activeKey) } : undefined;
     const result = await run(() =>
@@ -177,7 +184,7 @@ export function ProfilesSection({
     setSwitching(undefined);
     setConfirming(undefined);
     if (!result) return;
-    onSaved(result);
+    if (result.config && result.agents) onSaved?.({ config: result.config, agents: result.agents });
     // 原来没存的配置这次自动存成了一套：切回的就是它
     const saved = result.saved
       ? result.profiles.profiles.find((item) => item.name === result.saved)
@@ -190,7 +197,7 @@ export function ProfilesSection({
     });
   };
 
-  const ccSwitch = data.ccSwitch;
+  const ccSwitch = google ? null : data.ccSwitch;
   const importable = ccSwitch?.providers.filter((item) => !item.imported) ?? [];
   const locked = Boolean(data.note);
 
@@ -212,7 +219,7 @@ export function ProfilesSection({
     profile?: RuntimeProfile;
   }) => (
     <li key={key} className={`runtime-provider ${active ? "active" : ""}`}>
-      <span className="runtime-provider-dot" aria-hidden="true" />
+      {!google && <span className="runtime-provider-dot" aria-hidden="true" />}
       <div className="runtime-provider-main">
         <div className="runtime-provider-title">
           <strong>{name}</strong>
@@ -228,7 +235,7 @@ export function ProfilesSection({
         {active && body && <div className="runtime-provider-body">{body}</div>}
       </div>
       <div className="runtime-provider-actions">
-        {!active && (
+        {!google && !active && (
           <Button
             size="sm"
             ref={ref(`switch:${key}`)}
@@ -366,7 +373,12 @@ export function ProfilesSection({
       draft.id
         ? api.updateRuntimeProfile(provider, draft.id, patch)
         : api.createRuntimeProfile(provider, { name, baseUrl, apiKey, ...auth }),
-    ).then((ok) => ok && setDraft(undefined));
+    ).then((ok) => {
+      if (ok) {
+        setDraft(undefined);
+        if (google) setFilter("");
+      }
+    });
   };
 
   const officialMeta =
@@ -383,6 +395,7 @@ export function ProfilesSection({
           disabled={busy}
           onClick={() => {
             setError(undefined);
+            if (google) return;
             api.openRuntimeLogin(provider).then(
               () => setNotice(t("已打开终端，登录完成后回来刷新。")),
               (reason: unknown) => setError(errorMessage(reason)),
@@ -399,13 +412,15 @@ export function ProfilesSection({
     <section className="runtime-section" aria-labelledby={`runtime-providers-${provider}`}>
       <header className="runtime-section-head">
         <div>
-          <h4 id={`runtime-providers-${provider}`}>{t("供应商")}</h4>
+          <h4 id={`runtime-providers-${provider}`}>{google ? t("API 配置") : t("供应商")}</h4>
           <p>
-            {hiveDefault
-              ? t("新 Agent 跟随 Hive 默认，也可以单独指定。")
-              : t("{0} 用哪套接口地址和 key。切换立刻生效，原文件先备份，随时能切回。", {
-                  0: label,
-                })}
+            {google
+              ? t("编辑地址或密钥后，使用这套配置的成员会在空闲时开启新会话。")
+              : hiveDefault
+                ? t("新 Agent 跟随 Hive 默认，也可以单独指定。")
+                : t("{0} 用哪套接口地址和 key。切换立刻生效，原文件先备份，随时能切回。", {
+                    0: label,
+                  })}
           </p>
         </div>
         {!draft && (
@@ -446,7 +461,23 @@ export function ProfilesSection({
         </div>
       )}
       {data.note && <p className="runtime-callout warn">{data.note}</p>}
-      <ul className="runtime-provider-list">
+      {searchable && !draft && (
+        <Input
+          aria-label={t("过滤配置")}
+          placeholder={t("过滤配置")}
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+        />
+      )}
+      {!draft && query && visible.length === 0 && (
+        <p className="settings-note" role="status">
+          {t("没有匹配的配置")}
+        </p>
+      )}
+      <ul
+        hidden={google && drafting}
+        className={google ? "runtime-provider-list google-profiles" : "runtime-provider-list"}
+      >
         {data.unsaved &&
           row({
             key: "unsaved",
@@ -500,7 +531,7 @@ export function ProfilesSection({
               </small>
             ),
           })}
-        {data.profiles.map((profile) =>
+        {visible.map((profile) =>
           row({
             key: profile.id,
             name: profile.name,
@@ -521,9 +552,11 @@ export function ProfilesSection({
           }),
         )}
       </ul>
-      {data.profiles.length === 0 && !data.unsaved && (
+      {data.profiles.length === 0 && !data.unsaved && !(google && drafting) && (
         <p className="settings-note">
-          {t("还没有存下的供应商。点「添加」填一套接口地址和 API key。")}
+          {google
+            ? t("还没有 API 配置，点「添加」填写地址和密钥。")
+            : t("还没有存下的供应商。点「添加」填一套接口地址和 API key。")}
         </p>
       )}
       {nothingActive && fallback}
@@ -549,7 +582,13 @@ export function ProfilesSection({
       {draft && (
         <form
           className="runtime-inline-form"
-          aria-label={editing ? t("编辑「{0}」", { 0: editing.name }) : t("添加供应商")}
+          aria-label={
+            editing
+              ? t("编辑「{0}」", { 0: editing.name })
+              : google
+                ? t("添加 API 配置")
+                : t("添加供应商")
+          }
           onSubmit={(event) => {
             event.preventDefault();
             saveDraft();
@@ -562,7 +601,11 @@ export function ProfilesSection({
           }}
         >
           <strong className="runtime-inline-form-title">
-            {editing ? t("编辑「{0}」", { 0: editing.name }) : t("添加供应商")}
+            {editing
+              ? t("编辑「{0}」", { 0: editing.name })
+              : google
+                ? t("添加 API 配置")
+                : t("添加供应商")}
           </strong>
           <div className="runtime-inline-form-grid">
             <label>
@@ -572,7 +615,7 @@ export function ProfilesSection({
                 value={draft.name}
                 maxLength={60}
                 autoComplete="off"
-                placeholder={t("例如 Kimi、公司网关")}
+                placeholder={google ? t("例如公司网关") : t("例如 Kimi、公司网关")}
                 onChange={(event) => setDraft({ ...draft, name: event.target.value })}
               />
             </label>
@@ -689,6 +732,7 @@ export function ProfilesSection({
                       disabled={importing.length === 0}
                       loading={busy}
                       onClick={() =>
+                        !google &&
                         void run(() => api.importCcSwitchProviders(provider, importing)).then(
                           (ok) => ok && setImporting(undefined),
                         )

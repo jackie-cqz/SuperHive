@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentBridge, pickReplyParent } from "./bridge.js";
 import type {
+  AgentTypingEvent,
   ChatMessage,
   Invocation,
   InvocationReport,
@@ -121,16 +122,24 @@ class FakeRoom {
     this.newSessionApplied += 1;
   }
   typing: boolean[] = [];
-  setTyping(active: boolean) {
+  turns: NonNullable<AgentTypingEvent["turn"]>[] = [];
+  setTyping(active: boolean, turn: AgentTypingEvent["turn"] = []) {
     this.typing.push(active);
+    this.turns.push(turn);
   }
   async fetchInstructions() {
     return "server rules";
   }
-  async fetchMessages(afterSeq: number) {
+  sessionSources = new Map<string, ChatMessage>();
+  async fetchMessages(afterSeq: number, sessionId = "all") {
     this.offline();
     const messages = this.messages.filter((message) => message.seq > afterSeq);
-    return { messages, latestSeq: this.messages.at(-1)?.seq ?? afterSeq };
+    const sessionSource = this.sessionSources.get(sessionId);
+    return {
+      messages,
+      latestSeq: this.messages.at(-1)?.seq ?? afterSeq,
+      ...(sessionSource ? { sessionSource } : {}),
+    };
   }
   async fetchMessageAt(messageSeq: number, id: string) {
     return this.messages.find((message) => message.seq === messageSeq && message.id === id);
@@ -294,6 +303,7 @@ describe("AgentBridge", () => {
   let taskWorkspace: ConstructorParameters<typeof AgentBridge>[0]["taskWorkspace"];
   /** startBridge 用的运行时，默认 codex */
   let bridgeProvider: string | undefined;
+  let googleProfile: string | undefined;
   let bridgeLead: string | undefined;
   let extraTuning: ConstructorParameters<typeof AgentBridge>[0]["tuning"];
 
@@ -311,6 +321,7 @@ describe("AgentBridge", () => {
         ...identity,
         persona: "p",
         provider: bridgeProvider ?? "codex",
+        ...(googleProfile ? { googleProfile } : {}),
         ...(bridgeLead ? { roomLeadAgent: bridgeLead } : {}),
         token: "t",
         ...(settingsFile ? { settingsFile } : {}),
@@ -392,6 +403,7 @@ describe("AgentBridge", () => {
     gitProject = undefined;
     taskWorkspace = undefined;
     bridgeProvider = undefined;
+    googleProfile = undefined;
     bridgeLead = undefined;
     extraTuning = undefined;
   });
@@ -576,6 +588,49 @@ describe("AgentBridge", () => {
       await waitUntil(() => room.statuses(mention.id).includes("completed"));
     },
   );
+
+  it.each(["agy", "gemini"])("%s 只为 agy 启用取表统计，统计不进房间或任务", async (provider) => {
+    bridgeProvider = provider;
+    await startBridge(baseState());
+    expect(roomOptions?.features?.includes("mcp-tool-stats")).toBe(provider === "agy");
+    bridgeLogs.length = 0;
+    room.handlers.onMcpToolStats?.(27, 32000);
+    expect(bridgeLogs).toEqual(
+      provider === "agy" ? ["[hive] agy stage=tools/list hiveTools=27 hiveToolBytes=32000"] : [],
+    );
+    expect([room.sent, room.reports, room.traces, room.hiveTools]).toEqual([[], [], [], []]);
+  });
+
+  it("agy 自定义选项和权限标题仍交给运行时和审批人，但不复制到日志", async () => {
+    bridgeProvider = "agy";
+    remote = new RemoteAgentControl({ provider: "agy", log: (line) => bridgeLogs.push(line) });
+    await startBridge(baseState());
+    bridgeLogs.length = 0;
+    const settings = { model: "private-model", effort: "private-effort" };
+    room.handlers.onSettings!(settings);
+    const mention = chat();
+    room.messages.push(mention);
+    room.handlers.onMention(mention, mention.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    const input = responder.calls[0]!;
+    expect(input).toMatchObject(settings);
+    input.onEffortIgnored!(settings.effort, ["private-choice"]);
+    const request = { tool: "edit", summary: "private-argument" };
+    const decision = input.requestApproval!(request);
+    await waitUntil(() => room.approvalRequests.length === 1);
+    expect(room.approvalRequests[0]).toMatchObject(request);
+    room.handlers.onApprovalDecision?.(
+      room.approvalRequests[0]!.requestId,
+      false,
+      "private-reason",
+    );
+    await expect(decision).resolves.toBe(false);
+    room.approvalsSupported = false;
+    await expect(input.requestApproval!(request)).resolves.toBe(false);
+    responder.finish();
+    await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    expect(bridgeLogs.join("\n")).not.toContain("private-");
+  });
 
   it("运行时报 Hive 工具连不上时转告房间（去掉本机用户目录），连上后也转告", async () => {
     bridge = new AgentBridge(
@@ -827,6 +882,128 @@ describe("AgentBridge", () => {
     expect(state?.parkedSessions?.map((item) => item.threadId)).toEqual(["room-thread"]);
   });
 
+  it("keeps the retry busy but binds tools only to the current dispatch and accepted steers", async () => {
+    extraTuning = { upstreamRetryDelaysMs: [60_000] };
+    await startBridge(baseState());
+    const a = chat({ sessionId: "A", hopCount: 3 });
+    room.messages.push(a);
+    room.handlers.onMention(a, a.seq, false);
+    await waitUntil(() => responder.calls.length === 1);
+    expect(room.turns.at(-1)).toEqual([{ messageId: a.id, attempt: 1 }]);
+    responder.fail(new AgentUpstreamError("429", "thread-a", "rate_limited"));
+    await waitUntil(
+      () =>
+        room.reports.some((r) => r.failure === "rate_limited") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
+
+    const b = chat({ sessionId: "B" });
+    room.messages.push(b);
+    room.handlers.onMention(
+      b,
+      b.seq,
+      true,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      2,
+    );
+    await waitUntil(() => responder.calls.length === 2);
+    expect(room.turns.at(-1)).toEqual([{ messageId: b.id, attempt: 2 }]);
+    const c = chat({ sessionId: "B" });
+    room.messages.push(c);
+    room.handlers.onMention(c, c.seq, false, true);
+    await waitUntil(() => room.turns.at(-1)?.length === 2);
+    expect(room.turns.at(-1)).toEqual([
+      { messageId: b.id, attempt: 2 },
+      { messageId: c.id, attempt: 1 },
+    ]);
+    responder.finish();
+    await waitUntil(
+      () => room.statuses(b.id).includes("completed") && room.turns.at(-1)?.length === 0,
+    );
+    expect(room.typing.at(-1)).toBe(true);
+  });
+
+  it("brings only the chosen source message into a fresh child thread once", async () => {
+    await startBridge({ ...baseState(), threadId: "main-thread" });
+    const source = chat({ content: "shared requirement", mentions: [] });
+    room.sessionSources.set("child", source);
+    room.messages.push(source, chat({ content: "unselected history", mentions: [] }));
+    for (let i = 0; i < 2; i++) {
+      const mention = chat({ content: "@agent-a review", sessionId: "child" });
+      room.messages.push(mention);
+      room.handlers.onMention(mention, mention.seq, false);
+      await waitUntil(() => responder.calls.length === i + 1);
+      const call = responder.calls[i]!;
+      expect(call.threadId).toBe(i === 0 ? undefined : "child-thread");
+      expect(call.prompt.includes("shared requirement")).toBe(i === 0);
+      expect(call.prompt).not.toContain("unselected history");
+      responder.finish("ok", "child-thread");
+      await waitUntil(() => room.statuses(mention.id).includes("completed"));
+    }
+  });
+
+  it.each(["0", "1"])(
+    "isolates three room sessions across steering, restart and a topic reset (task lanes %s)",
+    async (mode) => {
+      vi.stubEnv("HIVE_TASK_LANES", mode);
+      try {
+        await startBridge({ ...baseState(), threadId: "room-thread" });
+        const mention = (id: string, steer = false) => {
+          const message = chat({
+            content: "@agent-a scope-" + id,
+            ...(id === "main" ? {} : { sessionId: id }),
+          });
+          room.messages.push(message);
+          room.handlers.onMention(message, message.seq, false, steer);
+          return message;
+        };
+        let index = 0;
+        const finish = async (
+          message: ChatMessage,
+          expected: string | undefined,
+          thread: string,
+        ) => {
+          await waitUntil(() => responder.calls.length === index + 1);
+          const call = responder.calls[index++]!;
+          expect(call.threadId).toBe(expected);
+          expect(call.prompt).toContain("scope-" + (message.sessionId ?? "main"));
+          for (const id of ["A", "B", "C", "main"])
+            if (id !== (message.sessionId ?? "main"))
+              expect(call.prompt).not.toContain("scope-" + id);
+          responder.finish("done", thread);
+          await waitUntil(() => room.statuses(message.id).includes("completed"));
+        };
+        const a = mention("A");
+        await waitUntil(() => responder.calls.length === 1);
+        const b = mention("B", true);
+        const c = mention("C");
+        await finish(a, undefined, "thread-A");
+        await finish(b, undefined, "thread-B");
+        await finish(c, undefined, "thread-C");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await bridge.stop();
+        await startBridge();
+        await finish(mention("main"), "room-thread", "room-thread");
+        room.messages.push(
+          chat({ sessionId: "B", content: "new topic", kind: "topic", mentions: [] }),
+        );
+        await finish(mention("C"), "thread-C", "thread-C");
+        await finish(mention("B"), undefined, "new-thread-B");
+        await finish(mention("A"), "thread-A", "thread-A");
+        await finish(mention("main"), "room-thread", "room-thread");
+        await finish(mention("B"), "new-thread-B", "new-thread-B");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("runs a delegated subtask in its own session lane and keeps the room session", async () => {
     await startBridge({ ...baseState(), threadId: "room-thread" });
     const mention = (content: string, laneKey?: string) => {
@@ -1074,6 +1251,40 @@ describe("AgentBridge", () => {
       }
     },
   );
+
+  it.each([
+    ["agy:official", "agy:official", true],
+    ["agy:official", "agy:official:compact", false],
+    ["agy:official", undefined, false],
+    [undefined, "gemini:official", false],
+    ["gemini:api.v1", "gemini:api.v2", false],
+  ] as const)("isolates Google sessions from %s to %s", async (from, to, reuse) => {
+    googleProfile = to;
+    bridgeProvider = to?.startsWith("gemini:") ? "gemini" : "agy";
+    const message = chat();
+    room.messages.push(message);
+    await startBridge({
+      ...baseState(),
+      ...(from ? { googleProfile: from } : {}),
+      threadId: "old",
+      lastProcessedSeq: message.seq,
+      processedMessageIds: [message.id],
+      parkedSessions: [
+        {
+          workspace: directory,
+          threadId: "parked",
+          seenSeq: 1,
+          parkedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    const saved = await store.load();
+    expect(roomOptions?.requireCompactTools).toBe(to?.endsWith(":compact") === true);
+    expect(saved?.googleProfile).toBe(to);
+    expect(saved?.threadId).toBe(reuse ? "old" : undefined);
+    expect(saved?.parkedSessions?.[0]?.threadId).toBe(reuse ? "parked" : undefined);
+    expect(saved?.processedMessageIds).toEqual([message.id]);
+  });
 
   it("房主换新会话（空闲时）：马上丢掉当前和收起来的会话，下一轮带完整上下文从新会话开始，只说明一次", async () => {
     const NEW_SESSION = "00000000-0000-4000-8000-000000000011";
@@ -4165,8 +4376,47 @@ describe("AgentBridge", () => {
     expect(prompt).not.toContain("快照之前");
     expect(prompt).toContain("快照开头");
     expect(prompt).toContain("快照结尾");
-    expect(await store.load()).not.toHaveProperty("joinHistoryAfterSeq");
+    expect((await store.load())?.roomSessionSeqs?.main).toBeGreaterThan(last.seq);
   });
+
+  it.each([true, false])(
+    "keeps first-turn history separate for child and main sessions (enabled=%s)",
+    async (enabled) => {
+      vi.stubEnv("HIVE_JOIN_HISTORY", enabled ? "1" : "0");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const history = [
+        chat({ content: "主对话背景", mentions: [] }),
+        chat({ content: "子会话背景", mentions: [], sessionId: "child" }),
+        chat({ content: "其他会话背景", mentions: [], sessionId: "other" }),
+      ];
+      room.messages.push(...history);
+      await startBridge(undefined, [], history);
+      const childTurn = async () => {
+        const index = responder.calls.length;
+        const message = chat({ sessionId: "child" });
+        room.messages.push(message);
+        room.handlers.onMention(message, message.seq, false);
+        await waitUntil(() => responder.calls.length > index);
+        responder.finish("ok", "child-thread");
+        await waitUntil(() => room.statuses(message.id).includes("completed"));
+        return responder.calls[index]!.prompt;
+      };
+      const child = await childTurn();
+      expect(child.includes("子会话背景")).toBe(enabled);
+      expect(child).not.toContain("主对话背景");
+      expect(child).not.toContain("其他会话背景");
+      await bridge.stop();
+      await startBridge();
+      const main = (await completePromptTurn()).prompt;
+      expect(main.includes("主对话背景")).toBe(enabled);
+      expect(main).not.toContain("子会话背景");
+      expect(main).not.toContain("其他会话背景");
+      expect(await childTurn()).not.toContain("子会话背景");
+      expect((await completePromptTurn()).prompt).not.toContain("主对话背景");
+    },
+  );
 
   it("respects a newer room membership boundary before the first reply", async () => {
     const old = chat({ content: "上次入房前的消息", mentions: [] });
@@ -4614,7 +4864,13 @@ describe("AgentBridge", () => {
   it("hive join 接进来的：声明 settings 能力，网页上推的模型和强度从下一轮起用，清掉后回到启动参数", async () => {
     remote = new RemoteAgentControl({ provider: "codex", log: (line) => bridgeLogs.push(line) });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["settings", "models", "new-session"]);
+    expect(roomOptions?.features).toEqual([
+      "settings",
+      "models",
+      "new-session",
+      "room-sessions",
+      "active-turn",
+    ]);
     await completePromptTurn();
     expect(responder.calls[0]!.model).toBeUndefined();
     bridgeLogs.length = 0;
@@ -4647,10 +4903,10 @@ describe("AgentBridge", () => {
     });
   });
 
-  it("本机 Server 管着的（有设置文件）不声明 settings 能力，只声明认换新会话", async () => {
+  it("本机 Server 管着的（有设置文件）不声明 settings 能力，声明换新会话和房间子会话", async () => {
     await writeSettings({ model: "gpt-main" });
     await startBridge(baseState());
-    expect(roomOptions?.features).toEqual(["new-session"]);
+    expect(roomOptions?.features).toEqual(["new-session", "room-sessions", "active-turn"]);
   });
 
   it("never switches models on its own; a retired model fails right away with a hint", async () => {

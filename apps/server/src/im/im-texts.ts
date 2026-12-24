@@ -956,6 +956,18 @@ export const imTexts = {
   "im.audit.agentDeleted": { zh: "删除了本机 Agent {name}", en: "deleted local agent {name}" },
   "im.audit.roomCleared": { zh: "清空了房间 {room}", en: "cleared the room {room}" },
   "im.audit.roomDeleted": { zh: "彻底删除了房间 {room}", en: "deleted the room {room}" },
+  "im.audit.roomAttachmentsPruned": {
+    zh: "清理了房间 {room} 里 {age}前的 {count} 个附件，保留消息正文",
+    en: {
+      one: "cleared {count} attachment older than {age} in the room {room}, keeping the messages",
+      other:
+        "cleared {count} attachments older than {age} in the room {room}, keeping the messages",
+    },
+  },
+  "im.audit.roomAttachmentQuota": {
+    zh: "把房间 {room} 的附件上限改为 {mb} MB",
+    en: "set the attachment limit in the room {room} to {mb} MB",
+  },
   "im.audit.roomPruned": {
     zh: "删掉了房间 {room} 里 {age}前的 {count} 条消息",
     en: {

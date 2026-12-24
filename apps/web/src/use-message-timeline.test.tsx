@@ -69,7 +69,7 @@ function Harness({
     messageListRef,
     bottomAnimationRef: useRef(0),
     detachAnimationCancelRef: useRef(undefined),
-    nearBottomRef: useRef(true),
+    releaseBottomPin: vi.fn(),
   } as unknown as MessageScroll;
   jump = useMessageJump({
     messages,
@@ -149,6 +149,41 @@ function delayNextPage() {
 }
 
 describe("attention message navigation", () => {
+  it.each([200, 500])("新的定位优先，忽略旧请求的内容和错误 (%s)", async (status) => {
+    const older = message(1);
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    let pending!: Promise<void>;
+    act(() => {
+      pending = jump.locateMessage({ messageId: older.id, messageSeq: older.seq });
+    });
+    act(() => jump.jumpToMessage(trigger.id));
+    await act(async () => {
+      finish(status === 200 ? respond([older]) : new Response(null, { status }));
+      await pending;
+    });
+    expect(latestMessages).toEqual([trigger]);
+    expect(jump.highlightedMessageId).toBe(trigger.id);
+    expect(setError).not.toHaveBeenCalled();
+    expect(setGotoNotice).not.toHaveBeenCalled();
+  });
+
+  it("切走又切回时不再恢复旧的提醒定位，重新点提醒仍可定位", async () => {
+    render(<Harness snapshot={[trigger]} />);
+    const finish = delayNextPage();
+    act(() => jump.locateAttention(invocation));
+    act(() => {
+      jump.beginNavigation("other");
+      jump.beginNavigation("other");
+    });
+    await act(async () => finish(respond([question])));
+    expect(jump.highlightedMessageId).toBeUndefined();
+    expect(latestMessages).toEqual([trigger]);
+    vi.mocked(fetch).mockResolvedValueOnce(respond([question]));
+    act(() => jump.locateAttention(invocation));
+    await waitFor(() => expect(jump.highlightedMessageId).toBe(question.id));
+  });
+
   it("从详情跳出时等目标挂载后聚焦消息，不选中可提交的选项，普通定位不抢焦点", async () => {
     const snapshot = [
       trigger,
@@ -231,6 +266,74 @@ describe("attention message navigation", () => {
     await act(async () => finish(respond([trigger, question])));
     expect(jump.highlightedMessageId).toBe(trigger.id);
     expect(document.activeElement).toBe(screen.getByText(trigger.content));
+  });
+
+  it("回底按钮挤小列表时重新对准被裁的原消息，用户开始翻阅后不再跟随", () => {
+    let resize!: ResizeObserverCallback;
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize = callback;
+        }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    );
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      callback(0);
+      return 1;
+    });
+    render(<Harness snapshot={[trigger]} />);
+    const target = screen.getByText(trigger.content);
+    const list = target.parentElement!;
+    let height = 115;
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, height);
+    target.getBoundingClientRect = () => new DOMRect(0, 115, 710, 54.5);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(observe).toHaveBeenCalledWith(list);
+    const before = scrollIntoView.mock.calls.length;
+    const notify = () => act(() => resize([], {} as ResizeObserver));
+    notify();
+    height = 100;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before);
+    height = 67;
+    notify();
+    expect(scrollIntoView).toHaveBeenCalledTimes(before + 1);
+    expect(scrollIntoView.mock.instances.at(-1)).toBe(target);
+    fireEvent.wheel(list);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("原文居中会被顶部提醒遮住时贴下沿，提醒在成员栏时仍居中", () => {
+    const { container } = render(
+      <div className="workspace">
+        <Harness snapshot={[trigger]} />
+        <div className="corner-dock-anchor">
+          <div className="attention-toasts" />
+        </div>
+      </div>,
+    );
+    const message = screen.getByText(trigger.content);
+    const list = message.parentElement!;
+    list.getBoundingClientRect = () => new DOMRect(0, 85, 720, 67);
+    message.getBoundingClientRect = () => new DOMRect(4, 91, 712, 55);
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.getBoundingClientRect = () => new DOMRect(52, 119, 650, 25);
+    message.append(body);
+    let left = 252;
+    container.querySelector(".attention-toasts")!.getBoundingClientRect = () =>
+      new DOMRect(left, 85, 456, 36);
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "end", behavior: "smooth" });
+    left = 730;
+    act(() => jump.jumpToMessage(trigger.id));
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "center", behavior: "smooth" });
   });
 
   it("keeps options centered through delayed layout and stops tracking on user input", async () => {

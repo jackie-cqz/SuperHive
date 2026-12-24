@@ -1,13 +1,20 @@
-import { QUOTA_POOLS_FEATURE, QUOTA_REFRESH_FEATURE } from "./hive-protocol.js";
+import {
+  COMPACT_TOOLS_FEATURE,
+  MCP_TOOL_STATS_FEATURE,
+  QUOTA_POOLS_FEATURE,
+  QUOTA_REFRESH_FEATURE,
+} from "./hive-protocol.js";
 import type {
   GitHandoff,
   AgentQuotaEvent,
   AgentQuotaResultEvent,
   AgentReplyEvent,
+  AgentTypingEvent,
   ApprovalRequestEvent,
   ChatMessage,
   Invocation,
   InvocationReport,
+  LocalJoinFields,
   MessagesResponse,
   Participant,
   QuotaJoinFields,
@@ -18,6 +25,7 @@ import type {
 } from "./hive-protocol.js";
 import WebSocket from "ws";
 import { runningCodeVersion, type AgentCodeVersion } from "./code-version.js";
+import { omitOversizedUsageLabels } from "./usage.js";
 
 /**
  * 读房间数据（消息、白板、成员）的 HTTP 请求最多等多久：和按序号、按 ID 读一条消息用的是同一个接口、同一个时限。
@@ -58,7 +66,7 @@ export async function fetchRooms(
   return ((await response.json()) as { rooms: RoomSummary[] }).rooms;
 }
 
-export type RoomClientOptions = {
+export type RoomClientOptions = LocalJoinFields & {
   serverUrl: string;
   roomId: string;
   username: string;
@@ -71,6 +79,7 @@ export type RoomClientOptions = {
   workspace?: { cwd: string; roomWorkspace?: string; note?: string; noSandbox?: boolean };
   /** 这个 Bridge 认得的可选能力（settings、models、new-session）：加入时上报，Server 只给声明了的推对应消息 */
   gitProject?: string;
+  requireCompactTools?: boolean;
   features?: string[];
   /** 被房主暂停（SESSION_PAUSED）后隔多久再试着重连；默认 45 秒 */
   pausedRetryMs?: number;
@@ -133,6 +142,7 @@ export type RoomClientHandlers = {
   onSettings?: (settings: { model: string | null; effort: string | null }) => void;
   /** 网页要看这台电脑上能用的模型：查好后用 reportModels 回 */
   onModelsRequest?: (requestId: string, refresh: boolean) => void;
+  onMcpToolStats?: (count: number, bytes: number) => void;
   /** 房主给它换新会话（agent.new-session）：查好后用 reportNewSessionAck 回 */
   onNewSession?: (requestId: string) => void;
   onGitPublish?: (request: Extract<ServerEvent, { type: "git.publish" }>) => Promise<GitHandoff>;
@@ -200,7 +210,7 @@ export class RoomClient {
   /** 这个房间当前的 Provider 会话：重连后再报一次 */
   private session?: { sessionId: string; cwd: string };
   /** 正在干活：重连后服务端会把状态重置成在线，要再报一次，否则成员列表显示空闲、对话流里却还在执行 */
-  private typing = false;
+  private typing: AgentTypingEvent = { type: "agent.typing", active: false };
   /** 房主暂停了这个访客 Agent：重连拉长间隔，直到重新加入成功 */
   private paused = false;
 
@@ -227,14 +237,16 @@ export class RoomClient {
     this.pending.clear();
   }
 
-  setTyping(active: boolean): void {
-    this.typing = active;
-    this.sendRaw({ type: "agent.typing", active });
+  setTyping(active: boolean, turn?: AgentTypingEvent["turn"]): void {
+    this.typing = { type: "agent.typing", active, ...(turn ? { turn } : {}) };
+    this.sendRaw(this.typing);
   }
 
   /** OPEN 只说明本地还可以写，支持确认的服务端收到终态后才允许出队。 */
   report(report: Omit<InvocationReport, "type">): void {
     if (this.joined && !this.serverTracksInvocations) return;
+    // 旧 Bridge 落盘的终态和单独补报的用量都会走这里，补发前也要校验标签。
+    if (report.usage) report = { ...report, usage: omitOversizedUsageLabels(report.usage) };
     const event: InvocationReport = { type: "invocation.report", ...report };
     const online = this.joined && this.socket?.readyState === WebSocket.OPEN;
     if (event.usageOnly) {
@@ -384,12 +396,17 @@ export class RoomClient {
     return response.text();
   }
 
-  async fetchMessageAt(seq: number, id: string): Promise<ChatMessage | undefined> {
+  async fetchMessageAt(
+    seq: number,
+    id: string,
+    sessionId?: string,
+  ): Promise<ChatMessage | undefined> {
     const url = new URL(
       `/api/rooms/${encodeURIComponent(this.options.roomId)}/messages`,
       this.options.serverUrl,
     );
     url.searchParams.set("afterSeq", String(seq - 1));
+    if (sessionId) url.searchParams.set("sessionId", sessionId);
     url.searchParams.set("limit", "1");
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${this.options.token}` },
@@ -397,7 +414,9 @@ export class RoomClient {
     });
     if (!response.ok) throw new Error(`无法读取子任务结果 (${response.status})`);
     const payload = (await response.json()) as MessagesResponse;
-    return payload.messages.find((message) => message.id === id && message.seq === seq);
+    return payload.messages.find(
+      (message) => message.id === id && message.seq === seq && message.sessionId === sessionId,
+    );
   }
 
   /** 按 ID 读一条消息（不知道序号时用，例如手打回复的提问）；不在本房间或读不到时返回 undefined */
@@ -418,7 +437,8 @@ export class RoomClient {
     return payload.messages.find((message) => message.id === id);
   }
 
-  async fetchMessages(afterSeq: number): Promise<{ messages: ChatMessage[]; latestSeq: number }> {
+  async fetchMessages(afterSeq: number, sessionId = "all"): Promise<MessagesResponse> {
+    let sessionSource: ChatMessage | undefined;
     const all: ChatMessage[] = [];
     let cursor = afterSeq;
     let latestSeq = afterSeq;
@@ -428,6 +448,7 @@ export class RoomClient {
         this.options.serverUrl,
       );
       url.searchParams.set("afterSeq", String(cursor));
+      url.searchParams.set("sessionId", sessionId);
       url.searchParams.set("limit", "500");
       // 每一页各自计时：卡住的那一页按时限放弃，已经拉到的页不白等
       const response = await fetch(url, {
@@ -437,12 +458,13 @@ export class RoomClient {
       if (!response.ok) throw new Error(`无法补拉公共消息 (${response.status})`);
       const payload = (await response.json()) as MessagesResponse;
       all.push(...payload.messages);
+      sessionSource = payload.sessionSource;
       latestSeq = payload.latestSeq;
       const last = payload.messages.at(-1);
       if (!last || payload.messages.length < 500) break;
       cursor = last.seq;
     }
-    return { messages: all, latestSeq };
+    return { messages: all, latestSeq, ...(sessionSource ? { sessionSource } : {}) };
   }
 
   get supportsUsageReceipts(): boolean {
@@ -505,6 +527,7 @@ export class RoomClient {
           participantType: "agent",
           roomId: this.options.roomId,
           token: this.options.token,
+          ...(this.options.localLaunchId ? { localLaunchId: this.options.localLaunchId } : {}),
           ...(this.options.persona ? { persona: this.options.persona } : {}),
           ...(this.options.provider ? { provider: this.options.provider } : {}),
           // 让 Server 知道这个进程跑的是哪份代码：落后时由本机 Server 在它空闲后重启
@@ -554,6 +577,20 @@ export class RoomClient {
   }
 
   private handleEvent(event: ServerEvent): void {
+    if (
+      this.options.requireCompactTools &&
+      event.type === "room.snapshot" &&
+      !event.features?.includes(COMPACT_TOOLS_FEATURE)
+    ) {
+      this.handlers.onError(
+        new RoomClientError(
+          "服务端不支持精简 Hive 工具，请升级服务端或在成员设置中选择完整加载。",
+          "COMPACT_TOOLS_UNSUPPORTED",
+        ),
+      );
+      this.stop();
+      return;
+    }
     // 旧服务端的 hive_invoke 会忽略 gitProject，不能让这种委派退化成在旧目录执行。
     if (
       this.options.gitProject &&
@@ -602,7 +639,7 @@ export class RoomClient {
       if (this.serverAcceptsTools && this.hiveTools?.hive === "unavailable") {
         this.sendRaw({ type: "agent.tools", ...this.hiveTools });
       }
-      if (this.typing) this.sendRaw({ type: "agent.typing", active: true });
+      if (this.typing.active) this.sendRaw(this.typing);
       const own = new Map(
         event.invocations?.filter((i) => i.agentId === event.self.id).map((i) => [i.messageId, i]),
       );
@@ -663,7 +700,11 @@ export class RoomClient {
       return;
     }
     if (event.type === "agent.mentioned") {
-      if (this.options.gitProject && (!this.joined || this.stopped)) return;
+      if (
+        (this.options.gitProject || this.options.requireCompactTools) &&
+        (!this.joined || this.stopped)
+      )
+        return;
       const attempt = event.attempt ?? this.legacyQueuedAttempts.get(event.message.id);
       this.legacyQueuedAttempts.delete(event.message.id);
       this.handlers.onMention(
@@ -708,6 +749,19 @@ export class RoomClient {
     }
     if (event.type === "agent.models.request") {
       this.handlers.onModelsRequest?.(event.requestId, event.refresh === true);
+      return;
+    }
+    if (event.type === "agent.mcp-tool-stats") {
+      // Bridge 不加载服务端的 schema。只接收两个计数，绝不把远端发来的字符串拼进日志。
+      if (
+        this.joined &&
+        this.options.features?.includes(MCP_TOOL_STATS_FEATURE) &&
+        Number.isSafeInteger(event.count) &&
+        event.count >= 0 &&
+        Number.isSafeInteger(event.bytes) &&
+        event.bytes >= 2
+      )
+        this.handlers.onMcpToolStats?.(event.count, event.bytes);
       return;
     }
     if (event.type === "git.publish") {

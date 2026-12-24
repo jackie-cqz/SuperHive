@@ -1,7 +1,11 @@
 // Bridge 自带的一份协议类型，不依赖 @superhive/protocol。改 packages/protocol 的消息字段时同步改这里，
 // 再跑 pnpm typecheck（vitest 不查类型，漏改只有 tsc 能发现）。
 /** 与 agentProfileIdSchema 一致。仅本机启动和设置接口使用，不在房间成员消息中广播。 */
+export type GoogleAgentProvider = "agy" | "gemini";
 export type LocalAgentProfile = {
+  hiveTools?: "full" | "compact";
+  /** 保存模型时回传同一版本。 */
+  profileRevision?: string;
   profileId?: string;
   resolvedProfileId?: string;
   profilePendingRestart?: boolean;
@@ -31,6 +35,8 @@ export type QuotaWindow = {
 export type AgentQuotaEvent = { type: "agent.quota"; quota: QuotaWindow[] };
 /** participant.join 中可选的额度查询确认。 */
 export type QuotaJoinFields = { pendingQuotaRequestId?: string };
+/** 仅在 participant.join 中发给启动这个 Bridge 的本机 Server。 */
+export type LocalJoinFields = { localLaunchId?: string };
 export type QuotaRefreshEvent = { type: "quota.refresh"; agentId: string };
 export type AgentQuotaResultEvent = {
   type: "agent.quota.result";
@@ -38,7 +44,9 @@ export type AgentQuotaResultEvent = {
   quota?: QuotaWindow[];
 };
 export const QUOTA_REFRESH_FEATURE = "quota-refresh";
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
 export const QUOTA_POOLS_FEATURE = "quota-pools";
+export const MCP_TOOL_STATS_FEATURE = "mcp-tool-stats";
 
 /** 与协议 LIMITS.maxAgentIdentityLength 一致，接入向导生成的房间身份上限。 */
 export const MAX_AGENT_IDENTITY_LENGTH = 200;
@@ -48,6 +56,7 @@ export type Participant = {
   roomId: string;
   username: string;
   roomSinceSeq?: number;
+  managedRevision?: string;
   type: ParticipantType;
   status: ParticipantStatus;
   /** 角色描述：房主或 Agent 在 Hive 里设过的身份优先，没设过是接入时 --room-persona 或 --persona 报的 */
@@ -68,6 +77,7 @@ export type Participant = {
 export type GitHandoff = { project: string; branch: string; sha: string; excluded: number };
 
 export type ChatMessage = {
+  sessionId?: string;
   id: string;
   roomId: string;
   seq: number;
@@ -89,6 +99,7 @@ export type ChatMessage = {
     "topic" | "delegation" | "receipt" | "question" | "schedule" | "progress" | "notice" | "mail";
   /** 随消息发出的附件元数据；内容需经 hive_attachment_read 或附件接口读取 */
   attachments?: Attachment[];
+  attachmentsCleared?: true;
   /** 服务端代发消息的结构化正文（键见 protocol 的 server-text.ts），比如 roomPost.forwarded */
   text?: { key: string; params?: Record<string, unknown> };
   gitHandoff?: GitHandoff;
@@ -149,13 +160,25 @@ export type Attachment = {
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
 export type MessagesResponse = {
+  sessionSource?: ChatMessage;
   messages: ChatMessage[];
   latestSeq: number;
   /** 房间现存最早一条的 seq（没有消息为 0）；旧服务端不带 */
   firstSeq?: number;
 };
 
+export type RoomSession = {
+  id: string;
+  title: string;
+  archived: boolean;
+  firstSeq: number;
+  latestSeq: number;
+  unreadSeq: number;
+  source?: ChatMessage["quote"];
+};
+
 export type RoomSummary = {
+  sessions?: RoomSession[];
   id: string;
   name: string;
   createdAt: string;
@@ -183,6 +206,7 @@ export type InvocationStatus =
 
 /** 服务端对一次 @ 唤醒的追踪记录（Agent 侧只用到其中一部分字段） */
 export type Invocation = {
+  sessionId?: string;
   gitHandoff?: GitHandoff;
   gitHead?: string;
   /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
@@ -283,6 +307,7 @@ export type AgentUsage = UsageBuckets & {
 };
 
 export type AgentReplyEvent = {
+  sessionId?: string;
   type: "message.send";
   content: string;
   clientMessageId: string;
@@ -290,6 +315,12 @@ export type AgentReplyEvent = {
   attachmentIds?: string[];
   requireActiveParent?: boolean;
   parentAttempt?: number;
+};
+
+export type AgentTypingEvent = {
+  type: "agent.typing";
+  active: boolean;
+  turn?: Array<{ messageId: string; attempt: number }>;
 };
 
 export type InvocationReport = {
@@ -363,6 +394,7 @@ export type ServerEvent =
   | { type: "message.deleted"; message: ChatMessage }
   /** 已发出消息的元数据变了（提问被收回）；Bridge 每轮都重新拉消息，用不着它 */
   | { type: "message.updated"; message: ChatMessage }
+  | { type: "attachments.pruned"; roomId: string; seqs: number[] }
   | {
       type: "agent.mentioned";
       message: ChatMessage;
@@ -414,11 +446,12 @@ export type ServerEvent =
   | { type: "git.publish"; requestId: string; messageId: string; project: string; taskId: string }
   | { type: "agent.quota.refresh"; requestId: string }
   | { type: "agent.quota.accepted"; requestId: string }
+  | { type: "agent.mcp-tool-stats"; count: number; bytes: number }
   | { type: "invocation.updated"; invocation: Invocation }
   | { type: "invocation.usage-recorded"; usageId: string }
   | { type: "invocation.report-ack"; messageId: string; attempt: number }
   | { type: "presence.changed"; participant: Participant }
-  | { type: "rooms.changed"; room: RoomSummary }
+  | { type: "rooms.changed"; room: RoomSummary; deletedSessionId?: string | undefined }
   /** 房间被房主彻底删除：在这个房间的连接离开，不再重连 */
   | { type: "room.deleted"; roomId: string; fallbackRoomId: string }
   | {
@@ -434,6 +467,8 @@ export type ServerEvent =
  * AGENT_FEATURES.newSession 一致
  */
 export const NEW_SESSION_FEATURE = "new-session";
+export const ROOM_SESSIONS_FEATURE = "room-sessions";
+export const ACTIVE_TURN_FEATURE = "active-turn";
 
 /* 与 @superhive/protocol 的 maskMarkdownCode / maskQuotePairs / maskQuotedText / parseMentions 保持一致 */
 /**

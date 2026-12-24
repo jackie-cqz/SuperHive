@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { t } from "./i18n";
 import { PanelResizer, type CollapsiblePanel, type ResizablePanel } from "./panel-resizer";
 import { FilePreview } from "./attachments";
@@ -18,14 +18,21 @@ import { WhiteboardPanel } from "./whiteboard";
 import { avatarHueStyle, AvatarGlyph } from "./avatar";
 import { OutdatedBadge } from "./local-agent-updates";
 import { MemberWorkspaceBadge, memberWorkspaceCwdHint } from "./member-workspace";
-import { LeadMark, MemberBusyDot, MemberElapsed, MemberName, MemberNameRow } from "./member-badge";
+import {
+  contentWidth,
+  LeadMark,
+  MemberBusyDot,
+  MemberElapsed,
+  MemberName,
+  MemberNameRow,
+} from "./member-badge";
 import { MemberHiveToolsBadge } from "./member-hive-tools";
 import { MemberContextBadge, effectiveCompactWindow } from "./member-context";
-import { memberModel, useRuntimeModels, type RuntimeModelLists } from "./agent-models";
+import { memberModel, shortMemberModel, useRuntimeModels } from "./agent-models";
 import { MemberSandboxBadge } from "./member-sandbox";
 import { GuestAccessBadge } from "./invite-dialog";
 import { agentProviderLabel } from "./agent-setup";
-import type { Participant, WhiteboardEntry } from "@superhive/protocol";
+import { agentJoinsRoom, type Participant, type WhiteboardEntry } from "@superhive/protocol";
 import type {
   Dispatch,
   SetStateAction,
@@ -88,6 +95,7 @@ export function SidePanel({
   readOnly = false,
   setSidePanelTab,
   sidePanelTab,
+  viewerId,
   whiteboard,
   whiteboardEpochRef,
   pluginPanel,
@@ -166,6 +174,7 @@ export function SidePanel({
   readOnly?: boolean;
   setSidePanelTab: Dispatch<SetStateAction<SidePanelTab>>;
   sidePanelTab: SidePanelTab;
+  viewerId: string | undefined;
   whiteboard: ReadonlyMap<string, WhiteboardEntry>;
   whiteboardEpochRef: RefObject<number>;
 }) {
@@ -184,8 +193,19 @@ export function SidePanel({
       <Icon name="more" size={16} />
     </IconButton>
   );
-  // 每种运行时的模型列表：成员副标题把模型 id 换成名称，设置是「运行时默认」时找出默认的那个
-  const runtimeModels = useRuntimeModels(local.canManage ? local.agents : [], local.models);
+  // 只用本房间正在运行且设置已生效的配置补全模型。另一间房的同名配置不能用。
+  const roomAgents =
+    local.canManage && !readOnly
+      ? local.agents.filter(
+          (agent) =>
+            agent.status === "running" &&
+            !agent.settingsPendingRestart &&
+            !agent.profilePendingRestart &&
+            !agent.accessPendingRestart &&
+            agentJoinsRoom(agent.roomScope, currentRoomId),
+        )
+      : [];
+  const runtimeModels = useRuntimeModels(roomAgents, local.models);
   const progressCount = progressGroups.attention.length;
   const progressHint = progressCount ? t("需要你处理 {0} 件", { 0: progressCount }) : t("进展");
   const reconnectHint = (participant: Participant) =>
@@ -200,9 +220,9 @@ export function SidePanel({
     })
     .sort((a, b) => a.rank - b.rank);
   const activeCount = rows.filter(({ rank }) => rank < 2).length;
-  const hasDetails = online.some(
-    (participant) => participant.type === "agent" && !participant.access,
-  );
+  const hasDetails =
+    activeCount > 0 ||
+    online.some((participant) => participant.type === "agent" && !participant.access);
   const offlineGroups = [
     {
       label: "离线 · {0}",
@@ -422,6 +442,10 @@ export function SidePanel({
               >
                 {rows.map(({ participant, task, rank }, index) => {
                   const active = rank < 2;
+                  const model =
+                    participant.type === "agent" && !participant.access
+                      ? memberModel(participant, roomAgents, runtimeModels)
+                      : undefined;
                   const context = participant.type === "agent" && participant.context;
                   const limit = context && effectiveCompactWindow(context);
                   const nearLimit =
@@ -443,6 +467,7 @@ export function SidePanel({
                       )}
                       <div
                         className="member-row"
+                        id={`side-member-${participant.id}`}
                         {...longPress}
                         onContextMenu={(event) => openMemberMenu(event, participant)}
                       >
@@ -484,15 +509,10 @@ export function SidePanel({
                                   hint={memberWorkspaceCwdHint(participant)}
                                 />
                                 {isLeadAgent(participant) && <LeadMark />}
-                                {/* 正在处理的点挨着计时；空闲不画，这一行最右边也不再留空位 */}
-                                {participant.status === "busy" && <MemberBusyDot />}
-                                {task?.runningSince && <MemberElapsed since={task.runningSince} />}
-                                {nearLimit !== undefined && (
-                                  <span className="member-limit">
-                                    {t("上下文 {0}%", { 0: nearLimit })}
-                                  </span>
+                                {(participant.status === "busy" || task?.runningSince) && (
+                                  <MemberBusyDot />
                                 )}
-                                {/* 只放需要人看一眼的标签；正常状态什么都不挂。放不下时先藏计时、再收成小圆标，名字优先 */}
+                                {task?.runningSince && <MemberElapsed since={task.runningSince} />}
                                 <span className="member-badges">
                                   <OutdatedBadge participant={participant} />
                                   <MemberWorkspaceBadge
@@ -503,6 +523,19 @@ export function SidePanel({
                                   <MemberHiveToolsBadge participant={participant} />
                                   <MemberSandboxBadge participant={participant} />
                                 </span>
+                                {!showDetails && (
+                                  <MemberBrief
+                                    task={task}
+                                    active={active}
+                                    nearLimit={nearLimit}
+                                    model={model}
+                                    self={
+                                      participant.type === "human" && participant.id === viewerId
+                                    }
+                                  />
+                                )}
+                              </MemberNameRow>
+                              <span className="member-shortcuts">
                                 {participant.type === "agent" && agentSettingsButton(participant)}
                                 {task && (
                                   <span className="guest-actions">
@@ -520,17 +553,8 @@ export function SidePanel({
                                     </Pressable>
                                   </span>
                                 )}
-                              </MemberNameRow>
-                              {active && (
-                                <small
-                                  className={
-                                    task?.attention ? "member-work waiting" : "member-work"
-                                  }
-                                >
-                                  <span>{task?.attention ?? task?.status ?? t("正在处理")}</span>
-                                  {task?.preview && <span>{task.preview}</span>}
-                                </small>
-                              )}
+                              </span>
+                              {showDetails && active && <MemberWork task={task} />}
                               <small className={participant.access ? undefined : "member-info"}>
                                 {participant.access ? (
                                   <>
@@ -564,7 +588,15 @@ export function SidePanel({
                                           </span>
                                         </Tooltip>
                                       ) : undefined,
-                                      memberModelLabel(participant, local.agents, runtimeModels),
+                                      model && (
+                                        <Tooltip
+                                          key="model"
+                                          content={model.id}
+                                          overflowOnly={model.name === model.id}
+                                        >
+                                          <span>{model.name}</span>
+                                        </Tooltip>
+                                      ),
                                       participant.context ? (
                                         <MemberContextBadge
                                           key="context"
@@ -597,6 +629,7 @@ export function SidePanel({
                           <div
                             key={participant.id}
                             className="member-row"
+                            id={`side-member-${participant.id}`}
                             {...longPress}
                             onContextMenu={(event) => openMemberMenu(event, participant)}
                           >
@@ -627,9 +660,12 @@ export function SidePanel({
                                   <strong className="member-name-row">
                                     <MemberName name={participant.username} />
                                     {isLeadAgent(participant) && <LeadMark />}
-                                    {participant.type === "agent" &&
-                                      agentSettingsButton(participant)}
                                   </strong>
+                                  {participant.type === "agent" && (
+                                    <span className="member-shortcuts">
+                                      {agentSettingsButton(participant)}
+                                    </span>
+                                  )}
                                   <small>
                                     {participant.access ? (
                                       <>
@@ -749,7 +785,6 @@ export function SidePanel({
   );
 }
 
-/** 忙碌 Agent 行的悬停提示：它在做哪条、在哪个房间，并说明点击会跳过去 */
 /** 名字下面那一行：有内容的几项用「 · 」连起来 */
 function joinDots(items: Array<ReactNode | undefined>): ReactNode {
   const present = items.filter((item) => item !== undefined && item !== "");
@@ -761,18 +796,84 @@ function joinDots(items: Array<ReactNode | undefined>): ReactNode {
   ));
 }
 
-/** 副标题里的模型：显示名称，悬停看 id */
-function memberModelLabel(
-  participant: Participant,
-  localAgents: LocalAgentsState["agents"],
-  lists: RuntimeModelLists,
-): ReactNode {
-  const model = memberModel(participant, localAgents, lists);
-  if (!model) return undefined;
+/** 访客看到的待答状态可能带姓名。先排完整状态，若放不下或被截断的摘要不足 80px，改用短标签。 */
+function MemberWork({ task }: { task: AgentTaskSummary | undefined }) {
+  const { attention, shortAttention, status, preview } = task ?? {};
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const row = ref.current;
+    const label = row?.firstElementChild;
+    if (!row || !label || !shortAttention) return;
+    const fit = () => {
+      label.removeAttribute("data-compact");
+      const text = label.nextElementSibling;
+      // 和成员名一样保留小数像素，避免短摘要差不到 1px 时误判为能放下。
+      if (
+        contentWidth(label) > label.getBoundingClientRect().width + 0.01 ||
+        (text && Math.min(80, contentWidth(text)) > text.getBoundingClientRect().width + 0.01)
+      ) {
+        label.setAttribute("data-compact", "");
+      }
+    };
+    fit();
+    const resize = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
+    resize?.observe(row);
+    return () => {
+      resize?.disconnect();
+      label.removeAttribute("data-compact");
+    };
+  }, [attention, shortAttention, preview]);
+
   return (
-    <Tooltip key="model" content={model.name === model.id ? undefined : model.id}>
-      <span>{model.name}</span>
-    </Tooltip>
+    <small ref={ref} className={attention ? "member-work waiting" : "member-work"}>
+      <span data-short={shortAttention}>{attention ?? status ?? t("正在处理")}</span>
+      {preview && <span>{preview}</span>}
+    </small>
+  );
+}
+
+/** 默认一行只显示最需要看的信息。展开详情仍能同时看到任务、计时和完整模型。 */
+function MemberBrief({
+  task,
+  active,
+  nearLimit,
+  model,
+  self,
+}: {
+  task: AgentTaskSummary | undefined;
+  active: boolean;
+  nearLimit: number | undefined;
+  model: ReturnType<typeof memberModel>;
+  self: boolean;
+}) {
+  if (task?.attention)
+    return (
+      <span className="member-brief warning" data-short={task.shortAttention}>
+        {task.attention}
+      </span>
+    );
+  if (nearLimit !== undefined)
+    return (
+      <span className="member-brief warning member-limit" data-short={`${nearLimit}%`}>
+        {t("上下文 {0}%", { 0: nearLimit })}
+      </span>
+    );
+  if (active) {
+    const status = task?.status ?? t("处理中");
+    return task?.runningSince ? (
+      <span className="member-brief optional">
+        <span>{status}</span>
+      </span>
+    ) : (
+      <span className="member-brief">{status}</span>
+    );
+  }
+  if (self) return <span className="member-brief">{t("你")}</span>;
+  if (!model) return null;
+  return (
+    <span className="member-brief optional member-model">
+      <span>{shortMemberModel(model)}</span>
+    </span>
   );
 }
 
@@ -830,6 +931,8 @@ export type AgentTaskSummary = {
   preview?: string | undefined;
   /** 停下在等人处理：「等你回答」「等你放行」「等你决定」，点了先跳过去 */
   attention?: string | undefined;
+  /** 窄栏可用的待办短标签，完整状态保留在任务提示和读屏文本里。 */
+  shortAttention?: string | undefined;
   /** 正在执行的那一轮从什么时候开始 */
   runningSince?: string | undefined;
 };

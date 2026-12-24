@@ -572,6 +572,124 @@ describe("限时邀请与访客会话", () => {
     expect(mentioned.type === "agent.mentioned" && mentioned.lead).toBe(true);
   });
 
+  it("仅房主确认后可删除 general 下指定子话题，主对话和同名话题保留", async () => {
+    const { invite, redeem, join, api, guestHeaders } = await start();
+    const owner = await join("rd", "human");
+    await owner.next((e) => e.type === "room.snapshot");
+    const guest = guestHeaders((await redeem((await invite(60)).token, "alice")).body.token);
+    const url = "/api/rooms/general/sessions";
+    const a = (await api("POST", url, { title: "版本" })).body.id as string;
+    const b = (await api("POST", url, { title: "版本" })).body.id as string;
+    const say = async (content: string, sessionId?: string) => {
+      owner.send({ type: "message.send", content, clientMessageId: content, sessionId });
+      const sent = await owner.next(
+        (e) => e.type === "message.created" && e.message.content === content,
+      );
+      if (sent.type !== "message.created") throw new Error("missing message");
+      return sent.message.seq;
+    };
+    const main = await say("main");
+    const other = await say("other", b);
+    const target = await say("target", a);
+    const path = url + "/" + a;
+    const body = { confirm: true, latestSeq: target };
+    expect((await api("DELETE", path, body, guest)).status).toBe(403);
+    expect((await api("DELETE", path, { latestSeq: target })).status).toBe(400);
+    expect((await api("DELETE", url + "/main", { confirm: true, latestSeq: main })).status).toBe(
+      400,
+    );
+    expect((await api("DELETE", path, { ...body, latestSeq: 0 })).body.code).toBe(
+      "SESSION_CHANGED",
+    );
+    expect((await api("POST", url, { id: a, archived: true })).status).toBe(200);
+    const removed = await api("DELETE", path, body);
+    expect(removed.status).toBe(200);
+    expect(removed.body.room).toMatchObject({
+      id: "general",
+      latestSeq: other,
+      sessions: [
+        { id: "main", latestSeq: main },
+        { id: b, latestSeq: other },
+      ],
+    });
+    expect(
+      await owner.next(
+        (e) =>
+          e.type === "rooms.changed" &&
+          e.room.latestSeq === other &&
+          e.room.sessions?.[1]?.id === b &&
+          e.room.sessions.length === 2,
+      ),
+    ).toMatchObject({ room: removed.body.room, deletedSessionId: a });
+    expect((await api("DELETE", path, body)).status).toBe(404);
+    expect((await api("GET", "/api/rooms/general/messages?sessionId=" + a)).status).toBe(404);
+    expect(
+      (await api("GET", "/api/rooms/general/messages?sessionId=all")).body.messages,
+    ).toMatchObject([{ content: "main" }, { content: "other" }]);
+    expect(
+      (await api("DELETE", url + "/" + b, { confirm: true, latestSeq: other })).body.room,
+    ).not.toHaveProperty("sessions");
+    expect(
+      await owner.next((e) => e.type === "rooms.changed" && e.deletedSessionId === b),
+    ).toMatchObject({ room: { id: "general", latestSeq: main } });
+    expect((await api("GET", "/api/rooms/general/messages")).body.messages).toMatchObject([
+      { content: "main" },
+    ]);
+  });
+
+  it("子会话沿用访客范围，房主放行后任务和答复仍在原会话", async () => {
+    const { invite, redeem, join, api, guestHeaders } = await start();
+    const owner = await join("rd", "human");
+    const worker = await join("worker", "agent", undefined, "general", {
+      features: ["room-sessions"],
+    });
+    const guestToken = (await redeem((await invite(60)).token, "alice")).body.token as string;
+    const guest = await join("alice", "human", guestToken);
+    for (const peer of [owner, worker, guest])
+      await peer.next((event) => event.type === "room.snapshot");
+    const headers = guestHeaders(guestToken);
+    const url = "/api/rooms/general/sessions";
+    const created = await api("POST", url, { title: "校对" }, headers);
+    expect(created.status).toBe(200);
+    const sessionId = created.body.id;
+    expect((await api("POST", url, { id: sessionId, archived: true }, headers)).status).toBe(403);
+    expect(
+      (await api("POST", "/api/rooms/other/sessions", { title: "其它" }, headers)).status,
+    ).toBe(403);
+    guest.send({
+      type: "message.send",
+      clientMessageId: "review",
+      content: "@worker check",
+      sessionId,
+    });
+    const blocked = await owner.next(
+      (event) => event.type === "invocation.updated" && event.invocation.status === "blocked",
+    );
+    if (blocked.type !== "invocation.updated") throw new Error("missing invocation");
+    expect(blocked.invocation).toMatchObject({ sessionId, blockReason: "guest_approval" });
+    const latestSeq = (await api("GET", "/api/rooms/general/messages?sessionId=" + sessionId)).body
+      .latestSeq;
+    const denied = await api("DELETE", url + "/" + sessionId, { confirm: true, latestSeq });
+    expect(denied.status).toBe(409);
+    expect(denied.body.code).toBe("SESSION_BUSY");
+    const retry = { type: "invocation.retry" as const, invocationId: blocked.invocation.id };
+    guest.send(retry);
+    expect(errorCode(await guest.next((event) => event.type === "error"))).toBe("OWNER_ONLY");
+    owner.send(retry);
+    const delivered = await worker.next((event) => event.type === "agent.mentioned");
+    if (delivered.type !== "agent.mentioned") throw new Error("missing mention");
+    expect(delivered.message.sessionId).toBe(sessionId);
+    worker.send({
+      type: "message.send",
+      parentMessageId: delivered.message.id,
+      clientMessageId: "reviewed",
+      content: "done",
+    });
+    expect(
+      await guest.next((e) => e.type === "message.created" && e.message.content === "done"),
+    ).toMatchObject({ message: { sessionId } });
+  });
+
   it("访客 @ 房主的 Agent 需要房主批准；访客自己不能批准", async () => {
     const { invite, redeem, join, api, guestHeaders } = await start();
     const owner = await join("rd", "human");

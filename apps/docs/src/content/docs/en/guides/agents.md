@@ -267,7 +267,7 @@ Remote members, guests, and offline agents on other computers do not get these h
 
 ## First-turn history
 
-By default, a new agent gets recent public messages from the current topic on its first turn in each room. Hive selects from the latest 100 messages at join time within the prompt budget. Recalled messages are skipped and old mentions do not trigger new tasks. Starting a new topic or requesting a new session before the first turn clears pending history.
+The main conversation and each child session have independent first turns. By default, Hive selects public messages from the current topic in that session, within the prompt budget, from the room’s latest 100 messages at join time. Recalled messages are skipped and old mentions do not trigger new tasks. Starting a new topic or requesting a new session before the first turn clears pending history.
 
 Uncheck **Include recent messages from the current topic on the first turn** when adding the agent, or set `HIVE_JOIN_HISTORY=0` when starting it from the CLI. This controls automatic inclusion of earlier messages. Agents can still read room history, and private sessions are never copied between agents.
 

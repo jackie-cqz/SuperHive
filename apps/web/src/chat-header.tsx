@@ -37,6 +37,7 @@ import { Pressable } from "./pressable";
 
 /** 对话区顶栏：房间名、在线人数、工作区与分支（房主可点开任务目录下拉），以及新话题、产物、代码、分享等入口 */
 export function ChatHeader({
+  sessionTitle,
   roomsCollapsed,
   setRoomsCollapsed,
   hostRooms,
@@ -83,6 +84,7 @@ export function ChatHeader({
   mobilePanel: MobilePanel | undefined;
   openMobilePanel: (panel: MobilePanel, trigger: HTMLButtonElement) => void;
   currentRoomName: string;
+  sessionTitle?: React.ReactNode;
   online: Participant[];
   messages: ChatMessage[];
   currentRoomWorkspace: string | undefined;
@@ -185,7 +187,7 @@ export function ChatHeader({
         </Pressable>
       )}
       <div className="chat-title">
-        <h1>{currentRoomName}</h1>
+        {sessionTitle ?? <h1>{currentRoomName}</h1>}
         {remote && (
           <Tooltip content={remote.details}>
             <span className="chat-title-remote" tabIndex={0}>
@@ -245,7 +247,11 @@ export function ChatHeader({
       <div className="chat-header-actions">
         {!remote && (
           <Tooltip
-            content={t("开启新话题：房间里的 Agent 会丢弃之前的会话，从新会话开始；历史消息保留")}
+            content={
+              sessionTitle
+                ? t("在当前对话开启新话题，Agent 从头开始，历史消息保留")
+                : t("开启新话题：房间里的 Agent 会丢弃之前的会话，从新会话开始；历史消息保留")
+            }
           >
             <Pressable
               className="header-button new-topic"

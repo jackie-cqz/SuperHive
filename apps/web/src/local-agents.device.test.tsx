@@ -45,7 +45,7 @@ function json(body: unknown, status = 200) {
 }
 
 /** 可编程的假 Server：handler 返回 undefined 时走默认响应 */
-function fakeServer(handler?: (call: Call) => Response | undefined) {
+function fakeServer(handler?: (call: Call) => Response | Promise<Response> | undefined) {
   const calls: Call[] = [];
   vi.stubGlobal(
     "fetch",
@@ -84,6 +84,53 @@ describe("房主设备上的本机功能", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(["poll", "save", "out-of-order polls"])(
+    "keeps the confirmed profile when a delayed %s finishes",
+    async (scenario) => {
+      const a = {
+        ...agent,
+        provider: "gemini",
+        model: "only-A",
+        profileRevision: "gateway",
+        profileId: "gateway",
+      };
+      const b = { ...a, model: null, profileRevision: "official", profileId: "official" };
+      let current = a as LocalAgent;
+      let lag = false;
+      let release!: (response: Response) => void;
+      const delayed = new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+      fakeServer(({ url, body }) => {
+        if (url.endsWith("/agents")) return lag ? delayed : json({ agents: [current] });
+        if (url.endsWith("/settings")) {
+          if ((body as { model?: string }).model) return delayed;
+          current = b as LocalAgent;
+          return json({ agent: b });
+        }
+      });
+      const { result } = renderHook(() => useLocalAgents("", true, DEVICE_TOKEN));
+      await waitFor(() => expect(result.current.agents[0]?.profileRevision).toBe("gateway"));
+      lag = true;
+      const save = scenario === "save";
+      const first = save
+        ? result.current.updateSettings(agent.id, { model: "only-A", profileRevision: "gateway" })
+        : result.current.refreshAgents();
+      lag = false;
+      await act(async () => {
+        if (scenario === "out-of-order polls") {
+          current = b as LocalAgent;
+          await result.current.refreshAgents();
+        } else await result.current.updateSettings(agent.id, { profileId: "official" });
+      });
+      expect(result.current.agents[0]).toMatchObject(b);
+      await act(async () => {
+        release(json(save ? { agent: a } : { agents: [a] }));
+        await first;
+      });
+      expect(result.current.agents[0]).toMatchObject(b);
+    },
+  );
   it("用设备令牌请求，不带本机凭证；登录了就能管理，没有申请这一步", async () => {
     const calls = fakeServer();
     function Harness() {
@@ -121,6 +168,39 @@ describe("房主设备上的本机功能", () => {
     expect(starts).toHaveLength(1);
     expect(starts[0]!.headers.get("X-Hive-Approval")).toBeNull();
     expect(calls.some((call) => call.url.includes("/api/local/approvals"))).toBe(false);
+  });
+
+  it("删除已成功，随后的刷新失败或旧轮询晚到都不能把它放回可操作名单", async () => {
+    let deleted = false;
+    const calls = fakeServer(({ url, method }) => {
+      if (url.endsWith(`/agents/${agent.id}`) && method === "DELETE") {
+        deleted = true;
+        return new Response(null, { status: 204 });
+      }
+      if (deleted && url.endsWith("/agents")) return json({ error: "offline" }, 503);
+      return undefined;
+    });
+    const { result } = renderHook(() => useLocalAgents("", false, DEVICE_TOKEN));
+    await waitFor(() => expect(result.current.agents).toEqual([agent]));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(fetch).mockImplementationOnce(async () => {
+      await gate;
+      return json({ agents: [agent] });
+    });
+    const stale = result.current.refreshAgents();
+    await act(() => result.current.remove(agent.id));
+    release();
+    await act(() => stale);
+    const writes = calls.filter(({ method }) => method === "DELETE");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.headers.get("Authorization")).toBe(`Bearer ${DEVICE_TOKEN}`);
+    expect(result.current.agents).toEqual([]);
+    expect(result.current.removedAgents).toEqual([
+      { name: agent.name, provider: agent.provider, cwd: agent.cwd },
+    ]);
   });
 
   it("本机 Agent 关着：房主照样能用消息保留和数据占用（本机带房主令牌、设备带设备令牌），Agent 功能还是收着", async () => {

@@ -145,6 +145,40 @@ function setup(
   return { responder, servers, createTransport, log };
 }
 
+it("opens three independent Codex threads on one transport and resumes each after reconnect", async () => {
+  let count = 0;
+  const { responder, servers } = setup(
+    defaultHandlers({
+      "thread/start": (message, server) =>
+        server.emit({ id: message.id, result: { thread: { id: "chat-" + ++count } } }),
+    }),
+  );
+  const turn = async (threadId?: string) =>
+    (
+      await responder.reply({
+        instructions: "room instructions",
+        prompt: "Do the next task",
+        ...(threadId ? { threadId } : {}),
+      })
+    ).threadId;
+  try {
+    const ids = [await turn(), await turn(), await turn()];
+    expect(ids).toEqual(["chat-1", "chat-2", "chat-3"]);
+    for (const id of ids) expect(await turn(id)).toBe(id);
+    expect(
+      servers[0]!.sent.filter((m) => m.method === "turn/start").map((m) => m.params.threadId),
+    ).toEqual([...ids, ...ids]);
+    await responder.close();
+    for (const id of ids.reverse()) expect(await turn(id)).toBe(id);
+    expect(
+      servers[1]!.sent.filter((m) => m.method === "thread/resume").map((m) => m.params.threadId),
+    ).toEqual(ids);
+    expect(count).toBe(3);
+  } finally {
+    await responder.close();
+  }
+});
+
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("CodexAppServerResponder", () => {

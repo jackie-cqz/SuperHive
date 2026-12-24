@@ -11,7 +11,7 @@ import { useRoomData } from "./use-room-data";
 import { RoomCache } from "./room-cache";
 import { RoomTimelineLoading } from "./room-timeline-loading";
 import { useMessageScroll } from "./use-message-scroll";
-import { buildTimeline } from "./timeline";
+import { buildTimeline, mergeMessages } from "./timeline";
 import { render, screen } from "@testing-library/react";
 
 const notify = vi.hoisted(() => ({ tone: vi.fn(), show: vi.fn() }));
@@ -720,6 +720,71 @@ describe("single connection room navigation", () => {
       ),
     );
     expect(result.current.room.messages[0]?.deletedAt).toBe(deleted.deletedAt);
+  });
+
+  it("只更新本房间已加载消息的附件，保留正文，迟到的消息不能放回附件", () => {
+    const original = {
+      ...message("general", 1),
+      attachments: [
+        {
+          id: "00000000-0000-4000-8000-000000000000",
+          name: "a.png",
+          mime: "image/png",
+          size: 50,
+          kind: "image" as const,
+          sha256: "a".repeat(64),
+        },
+      ],
+    };
+    const { result, socket } = start([], [original, message("general", 2)]);
+    act(() => socket.receive({ type: "attachments.pruned", roomId: "other", seqs: [1] }));
+    expect(result.current.room.messages[0]?.attachments).toEqual(original.attachments);
+    act(() => socket.receive({ type: "attachments.pruned", roomId: "general", seqs: [1, 99] }));
+    act(() => socket.receive({ type: "message.updated", message: original }));
+    expect(result.current.room.messages).toHaveLength(2);
+    expect(result.current.room.messages[0]).toMatchObject({
+      content: original.content,
+      attachmentsCleared: true,
+    });
+    expect(result.current.room.messages[0]?.attachments).toBeUndefined();
+  });
+
+  it("上翻和跳转的旧响应晚到时保留未加载消息正文，清理标记不跨房间", () => {
+    const { result, socket } = start(["room.switch"], [message("general", 51)]);
+    const file = {
+      id: "expired",
+      name: "a.txt",
+      mime: "text/plain",
+      kind: "file" as const,
+      size: 8,
+      sha256: "a".repeat(64),
+    };
+    const page = [15, 16, 17, 18].map((seq) => ({
+      ...message("general", seq),
+      content: seq === 16 ? "" : "保留正文",
+      attachments: [file],
+    }));
+    act(() => {
+      socket.receive({ type: "attachments.pruned", roomId: "general", seqs: [15, 16] });
+      socket.receive({ type: "attachments.pruned", roomId: "general", seqs: [17] });
+      result.current.room.setMessages((current) => mergeMessages(current, page));
+    });
+    const check = () => {
+      const rows = result.current.room.messages;
+      expect(rows.slice(0, 3).map((row) => row.content)).toEqual(["保留正文", "", "保留正文"]);
+      expect(rows.slice(0, 3).every((row) => row.attachmentsCleared && !row.attachments)).toBe(
+        true,
+      );
+      expect(rows[3]?.attachments).toEqual([file]);
+    };
+    check();
+    act(() => result.current.room.setMessages(page));
+    check();
+    act(() => result.current.switchRoom("other"));
+    act(() =>
+      socket.receive(snapshot("other", [{ ...message("other", 15), attachments: [file] }])),
+    );
+    expect(result.current.room.messages[0]?.attachments).toEqual([file]);
   });
 
   it("applies message.updated (a withdrawn question) only to messages already loaded", () => {

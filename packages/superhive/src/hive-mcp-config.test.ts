@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  acpHiveMcpServer,
   claudeHiveMcpConfig,
   codexHiveMcpEnv,
   codexHiveMcpOverrides,
@@ -24,6 +25,13 @@ const connection = {
 describe("Hive MCP provider configuration", () => {
   it("builds the MCP URL and scoped identity headers", () => {
     expect(hiveMcpUrl(connection)).toBe("https://hive.example.com/mcp");
+    expect(acpHiveMcpServer(connection).headers.map((header) => header.name)).not.toContain(
+      "X-Hive-Schema",
+    );
+    expect(acpHiveMcpServer({ ...connection, toolSchema: "gemini" }).headers).toContainEqual({
+      name: "X-Hive-Schema",
+      value: "gemini",
+    });
     expect(hiveMcpHeaders(connection)).toEqual({
       Authorization: "Bearer secret-token",
       "X-Hive-Room": "general",

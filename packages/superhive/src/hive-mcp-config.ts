@@ -8,6 +8,9 @@ export type HiveMcpConnection = {
   roomId: string;
   username: string;
   token: string;
+  compactTools?: boolean;
+  /** agy / Gemini 只认 OpenAPI 子集。带上后 Server 在 tools/list 里去掉它们会拒收的字段。 */
+  toolSchema?: "gemini";
 };
 
 export function hiveMcpUrl(connection: HiveMcpConnection): string {
@@ -76,7 +79,11 @@ export function acpHiveMcpServer(connection: HiveMcpConnection): AcpMcpServer {
     type: "http",
     name: "hive",
     url: hiveMcpUrl(connection),
-    headers: Object.entries(hiveMcpHeaders(connection)).map(([name, value]) => ({ name, value })),
+    headers: Object.entries({
+      ...hiveMcpHeaders(connection),
+      ...(connection.compactTools ? { "X-Hive-Tools": "compact" } : {}),
+      ...(connection.toolSchema === "gemini" ? { "X-Hive-Schema": "gemini" } : {}),
+    }).map(([name, value]) => ({ name, value })),
   };
 }
 

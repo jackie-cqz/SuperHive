@@ -1,6 +1,8 @@
 import { Suspense, lazy, type ReactNode } from "react";
 import { MAX_MESSAGE_LENGTH, MESSAGE_LENGTH_WARNING_RATIO } from "./collapsible-message";
 import { highlightDraft } from "./draft-highlight";
+import { AttachmentQuotaNotice } from "./attachment-storage";
+import type { LocalAgentsState } from "./local-agents";
 import { ComposerAttachments, PaperclipIcon } from "./attachments";
 import { KeyCombo } from "./key-combo";
 import { participantStatusLabel } from "./agent-setup";
@@ -31,6 +33,7 @@ export function Composer({
   fingerTyping = false,
   richComposer,
   currentRoomId,
+  storageOwner,
   onOpenSendSettings,
   status,
 }: {
@@ -44,6 +47,7 @@ export function Composer({
   fingerTyping?: boolean;
   richComposer: boolean;
   currentRoomId: string;
+  storageOwner?: LocalAgentsState;
   /** 点输入框下的「发送 · 换行」提示：打开设置里的「发送消息」 */
   onOpenSendSettings?: () => void;
   /** 输入框正上方的一排状态（谁在干活，见 running-chips.tsx）：不随消息滚动；「回到最新」浮在它上面 */
@@ -308,11 +312,19 @@ export function Composer({
           addAttachments([...event.dataTransfer.files]);
         }}
       >
-        <ComposerAttachments
-          items={attachmentQueue.items}
-          onRemove={attachmentQueue.remove}
-          onRetry={attachmentQueue.retry}
-        />
+        <div className="composer-uploads">
+          <AttachmentQuotaNotice
+            roomId={currentRoomId}
+            local={storageOwner}
+            items={attachmentQueue.items}
+            updateQuota={attachmentQueue.updateQuota}
+          />
+          <ComposerAttachments
+            items={attachmentQueue.items}
+            onRemove={attachmentQueue.remove}
+            onRetry={attachmentQueue.retry}
+          />
+        </div>
         <div className="composer-input">
           {composerPreview && (
             <Tooltip content={t("点一下回到编辑")}>
@@ -400,7 +412,8 @@ export function Composer({
               event.target.value = "";
             }}
           />
-          {(attachmentNotice || attachmentQueue.failed) && (
+          {(attachmentNotice ||
+            attachmentQueue.items.some((item) => item.status === "error" && !item.quota)) && (
             <span className="composer-notice" role="status">
               {attachmentNotice ?? t("有附件上传失败，请重试或移除后再发送")}
             </span>
@@ -473,7 +486,8 @@ export function Composer({
               </Tooltip>
             </span>
           )}
-          <div className="composer-actions">
+          {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}
+          <div className="composer-actions" key={composer.draftRoom}>
             {draftTooLong ? (
               <span className="char-count danger" role="alert">
                 {t("超出 {0} 字，无法发送", {

@@ -1,4 +1,9 @@
-import { agentCliVersionGap, serverText } from "@superhive/protocol";
+import {
+  agentCliVersionGap,
+  serverText,
+  isGoogleAgent,
+  type GoogleAgentProvider,
+} from "@superhive/protocol";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { spawnBackground } from "./background-process.js";
@@ -8,6 +13,7 @@ import {
   closeSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   renameSync,
@@ -858,7 +864,7 @@ export class LocalAgentSupervisor {
   /** 按 provider 缓存；Claude 再按工作目录分（项目配置可能换了接口和密钥） */
   private readonly modelsCache = new Map<
     string,
-    { at: number; result: Promise<LocalAgentModelsResponse> }
+    { at: number; result: Promise<LocalAgentModelsResponse>; project: string }
   >();
   /**
    * 每个模型列表（同上的键）最近一次拉到的运行时默认模型。不随 10 分钟缓存过期、存进库里（Server 换代后
@@ -866,6 +872,7 @@ export class LocalAgentSupervisor {
    */
   private defaultModelsLoaded: Map<string, string> | undefined;
   private shuttingDown = false;
+  private readonly removingNames = new Set<string>();
   private current?: { at: number; version: AgentCodeVersion | undefined };
   private refreshing?: Promise<AgentCodeVersion | undefined> | undefined;
   private readonly currentVersion: () => Promise<AgentCodeVersion | undefined>;
@@ -1008,11 +1015,19 @@ export class LocalAgentSupervisor {
         }
         // 有的运行时要起 CLI 问模型（kimi acp 等）：和 Agent 用同一份 PATH
         const profile = this.profileEnv(provider, context.profileId, context.cwd);
+        if (profile && isGoogleAgent(provider)) {
+          args.push(
+            cliOption(
+              "google-profile",
+              this.launchStamp({ provider, profileId: context.profileId! }),
+            ),
+          );
+        }
         const env = applyProxyEnv(
           applyProxyEnv(await this.commandEnv(), proxy),
           profile,
         ) as NodeJS.ProcessEnv;
-        if (!profile) delete env.HIVE_CLAUDE_PROFILE;
+        if (provider !== "claude" || !profile) delete env.HIVE_CLAUDE_PROFILE;
         const stdout = await new Promise<string>((resolve, reject) =>
           execFile(
             options.cli.command,
@@ -1053,6 +1068,21 @@ export class LocalAgentSupervisor {
     const entries = configs.map((config) => {
       const runtime = this.track(config);
       if (!config.pid) return { config, runtime, previous: undefined };
+      // 接管查询也可能和设置保存并发，先保护仍在运行的进程使用的模型。
+      if (isGoogleAgent(config.provider)) {
+        const profile = this.runningProfile(config);
+        if (profile !== this.profileStamp(config)) {
+          const file = this.settingsFile(config);
+          let model: string | null = null;
+          try {
+            const saved = file && JSON.parse(readFileSync(file, "utf8")).model;
+            if (typeof saved === "string" && saved) model = saved;
+          } catch {
+            // 文件丢失或损坏时只用运行时默认，绝不从新配置借模型。
+          }
+          runtime.previousModel = { profile, model };
+        }
+      }
       const query = {};
       runtime.pendingQuery = query;
       runtime.waitingStrays = true;
@@ -1165,7 +1195,7 @@ export class LocalAgentSupervisor {
   private writeSettings(config: LocalAgentConfig, launching = false): string | undefined {
     const runtime = this.runtimes.get(config.id);
     const model =
-      !launching && runtime?.child && runtime.previousModel
+      !launching && runtime?.previousModel && (runtime.child || config.pid)
         ? runtime.previousModel.model
         : config.model;
     const file = this.settingsFile(config);
@@ -1194,6 +1224,7 @@ export class LocalAgentSupervisor {
     id: string,
     settings: {
       profileId?: string | undefined;
+      hiveTools?: "compact" | "full" | undefined;
       mcpDisabled?: string[] | undefined;
       autoSteer?: boolean | undefined;
       model?: string | null | undefined;
@@ -1211,7 +1242,12 @@ export class LocalAgentSupervisor {
       settings.access !== undefined || settings.cwd !== undefined
         ? this.accessChange(runtime, settings.access, settings.cwd)
         : undefined;
-    if (settings.profileId !== undefined || (accessChange && runtime.config.profileId)) {
+    this.checkHiveTools(runtime.config.provider, settings.hiveTools);
+    if (
+      settings.profileId !== undefined ||
+      settings.hiveTools !== undefined ||
+      (accessChange && runtime.config.profileId)
+    ) {
       if (runtime.transitioning)
         throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restartingSettings"));
       this.profileEnv(
@@ -1250,6 +1286,10 @@ export class LocalAgentSupervisor {
       }
       runtime.config.effort = this.options.database.setLocalAgentEffort(id, effort);
       this.writeSettings(runtime.config);
+    }
+    if (settings.hiveTools !== undefined) {
+      this.options.database.setLocalAgentHiveTools(id, settings.hiveTools);
+      runtime.config.hiveTools = settings.hiveTools;
     }
     if (settings.profileId !== undefined) {
       const before = this.resolvedProfile(runtime.config.profileId);
@@ -1293,7 +1333,8 @@ export class LocalAgentSupervisor {
       this.writeSettings(runtime.config);
     }
     if (accessChange) this.applyAccess(runtime, accessChange);
-    if (settings.profileId !== undefined) this.applyProfile(runtime);
+    if (settings.profileId !== undefined || settings.hiveTools !== undefined)
+      this.applyProfile(runtime);
     return this.view(runtime);
   }
 
@@ -1369,8 +1410,18 @@ export class LocalAgentSupervisor {
     return id ?? "cli";
   }
 
+  private checkHiveTools(provider: LocalAgentProvider, tools?: string) {
+    if (tools !== undefined && !isGoogleAgent(provider))
+      throw new HiveError(
+        "RUNTIME_PROFILE_UNAVAILABLE",
+        serverText("error.runtimeProfiles.unavailable"),
+      );
+  }
+
   private profileEnv(provider: LocalAgentProvider, id?: string, cwd?: string | null) {
     if (id === undefined) return undefined;
+    if (isGoogleAgent(provider) && id !== "default" && this.options.runtimeProfiles)
+      return this.options.runtimeProfiles.googleLaunch(provider, id);
     if (provider !== "claude" || !this.options.runtimeProfiles)
       throw new HiveError(
         "RUNTIME_PROFILE_UNAVAILABLE",
@@ -1379,28 +1430,54 @@ export class LocalAgentSupervisor {
     return this.options.runtimeProfiles.claudeLaunch(this.resolvedProfile(id), cwd);
   }
 
-  private profileStamp(config: Pick<LocalAgentConfig, "profileId">) {
+  private profileStamp(config: Pick<LocalAgentConfig, "provider" | "profileId">) {
     const id = this.resolvedProfile(config.profileId);
     if (id === "cli") return "cli";
     // 缺失的绑定仍然可见，用户可在设置中修复。启动时必须重新验证，绝不回退。
     try {
-      return this.options.runtimeProfiles?.claudeStamp(id) ?? "missing";
+      return (
+        this.options.runtimeProfiles?.profileStamp(
+          isGoogleAgent(config.provider) ? config.provider : "claude",
+          id,
+        ) ?? "missing"
+      );
     } catch {
       return "missing";
     }
   }
 
+  // 工具清单在打开会话时确定。改档要重新启动，模型来源仍然相同。
+  private launchStamp(config: Pick<LocalAgentConfig, "provider" | "profileId" | "hiveTools">) {
+    const stamp = this.profileStamp(config);
+    if (!isGoogleAgent(config.provider) || (stamp === "cli" && config.hiveTools !== "compact"))
+      return stamp;
+    return config.provider + ":" + stamp + (config.hiveTools === "compact" ? ":compact" : "");
+  }
+
+  // 启动标记还带有运行时和工具档，模型只和认证版本相关。
+  private runningProfile(config: LocalAgentConfig): string {
+    const stamp = config.launchedProfile ?? "cli";
+    return stamp.startsWith(config.provider + ":")
+      ? stamp.slice(config.provider.length + 1).replace(/:compact$/, "")
+      : stamp;
+  }
+
   // 停机也按上次启动的真实来源判断，不能把未切换的旧会话交给终端。
   private profilePending(runtime: Runtime) {
-    return (runtime.config.launchedProfile ?? "cli") !== this.profileStamp(runtime.config);
+    return (runtime.config.launchedProfile ?? "cli") !== this.launchStamp(runtime.config);
   }
 
   private resetProfileModel(runtime: Runtime, before: string) {
     const { config } = runtime;
     const next = this.resolvedProfile(config.profileId);
     if (before === next) return;
-    runtime.previousModel ??= { profile: before, model: config.model };
-    const undo = runtime.previousModel.profile === next;
+    // 忙时从 A 切到 B 又撤回，只能恢复同一版 API 配置下的模型。
+    const version = (profileId: string) =>
+      isGoogleAgent(config.provider)
+        ? this.profileStamp({ provider: config.provider, profileId })
+        : profileId;
+    runtime.previousModel ??= { profile: version(before), model: config.model };
+    const undo = runtime.previousModel.profile === version(next);
     config.model = this.options.database.setLocalAgentModel(
       config.id,
       undo ? runtime.previousModel.model : null,
@@ -1464,6 +1541,20 @@ export class LocalAgentSupervisor {
     return inUse;
   }
 
+  googleProfilesChanged(provider: GoogleAgentProvider, id: string, changed: boolean) {
+    if (!changed) return;
+    this.forgetModels(provider);
+    for (const runtime of this.runtimes.values()) {
+      const { config } = runtime;
+      if (config.provider !== provider || config.profileId !== id) continue;
+      // 旧进程完成手上的任务前仍用原模型。切换 API 地址或密钥后用新配置的默认值。
+      runtime.previousModel ??= { profile: this.runningProfile(config), model: config.model };
+      config.model = this.options.database.setLocalAgentModel(config.id, null);
+      this.options.onDefaultModelChanged?.([config.name]);
+      this.applyProfile(runtime);
+    }
+  }
+
   profilesChanged() {
     this.forgetModels("claude");
     const before = this.previousDefault;
@@ -1482,12 +1573,13 @@ export class LocalAgentSupervisor {
     refresh = false,
     workspace?: string,
   ) {
+    const id = this.resolvedProfile(profileId);
     const cwd =
-      workspace && (provider === "claude" || provider === "codex")
+      workspace &&
+      (provider === "claude" || provider === "codex" || (provider === "gemini" && id !== "cli"))
         ? resolveWorkspace(workspace)
         : null;
     this.profileEnv(provider, profileId, cwd);
-    const id = this.resolvedProfile(profileId);
     if (id === "cli") {
       if (!cwd) return this.runtimeModels(provider, refresh);
       const target = { provider, cwd };
@@ -1495,9 +1587,9 @@ export class LocalAgentSupervisor {
       const list = await this.cachedModels(provider, key, resolved, refresh);
       return this.withCliEffort(this.withCatalog(list, provider), target);
     }
-    const key = provider + "\u0000profile:" + this.options.runtimeProfiles!.claudeStamp(id);
+    const target = this.modelsKey({ provider, profileId: id, cwd });
     return this.withCatalog(
-      await this.cachedModels(provider, key, undefined, refresh, id),
+      await this.cachedModels(provider, target.key, target.cwd, refresh, id),
       provider,
     );
   }
@@ -1510,7 +1602,14 @@ export class LocalAgentSupervisor {
     const { config } = this.require(id);
     const { provider } = config;
     if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.launchModels(provider, config.profileId, refresh);
+      return this.launchModels(
+        provider,
+        config.profileId,
+        refresh,
+        provider === "gemini"
+          ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
+          : undefined,
+      );
     const { key, cwd } = this.modelsKey(config);
     // 补资料库信息和 CLI 配置的强度：缓存里存的是 CLI 原样返回的列表
     const list = await this.cachedModels(provider, key, cwd, refresh);
@@ -1550,23 +1649,40 @@ export class LocalAgentSupervisor {
     refresh: boolean,
     profileId?: string,
   ): Promise<LocalAgentModelsResponse> {
+    // Gemini 项目的认证策略也会使预览失效，包括设置文件的创建、替换和删除。
+    let project = "";
+    if (provider === "gemini" && profileId && cwd) {
+      try {
+        const info = statSync(path.join(cwd, ".gemini", "settings.json"), { bigint: true });
+        project = [info.ino, info.mtimeNs, info.ctimeNs, info.size].join(":");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") refresh = true;
+      }
+    }
     const cached = this.modelsCache.get(key);
-    if (cached && !refresh && this.now() - cached.at < MODELS_CACHE_MS) return cached.result;
-    const result = this.listModels(provider, profileId ? { profileId } : cwd ? { cwd } : {}).catch(
-      (error: unknown): LocalAgentModelsResponse => ({
-        source: "preset",
-        models: [],
-        efforts: [...runtimeReasoningEfforts(provider)],
-        error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-      }),
-    );
-    this.modelsCache.set(key, { at: this.now(), result });
+    if (
+      cached &&
+      cached.project === project &&
+      !refresh &&
+      this.now() - cached.at < MODELS_CACHE_MS
+    )
+      return cached.result;
+    const result = this.listModels(provider, {
+      ...(profileId ? { profileId } : {}),
+      ...(cwd ? { cwd } : {}),
+    }).catch((error: unknown): LocalAgentModelsResponse => ({
+      source: "preset",
+      models: [],
+      efforts: [...runtimeReasoningEfforts(provider)],
+      error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+    }));
+    this.modelsCache.set(key, { at: this.now(), result, project });
     // 拉取失败的不缓存：下次打开再试
     void result.then((value) => {
       if (value.error && this.modelsCache.get(key)?.result === result) {
         this.modelsCache.delete(key);
       }
-      this.rememberDefaultModel(key, value);
+      if (this.modelsCache.get(key)?.result === result) this.rememberDefaultModel(key, value);
     });
     return result;
   }
@@ -1589,14 +1705,19 @@ export class LocalAgentSupervisor {
     return cliEffort ? { ...list, cliEffort } : list;
   }
 
-  /** 模型列表按什么缓存：provider；Claude、Codex 再按工作目录（读项目级配置，目录用不了就按主目录，和启动时一样） */
+  /** 固定来源按配置版本区分，Gemini 还受项目认证策略约束。终端的 Claude、Codex 按工作目录。 */
   private modelsKey(config: Pick<LocalAgentConfig, "provider" | "cwd" | "profileId">): {
     key: string;
     cwd: string | undefined;
   } {
     const { provider } = config;
-    if (this.resolvedProfile(config.profileId) !== "cli")
-      return { key: "claude\u0000profile:" + this.profileStamp(config), cwd: undefined };
+    if (this.resolvedProfile(config.profileId) !== "cli") {
+      const cwd = provider === "gemini" ? (config.cwd ?? undefined) : undefined;
+      return {
+        key: provider + "\u0000profile:" + this.profileStamp(config) + (cwd ? "\u0000" + cwd : ""),
+        cwd,
+      };
+    }
     const cwd =
       provider === "claude" || provider === "codex"
         ? (checkCwd(config.cwd, this.options.home?.())?.to ?? config.cwd ?? undefined)
@@ -1629,7 +1750,7 @@ export class LocalAgentSupervisor {
    */
   private knownDefaultModel(config: LocalAgentConfig): string | undefined {
     if (this.resolvedProfile(config.profileId) !== "cli")
-      return this.defaultModels.get("claude\u0000profile:" + this.profileStamp(config));
+      return this.defaultModels.get(this.modelsKey(config).key);
     const { provider, cwd } = config;
     if ((provider !== "claude" && provider !== "codex") || !cwd) {
       return this.defaultModels.get(provider);
@@ -2008,6 +2129,7 @@ export class LocalAgentSupervisor {
     const profileId =
       request.profileId ??
       (request.provider === "claude" && this.options.runtimeProfiles ? "default" : undefined);
+    this.checkHiveTools(request.provider, request.hiveTools);
     this.profileEnv(request.provider, profileId, cwd);
     const config = this.options.database.createLocalAgent(
       {
@@ -2018,6 +2140,7 @@ export class LocalAgentSupervisor {
         model: request.model ?? null,
         ...(request.inheritHistory === false ? { inheritHistory: false } : {}),
         ...(profileId ? { profileId } : {}),
+        ...(request.hiveTools ? { hiveTools: request.hiveTools } : {}),
         ...(request.mcpDisabled && MCP_SELECTABLE.has(request.provider)
           ? { mcpDisabled: [...new Set(request.mcpDisabled)].sort() }
           : {}),
@@ -2032,6 +2155,8 @@ export class LocalAgentSupervisor {
 
   startAgent(id: string): LocalAgent {
     const runtime = this.require(id);
+    if (runtime.transitioning)
+      throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restarting"));
     if (!runtime.child) {
       runtime.timer?.cancel();
       runtime.failures = [];
@@ -2195,6 +2320,7 @@ export class LocalAgentSupervisor {
     const env = applyProxyEnv(await this.commandEnv(), proxy) as NodeJS.ProcessEnv;
     delete env.HIVE_SUPERVISOR_PID;
     delete env.HIVE_AGENT_TOKEN;
+    delete env.HIVE_AGENT_LAUNCH_ID;
     return { command: this.options.cli.command, args: [...this.options.cli.args], env };
   }
 
@@ -2402,12 +2528,26 @@ export class LocalAgentSupervisor {
     );
   }
 
+  isRemoving(name: string): boolean {
+    return this.removingNames.has(name.toLocaleLowerCase());
+  }
+
   async remove(id: string): Promise<void> {
     const runtime = this.require(id);
-    await this.terminate(runtime, "removed");
-    await this.stopStrays(runtime);
-    this.runtimes.delete(id);
-    this.options.database.deleteLocalAgent(id);
+    if (runtime.transitioning)
+      throw new HiveError("LOCAL_AGENT_BUSY", serverText("error.localAgent.restarting"));
+    const key = runtime.config.name.toLocaleLowerCase();
+    runtime.transitioning = true;
+    this.removingNames.add(key);
+    try {
+      await this.terminate(runtime, "removed");
+      await this.stopStrays(runtime);
+      this.runtimes.delete(id);
+      this.options.database.deleteLocalAgent(id);
+    } finally {
+      this.removingNames.delete(key);
+      runtime.transitioning = false;
+    }
   }
 
   /** 找到没被跟踪的同一 Agent 进程并发 SIGTERM，返回它们的 pid */
@@ -2544,7 +2684,15 @@ export class LocalAgentSupervisor {
       access: config.access,
       cwd: config.cwd,
       model: config.model,
-      ...(config.provider === "claude" && (config.profileId || this.options.runtimeProfiles)
+      ...(isGoogleAgent(config.provider) &&
+      (this.options.runtimeProfiles || config.hiveTools || config.profileId)
+        ? {
+            hiveTools: config.hiveTools ?? "full",
+            profileRevision: this.profileStamp(config),
+          }
+        : {}),
+      ...((config.provider === "claude" || isGoogleAgent(config.provider)) &&
+      (config.profileId || this.options.runtimeProfiles)
         ? {
             profileId: config.profileId ?? "cli",
             resolvedProfileId: this.resolvedProfile(config.profileId),
@@ -2696,6 +2844,10 @@ export class LocalAgentSupervisor {
     else if (proxy?.unset.includes("HTTPS_PROXY"))
       this.appendLog(runtime, "[hive] 网络代理：不用代理\n");
     const profile = this.profileEnv(config.provider, config.profileId, cwd);
+    const stamp = this.launchStamp(config);
+    // 版本标记不含密钥。旧 Bridge 不识别参数会停止启动，避免按终端配置误跑。
+    if (isGoogleAgent(config.provider) && stamp !== "cli")
+      args.push(cliOption("google-profile", stamp));
     const unsetEnv = [...(proxy?.unset ?? []), ...(profile?.unset ?? [])];
     const child = this.spawnAgent(this.options.cli.command, args, {
       cwd: homedir(),
@@ -2705,6 +2857,7 @@ export class LocalAgentSupervisor {
         ...(commandPath ? { PATH: commandPath } : {}),
         // token 走环境变量：命令行参数会被同机其他用户通过 ps 看到
         HIVE_AGENT_TOKEN: this.options.joinToken,
+        HIVE_AGENT_LAUNCH_ID: this.options.database.beginLocalAgentLaunch(config.id),
         ...(config.inheritHistory === false ? { HIVE_JOIN_HISTORY: "0" } : {}),
         // 让子进程在 Hive Server 消失（包括被 kill -9）且一段时间内没有回来时自行退出，不留孤儿
         HIVE_SUPERVISOR_PID: String(process.pid),
@@ -2713,7 +2866,6 @@ export class LocalAgentSupervisor {
       ...(logFile ? { logFile } : {}),
     });
     delete runtime.previousModel;
-    const stamp = profile?.set.HIVE_CLAUDE_PROFILE ?? "cli";
     if ((runtime.config.launchedProfile ?? "cli") !== stamp) {
       this.options.database.setLaunchedProfile(config.id, stamp);
       runtime.config.launchedProfile = stamp;

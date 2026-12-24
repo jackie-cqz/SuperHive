@@ -93,6 +93,149 @@ afterEach(() => {
   setError.mockClear();
 });
 
+it("房间写入只更新提交的字段，迟到的创建或设置回包不还原已删话题和旧活动", async () => {
+  const earlier = {
+    ...room("general", 3),
+    sessions: [
+      { id: "gone", title: "旧话题", archived: false, firstSeq: 1, latestSeq: 2, unreadSeq: 2 },
+    ],
+  };
+  installRooms([earlier]);
+  const { result } = renderList({});
+  await waitFor(() => expect(result.current.rooms).toEqual([earlier]));
+  const pending = result.current.applyRoomWrite;
+  const latest = { ...room("general", 1), name: "新的名字", onlineCount: 8, latestSeq: 5 };
+  act(() =>
+    result.current.upsertRoom({ type: "rooms.changed", room: latest, deletedSessionId: "gone" }),
+  );
+  act(() => pending(earlier, "POST", {}));
+  act(() =>
+    pending({ ...earlier, name: "旧的名字", leadAgent: "worker", leadMode: "manual" }, "PATCH", {
+      name: "旧的名字",
+      leadAgent: "worker",
+    }),
+  );
+  expect(result.current.rooms).toEqual([{ ...latest, leadAgent: "worker", leadMode: "manual" }]);
+  act(() => result.current.removeRoom("general"));
+  act(() => pending(earlier, "PATCH", { archived: true }));
+  expect(result.current.rooms).toEqual([]);
+});
+
+it("拉列表期间新建或删除子话题，迟到的响应不覆盖新目录，其他房间仍正常加载", async () => {
+  const empty = room("general", 1);
+  const full = {
+    ...empty,
+    sessions: [{ id: "one", title: "A", archived: false, firstSeq: 1, latestSeq: 1, unreadSeq: 1 }],
+  };
+  installRooms([empty]);
+  const { result } = renderList({});
+  await waitFor(() => expect(result.current.rooms).toEqual([empty]));
+  for (const [old, next] of [
+    [empty, full],
+    [full, empty],
+  ] as const) {
+    let finish!: (rooms: RoomSummary[]) => void;
+    installRooms(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = result.current.refreshRooms();
+    act(() =>
+      result.current.upsertRoom({
+        type: "rooms.changed",
+        room: next,
+        ...(next === empty ? { deletedSessionId: "one" } : {}),
+      }),
+    );
+    const other = room("other", 3);
+    await act(async () => {
+      finish([old, other]);
+      await pending;
+    });
+    expect(result.current.rooms).toContainEqual(next);
+    expect(result.current.rooms).toContainEqual(other);
+  }
+});
+
+describe("跨 HTTP 和推送确认话题删除", () => {
+  const empty = room("general", 0);
+  const sessions = ["main", "a", "b"].map((id) => ({
+    id,
+    title: id,
+    archived: false,
+    firstSeq: 0,
+    latestSeq: 0,
+    unreadSeq: 0,
+  }));
+  const full = { ...empty, sessions };
+
+  it("旧服务端只发目录，补查确认前保留所有话题，确认后只移除消失的那项", async () => {
+    installRooms([full]);
+    const { result } = renderList({});
+    await waitFor(() => expect(result.current.rooms).toEqual([full]));
+    let finish!: (rooms: RoomSummary[]) => void;
+    installRooms(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    act(() => result.current.upsertRoom({ type: "rooms.changed", room: empty }));
+    expect(result.current.rooms).toEqual([full]);
+    const remaining = { ...empty, sessions: sessions.slice(0, 2) };
+    await act(async () => finish([remaining]));
+    expect(result.current.rooms).toEqual([remaining]);
+  });
+
+  it("删除 A 的通知早于 B 的创建通知，缺失的 B 在补查失败时仍然保留", async () => {
+    installRooms([full]);
+    const { result } = renderList({});
+    await waitFor(() => expect(result.current.rooms).toEqual([full]));
+    installRooms(new Response(null, { status: 503 }));
+    await act(async () =>
+      result.current.upsertRoom({
+        type: "rooms.changed",
+        room: empty,
+        deletedSessionId: "a",
+      }),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.current.rooms[0]?.sessions?.map((s) => s.id)).toEqual(["main", "b"]);
+    expect(setError).not.toHaveBeenCalled();
+  });
+
+  it("积压推送合并补查，旧查询晚于明确删除时不复活话题", async () => {
+    installRooms([full]);
+    const { result } = renderList({});
+    await waitFor(() => expect(result.current.rooms).toEqual([full]));
+    let finish!: (rooms: RoomSummary[]) => void;
+    installRooms(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const old = { type: "room.activity", roomId: "general", latestSeq: 0, onlineCount: 1 } as const;
+    for (let i = 0; i < 12; i++) act(() => result.current.upsertRoom(old));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.current.rooms[0]?.sessions).toEqual(sessions);
+    let finishLast!: (rooms: RoomSummary[]) => void;
+    installRooms(
+      new Promise((resolve) => {
+        finishLast = resolve;
+      }),
+    );
+    await act(async () => finish([empty]));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.current.rooms[0]?.sessions).toEqual(sessions);
+    const remaining = { ...empty, sessions: sessions.slice(0, 2) };
+    act(() =>
+      result.current.upsertRoom({ type: "rooms.changed", room: remaining, deletedSessionId: "b" }),
+    );
+    await act(async () => finishLast([full]));
+    expect(result.current.rooms).toEqual([remaining]);
+  });
+});
+
 describe("useRoomList 冻结顺序：数据没到齐时鼠标已经在列表里", () => {
   it("本机房间还没到、别人的房间先到了：不把别人的那一半记成冻结顺序；本机房间到了再冻，先后是合在一起按活跃排的", async () => {
     let arrive: (rooms: RoomSummary[]) => void = () => undefined;

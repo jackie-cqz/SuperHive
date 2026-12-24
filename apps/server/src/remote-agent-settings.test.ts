@@ -256,4 +256,31 @@ describe("hive join 接进来的 Agent 的设置", () => {
     const response = await app.inject({ method: "GET", url: `${base}/rd-remote` });
     expect(response.statusCode).toBe(401);
   });
+
+  it("远程 agy Agent 支持保存并推送思考强度，拒绝不支持的档位", async () => {
+    const { join, api } = await setup();
+    const { peer } = await join("rd-remote-agy", {
+      provider: "agy",
+      features: ["settings", "models"],
+    });
+    expect((await peer.next((event) => event.type === "agent.settings")) as unknown).toMatchObject({
+      model: null,
+      effort: null,
+    });
+
+    const ok = await api("PUT", `${base}/rd-remote-agy/settings`, {
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json().settings).toEqual({ model: "gemini-4-neon", effort: "xhigh" });
+    expect((await peer.next((event) => event.type === "agent.settings")) as unknown).toMatchObject({
+      model: "gemini-4-neon",
+      effort: "xhigh",
+    });
+
+    const bad = await api("PUT", `${base}/rd-remote-agy/settings`, { effort: "turbo" });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().code).toBe("LOCAL_AGENT_EFFORT_UNSUPPORTED");
+  });
 });

@@ -293,6 +293,8 @@ export const participantSchema = z.object({
   avatar: agentAvatarSchema.optional().catch(undefined),
   roomSinceSeq: z.number().int().nonnegative().optional(),
   roomBlocked: z.boolean().optional(),
+  /** 服务端核实由本机启动的成员，每次加入都会换一个版本。与进程的私有启动标记无关。 */
+  managedRevision: z.string().uuid().optional(),
   hidden: z.boolean().optional(),
 });
 
@@ -452,6 +454,7 @@ export const messageQuoteSchema = z.object({
 });
 
 export const chatMessageSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   id: z.string().uuid(),
   roomId: z.string().min(1).max(64),
   seq: z.number().int().positive(),
@@ -500,6 +503,8 @@ export const chatMessageSchema = z.object({
   via: messageViaSchema.optional(),
   /** 随消息发出的附件；撤回后清空 */
   attachments: z.array(attachmentSchema).max(LIMITS.maxAttachmentsPerMessage).optional(),
+  /** 房主清理了此消息的旧附件，保留消息本身（包括只发了图片的消息）。 */
+  attachmentsCleared: z.literal(true).optional(),
   /** 引用的原消息；撤回后清空 */
   quote: messageQuoteSchema.optional(),
   /**
@@ -520,6 +525,8 @@ export const participantJoinEventSchema = z.object({
   participantType: participantTypeSchema,
   roomId: z.string().trim().min(1).max(64).default("general"),
   token: z.string().min(1).max(256),
+  /** 仅本机拉起的 Bridge 随加入发送。不得回传到成员、快照或日志。 */
+  localLaunchId: z.string().uuid().optional(),
   persona: z.string().trim().max(500).optional(),
   provider: agentProviderSchema.optional(),
   /** Agent 运行的代码版本；格式不对时当作没上报，不影响加入 */
@@ -553,9 +560,15 @@ export const AGENT_FEATURES = {
   settings: "settings",
   models: "models",
   newSession: "new-session",
+  roomSessions: "room-sessions",
+  activeTurn: "active-turn",
   quotaRefresh: "quota-refresh",
   quotaPools: "quota-pools",
+  mcpToolStats: "mcp-tool-stats",
 } as const;
+
+/** room.snapshot 能力：按成员限制 Hive MCP 工具。 */
+export const COMPACT_TOOLS_FEATURE = "compact-hive-tools";
 
 /**
  * 网页上给「用 hive join 接进来的房主自己的 Agent」设的模型和思考强度（Server 按 Agent 名字存）。
@@ -619,6 +632,7 @@ export const roomSwitchEventSchema = z.object({
 });
 
 export const messageSendEventSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   type: z.literal("message.send"),
   clientMessageId: z.string().min(1).max(100),
   // 只发附件时正文可以为空；正文与附件都为空由服务端拒绝
@@ -641,6 +655,11 @@ export const heartbeatEventSchema = z.object({ type: z.literal("presence.heartbe
 export const typingEventSchema = z.object({
   type: z.literal("agent.typing"),
   active: z.boolean(),
+  /** 当前实际执行的批次。等待自动重试时仍显示忙，但 turn 为空。 */
+  turn: z
+    .array(z.object({ messageId: z.string().uuid(), attempt: z.number().int().positive() }))
+    .max(500)
+    .optional(),
 });
 export const messageAckEventSchema = z.object({
   type: z.literal("message.ack"),
@@ -668,7 +687,10 @@ export const questionAnswerEventSchema = z.object({
 });
 
 /** 人开启新话题：服务端插入一条 kind=topic 的分隔消息 */
-export const topicStartEventSchema = z.object({ type: z.literal("topic.start") });
+export const topicStartEventSchema = z.object({
+  type: z.literal("topic.start"),
+  sessionId: z.string().uuid().optional(),
+});
 
 /**
  * 一次 @ 唤醒对应一条 invocation：服务端在派发 agent.mentioned 时创建，
@@ -917,6 +939,7 @@ export type UsageSummary = z.infer<typeof usageSummarySchema>;
 export type RuntimeObservation = z.infer<typeof runtimeObservationSchema>;
 
 export const invocationSchema = z.object({
+  sessionId: z.string().uuid().optional(),
   gitHandoff: gitHandoffSchema.optional(),
   gitHead: gitShaSchema.optional(),
   /** 创建调用时是否交给主 Agent 接话。旧调用可能没有记录。 */
@@ -1133,6 +1156,37 @@ export const updateRoomRetentionRequestSchema = z.union([
   z.object({ reset: z.literal(true) }).strict(),
 ]);
 
+/** 单房间附件上限，按整 MB 设置；null 恢复服务器默认值。 */
+export const roomAttachmentQuotaRequestSchema = z
+  .object({
+    quotaBytes: z
+      .number()
+      .int()
+      .positive()
+      .safe()
+      .multipleOf(1024 * 1024)
+      .nullable(),
+  })
+  .strict();
+
+/** 清理按消息发出时间算。预览只计房间额度，磁盘上的同一份文件可能还被别处引用。 */
+export const roomAttachmentPreviewRequestSchema = z
+  .object({
+    days: z.union([z.literal(7), z.literal(30), z.literal(90)]),
+  })
+  .strict();
+export const roomAttachmentPruneRequestSchema = roomAttachmentPreviewRequestSchema.extend({
+  before: z.string().datetime(),
+  revision: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type RoomAttachmentPruneRequest = z.infer<typeof roomAttachmentPruneRequestSchema>;
+export const roomAttachmentPreviewSchema = roomAttachmentPruneRequestSchema.extend({
+  attachments: z.number().int().nonnegative(),
+  attachmentBytes: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+export type RoomAttachmentPreview = z.infer<typeof roomAttachmentPreviewSchema>;
+
 /** 手动删除前的预览和删除：删 days 天前的、范围同保留设置 */
 export const roomPruneRequestSchema = z
   .object({
@@ -1181,6 +1235,7 @@ export const roomStorageSchema = z.object({
   attachmentBytes: z.number().int().nonnegative(),
   /** 附件上限（满了以后图片存不下） */
   attachmentQuotaBytes: z.number().int().nonnegative(),
+  defaultAttachmentQuotaBytes: z.number().int().nonnegative().optional(),
   oldestAt: z.string().datetime().optional(),
   /** 最近一次自动删除 */
   lastRun: z
@@ -1557,6 +1612,12 @@ export const messagesPrunedEventSchema = z.object({
   notice: chatMessageSchema.optional(),
   firstSeq: z.number().int().nonnegative(),
 });
+/** 只清了附件。原消息、序号、正文与其余元数据都在。 */
+export const attachmentsPrunedEventSchema = z.object({
+  type: z.literal("attachments.pruned"),
+  roomId: z.string().min(1).max(64),
+  seqs: z.array(z.number().int().positive()),
+});
 export const agentMentionedEventSchema = z.object({
   type: z.literal("agent.mentioned"),
   message: chatMessageSchema,
@@ -1661,7 +1722,23 @@ export const roomIdSchema = z
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+/** 主对话沿用原消息和房间已读键，子会话由房间内的 UUID 区分。 */
+export const roomSessionSchema = z.object({
+  id: z.union([z.literal("main"), z.string().uuid()]),
+  title: z.string().max(80),
+  archived: z.boolean(),
+  firstSeq: z.number().int().nonnegative(),
+  latestSeq: z.number().int().nonnegative(),
+  unreadSeq: z.number().int().nonnegative(),
+  source: messageQuoteSchema.optional(),
+});
+export type RoomSession = z.infer<typeof roomSessionSchema>;
+export function sessionReadKey(roomId: string, sessionId = "main"): string {
+  return sessionId === "main" ? roomId : `${roomId}/${sessionId}`;
+}
+
 export const roomSummarySchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   id: roomIdSchema,
   name: z.string().min(1).max(64),
   createdAt: z.string().datetime(),
@@ -1806,6 +1883,8 @@ export const roomPinsRequestSchema = z.object({
 export const roomsChangedEventSchema = z.object({
   type: z.literal("rooms.changed"),
   room: roomSummarySchema,
+  /** 仅永久删除成功时给出。旧的房间摘要可能比创建响应晚到，缺项本身不代表删除。 */
+  deletedSessionId: z.string().uuid().optional(),
 });
 
 /** mention 事件里正文最多带多少个字（按字数截，不切开 emoji） */
@@ -1828,6 +1907,7 @@ export const mentionEventSchema = z.object({
 export type MentionEvent = z.infer<typeof mentionEventSchema>;
 
 export const roomActivityEventSchema = z.object({
+  sessions: z.array(roomSessionSchema).optional(),
   type: z.literal("room.activity"),
   roomId: z.string(),
   latestSeq: z.number().int().nonnegative(),
@@ -1857,7 +1937,10 @@ export const readStateSchema = z.object({
 /** 写已读状态：只带变了的部分；比 Server 上旧的值会被忽略 */
 export const readStateUpdateSchema = z.object({
   rooms: z
-    .record(roomIdSchema, z.number().int().nonnegative())
+    .record(
+      z.union([roomIdSchema, z.string().regex(/^[A-Za-z0-9_-]{1,64}\/[a-f0-9-]{36}$/)]),
+      z.number().int().nonnegative(),
+    )
     .refine((rooms) => Object.keys(rooms).length <= 1000)
     .optional(),
   schedulesSeenAt: z.string().datetime().optional(),
@@ -1962,12 +2045,21 @@ export const serverEventSchema = z.discriminatedUnion("type", [
   messageUpdatedEventSchema,
   roomClearedEventSchema,
   messagesPrunedEventSchema,
+  attachmentsPrunedEventSchema,
   agentMentionedEventSchema,
   agentCancelEventSchema,
   agentShutdownEventSchema,
   agentSettingsEventSchema,
   agentModelsRequestEventSchema,
   agentNewSessionRequestEventSchema,
+  // 只发回声明了此能力的原 Bridge。一次 Hive MCP tools/list 回包中的工具数和定义数组的 UTF-8 字节数。
+  z
+    .object({
+      type: z.literal("agent.mcp-tool-stats"),
+      count: z.number().int().nonnegative().safe(),
+      bytes: z.number().int().min(2).safe(),
+    })
+    .strict(),
   z.object({
     type: z.literal("git.publish"),
     requestId: z.string().uuid(),
@@ -2014,6 +2106,7 @@ export const serverEventSchema = z.discriminatedUnion("type", [
 ]);
 
 export const messagesResponseSchema = z.object({
+  sessionSource: chatMessageSchema.optional(),
   messages: z.array(chatMessageSchema),
   latestSeq: z.number().int().nonnegative(),
   /** 房间现存最早一条的 seq（没有消息为 0）：网页往上翻时据此判断是否已经到最早。旧服务端不带 */
@@ -2639,6 +2732,21 @@ export const localAgentStatusSchema = z.enum([
   "crashed",
 ]);
 
+/** 成员菜单的确认只对打开时的房间成员、连接和本机进程有效。 */
+export const removeAgentMemberRequestSchema = z
+  .object({
+    scope: z.enum(["room", "all"]),
+    roomId: roomIdSchema,
+    memberId: z.string().uuid(),
+    revision: z.string().uuid(),
+    memberStatus: participantStatusSchema,
+    status: localAgentStatusSchema,
+    pid: z.number().int().nullable(),
+    startedAt: z.string().datetime().nullable(),
+  })
+  .strict();
+export type RemoveAgentMemberRequest = z.infer<typeof removeAgentMemberRequestSchema>;
+
 /** 本机 Agent 的名字：接入和改名共用；字母、数字、_ . -，最长 32 */
 export const localAgentNameSchema = z
   .string()
@@ -2647,7 +2755,13 @@ export const localAgentNameSchema = z
   .max(32)
   .regex(/^[\p{L}\p{N}_.-]+$/u);
 
-/** 本机 Claude 的来源。cli 留给旧成员和明确跟随终端的人，default 只跟随 Hive。 */
+export const googleAgentProviderSchema = z.enum(["agy", "gemini"]);
+export type GoogleAgentProvider = z.infer<typeof googleAgentProviderSchema>;
+export function isGoogleAgent(provider: unknown): provider is GoogleAgentProvider {
+  return provider === "agy" || provider === "gemini";
+}
+const hiveToolsSchema = z.enum(["full", "compact"]);
+/** cli 沿用终端，official 使用已有登录，default 仅 Claude 可以跟随 Hive 默认。 */
 export const runtimeProfileIdSchema = z.union([
   z.literal("cli"),
   z.literal("official"),
@@ -2666,6 +2780,7 @@ export const createLocalAgentRequestSchema = z.object({
   roomScope: agentRoomScopeSchema.optional(),
   provider: localAgentProviderSchema,
   name: localAgentNameSchema,
+  hiveTools: hiveToolsSchema.optional(),
   profileId: agentProfileIdSchema.optional(),
   access: localAgentAccessSchema,
   /** 只改发起接入的房间。重新接入时省略即保留，显式空串恢复默认。 */
@@ -2679,6 +2794,9 @@ export const createLocalAgentRequestSchema = z.object({
 });
 
 export const localAgentSchema = z.object({
+  hiveTools: hiveToolsSchema.optional(),
+  /** 配置更新后隔离模型列表的版本标记，只有 ID，无凭据。 */
+  profileRevision: z.string().optional(),
   inheritHistory: z.boolean().optional(),
   profileId: agentProfileIdSchema.optional(),
   resolvedProfileId: runtimeProfileIdSchema.optional(),
@@ -2760,6 +2878,9 @@ export const localAgentAutoUpdateSchema = z.object({ enabled: z.boolean() });
 
 export const updateLocalAgentSettingsRequestSchema = z
   .object({
+    /** 保存模型时携带选取该模型时的认证版本。 */
+    profileRevision: z.string().min(1).max(128).optional(),
+    hiveTools: hiveToolsSchema.optional(),
     profileId: agentProfileIdSchema.optional(),
     mcpDisabled: z.array(z.string().trim().min(1).max(200)).max(200).optional(),
     autoSteer: z.boolean().optional(),
@@ -2780,6 +2901,7 @@ export const updateLocalAgentSettingsRequestSchema = z
   })
   .refine(
     (value) =>
+      value.hiveTools !== undefined ||
       value.profileId !== undefined ||
       value.access !== undefined ||
       value.cwd !== undefined ||
@@ -3206,6 +3328,7 @@ export type UpdateRuntimeCredentialsRequest = z.infer<typeof updateRuntimeCreden
  */
 const claudeAuthSchema = z.enum(["auto", "api-key", "bearer"]);
 export const runtimeProfileSchema = z.object({
+  revision: z.string().optional(),
   claudeAuth: claudeAuthSchema.optional(),
   id: z.string(),
   name: z.string(),
@@ -3231,9 +3354,15 @@ export const ccSwitchProviderSchema = z.object({
   /** 地址和 key 已经存在这里了 */
   imported: z.boolean(),
 });
+// agy、Gemini 只管理 Hive 的 API 配置，绝不进入改写终端配置的路由。
+export const runtimeProfileProviderSchema = z.union([
+  runtimeCredentialProviderSchema,
+  googleAgentProviderSchema,
+]);
+export type RuntimeProfileProvider = z.infer<typeof runtimeProfileProviderSchema>;
 export const runtimeProfilesSchema = z.object({
   hiveDefault: runtimeProfileIdSchema.optional(),
-  provider: runtimeCredentialProviderSchema,
+  provider: runtimeProfileProviderSchema,
   profiles: z.array(runtimeProfileSchema),
   /** 官方订阅（账号登录）：只有 Claude Code、Codex 有 */
   official: z

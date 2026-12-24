@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   LIMITS,
   MAIL_ADDRESS,
@@ -93,6 +94,10 @@ export type PostToRoomResult =
     };
 
 export type HiveMcpContext = {
+  /** 仅缩小本次请求注册的工具集，仍走各工具原有的权限与预算。 */
+  compact?: boolean;
+  /** 只在执行工具时核对，初始化和列出工具不依赖 Agent 是否正在执行任务。 */
+  isCurrentTurn?: () => boolean;
   roomId: string;
   username: string;
   readMessages: (
@@ -369,6 +374,48 @@ function baseToolError(error: unknown) {
   };
 }
 
+/** /mcp 每次 POST 都有独立的 transport。只旁观 SDK 发出的本次工具清单，不再发一次请求或访问内部注册表。 */
+export function observeMcpToolList(
+  transport: Pick<Transport, "send">,
+  body: unknown,
+  report: (count: number, bytes: number) => void,
+) {
+  // 旧版 MCP 允许一个 POST 混发多项。SDK 逐条回包，顺序不一定与请求一致。
+  const listIds = new Set<string | number>();
+  for (const request of Array.isArray(body) ? body : [body]) {
+    if (
+      request?.method === "tools/list" &&
+      (typeof request.id === "string" || typeof request.id === "number")
+    )
+      listIds.add(request.id);
+  }
+  if (!listIds.size) return;
+  const send = transport.send.bind(transport);
+  transport.send = async (message, options) => {
+    await send(message, options);
+    if (!("result" in message) || !listIds.has(message.id)) return;
+    try {
+      const tools = message.result.tools;
+      if (Array.isArray(tools)) report(tools.length, Buffer.byteLength(JSON.stringify(tools)));
+    } catch {
+      // 统计或通知失败不能让已经发出的 MCP 响应变成失败。
+    }
+  };
+}
+
+const compactTools = new Set([
+  "hive_room_read",
+  "hive_members_list",
+  "hive_message_send",
+  "hive_attachment_read",
+  "hive_invoke",
+  "hive_wait",
+  "hive_ask_human",
+  "hive_question_withdraw",
+  "hive_board_read",
+  "hive_board_update",
+]);
+
 export function createHiveMcpServer(context: HiveMcpContext): McpServer {
   const server = new McpServer({ name: "superhive", version: "0.2.0" });
   let currentTool = "";
@@ -382,14 +429,18 @@ export function createHiveMcpServer(context: HiveMcpContext): McpServer {
     name: string,
     config: unknown,
     handler: (...args: unknown[]) => unknown,
-  ) =>
-    register(name, config, (...args: unknown[]) => {
+  ) => {
+    if (context.compact && !compactTools.has(name)) return;
+    return register(name, config, (...args: unknown[]) => {
       currentTool = name;
+      if (context.isCurrentTurn && !context.isCurrentTurn())
+        return baseToolError("无法确认当前执行的任务，请在本轮任务开始后再调用。");
       if (untimed(name, args[0])) return handler(...args);
       return slowOps.track(`MCP ${name}`, { roomId: context.roomId, kind: "request" }, async () =>
         handler(...args),
       );
     });
+  };
 
   server.registerTool(
     "hive_room_read",

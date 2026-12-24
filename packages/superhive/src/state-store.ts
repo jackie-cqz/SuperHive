@@ -30,18 +30,22 @@ export type ToolHistory = {
 export type AgentState = {
   /** 本机 Claude 的接入来源版本，绝不含凭据。 */
   claudeProfile?: string;
+  /** 运行时、来源版本和工具档位，不含网关地址和密钥。 */
+  googleProfile?: string;
   serverUrl: string;
   roomId: string;
   username: string;
   threadId?: string;
   /**
    * 当前会话属于哪一道（见 docs/research/task-scoped-sessions.md）：没有就是房间主对话 main，
-   * 否则是开启那件子任务的委派调用 ID。别的道的会话收在 parkedSessions 里。
+   * 子会话以 session/编号/ 开头，委派再按调用 ID 分道。别的道的会话收在 parkedSessions 里。
    */
   lane?: string;
   lastProcessedSeq: number;
-  /** 首次加入的快照下界（不含），只用于首轮提示，绝不作为任务补拉游标。 */
-  joinHistoryAfterSeq?: number;
+  /** 房间全局游标用来补派，提示词另按主对话、各子会话分别增量读取。 */
+  roomSessionSeqs?: Record<string, number>;
+  /** 首次入房快照的范围 (afterSeq, throughSeq]，各会话独立接话后改用自己的游标。 */
+  joinHistory?: { afterSeq: number; throughSeq: number };
   processedMessageIds: string[];
   /** 已处理消息的原派发轮次，只存第二轮及以后。终态确认后仍可能收到停止请求。 */
   processedAttempts?: Record<string, number>;
@@ -119,7 +123,7 @@ export type AgentState = {
   /** 当前会话有多长：决定主道要不要换新（见 lane-renewal.ts） */
   sessionStats?: SessionStats;
   /**
-   * 换到别的任务目录时先收起来的会话（每个目录一段，最多 8 段）：回到原目录时接回，
+   * 换到别的任务目录时先收起来的会话（每个房间对话分别保留自己的目录和委派）：回到原目录时接回，
    * 不用丢掉原来那段对话。开了新话题后收起的作废。
    */
   parkedSessions?: ParkedSession[];

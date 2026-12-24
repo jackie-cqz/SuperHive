@@ -622,6 +622,108 @@ describe("AcpResponder", () => {
     expect(ignored).toHaveBeenCalledWith("high", []);
   });
 
+  it("clears cached efforts when switching to a model without thought_level and restores them when switching back", async () => {
+    const thoughtLevel = (values: string[], current: string) => ({
+      id: "thought_level",
+      category: "thought_level",
+      currentValue: current,
+      options: values.map((value) => ({ value, name: value })),
+    });
+    const modelOption = (current: string) => ({
+      id: "model",
+      category: "model",
+      currentValue: current,
+      options: [{ value: "gemini-4-neon" }, { value: "gemini-pro-orchestrator-neon" }],
+    });
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/new": ok({
+          sessionId: "ses-agy",
+          configOptions: [
+            modelOption("gemini-4-neon"),
+            thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+          ],
+        }),
+        "session/set_config_option": (message, agent) => {
+          if (message.params.configId === "model") {
+            const next = message.params.value;
+            return agent.emit({
+              id: message.id,
+              result: {
+                configOptions:
+                  next === "gemini-pro-orchestrator-neon"
+                    ? [modelOption(next)]
+                    : [modelOption(next), thoughtLevel(["low", "medium", "high", "xhigh"], "high")],
+              },
+            });
+          }
+          agent.emit({ id: message.id, result: {} });
+        },
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "done" },
+          });
+          agent.emit({
+            id: message.id,
+            result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } },
+          });
+        },
+      }),
+    );
+    const switches = () =>
+      agents[0]!
+        .requests("session/set_config_option")
+        .map((message: any) => `${message.params.configId}=${message.params.value}`);
+
+    // 第一轮把 gemini-4-neon 切到 low
+    const usage1 = vi.fn();
+    await responder.reply({ instructions: "rules", prompt: "a", effort: "low", onUsage: usage1 });
+    expect(switches()).toEqual(["thought_level=low"]);
+    expect(usage1).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "low" }),
+    );
+
+    // 第二轮切到没有 thought_level 的 Orchestrator 并带 effort：不发无效 thought_level、触发 ignored、用量不带旧 effort
+    const ignored = vi.fn();
+    const usage2 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "b",
+      threadId: "ses-agy",
+      model: "gemini-pro-orchestrator-neon",
+      effort: "high",
+      onEffortIgnored: ignored,
+      onUsage: usage2,
+    });
+    expect(ignored).toHaveBeenCalledWith("high", []);
+    expect(switches()).toEqual(["thought_level=low", "model=gemini-pro-orchestrator-neon"]);
+    expect(usage2).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-pro-orchestrator-neon" }),
+    );
+    expect(usage2.mock.calls[0]![0]).not.toHaveProperty("effort");
+
+    // 第三轮切回 gemini-4-neon 并指定 xhigh：恢复 thought_level 选项并正确切换
+    const usage3 = vi.fn();
+    await responder.reply({
+      instructions: "rules",
+      prompt: "c",
+      threadId: "ses-agy",
+      model: "gemini-4-neon",
+      effort: "xhigh",
+      onUsage: usage3,
+    });
+    expect(switches()).toEqual([
+      "thought_level=low",
+      "model=gemini-pro-orchestrator-neon",
+      "model=gemini-4-neon",
+      "thought_level=xhigh",
+    ]);
+    expect(usage3).toHaveBeenCalledWith(
+      expect.objectContaining({ model: "gemini-4-neon", effort: "xhigh" }),
+    );
+  });
+
   it("ends an idle agent process and restores the session in a fresh one next time", async () => {
     const { responder, agents, createTransport, log } = setup(
       defaultHandlers(),
@@ -1436,6 +1538,101 @@ describe("AcpResponder extension requests and agents without session restore", (
     ).resolves.toEqual({ text: "done", threadId: "ses-new" });
     expect(agents[0]!.methods()).toEqual(["initialize", "session/new", "session/prompt"]);
     expect(agents[0]!.request("session/prompt")?.params.prompt[0].text).toBe("rules\n\n---\n\nhi");
+  });
+
+  it("drops cached session state after AgentSessionInvalidError and sanitizes noisy pre-tool text", async () => {
+    let promptCount = 0;
+    const traces: unknown[] = [];
+    const { responder, agents } = setup(
+      defaultHandlers({
+        "session/resume": ok({}),
+        "session/prompt": (message, agent) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            agent.update(message.params.sessionId, text("⚠ Model produced invalid output.\n"));
+            agent.update(message.params.sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "t1",
+              title: "Read a.ts",
+              kind: "read",
+            });
+            agent.update(
+              message.params.sessionId,
+              text("⚠ Model produced invalid output.\n真实结果"),
+            );
+            agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+            return;
+          }
+          if (promptCount === 2) {
+            agent.emit({
+              id: message.id,
+              error: { code: -32603, message: "Failed to rebuild agent: missing state" },
+            });
+            return;
+          }
+          agent.update(message.params.sessionId, text("recovered"));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/, ""),
+      },
+    );
+
+    await expect(
+      responder.reply({
+        instructions: "rules",
+        prompt: "first",
+        onTrace: (step) => traces.push(step),
+      }),
+    ).resolves.toEqual({ text: "真实结果", threadId: "ses-new" });
+    // 工具调用前的内部重试提示不能进 trace
+    expect(traces.filter((step: any) => step.kind === "text")).toEqual([]);
+
+    // 第二轮在同一进程里返回 Failed to rebuild agent -> 会话失效并清掉 loadedSessions 缓存
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "second", threadId: "ses-new" }),
+    ).rejects.toBeInstanceOf(AgentSessionInvalidError);
+
+    // 同一进程随后如果再传这个旧 threadId，不会直接 session/reuse，而是尝试 session/resume
+    await expect(
+      responder.reply({ instructions: "rules", prompt: "third", threadId: "ses-new" }),
+    ).resolves.toEqual({ text: "recovered", threadId: "ses-new" });
+    expect(agents[0]!.methods()).toEqual([
+      "initialize",
+      "session/new",
+      "session/prompt",
+      "session/prompt",
+      "session/resume",
+      "session/prompt",
+    ]);
+  });
+
+  it("does not fall back to pre-tool transition text when post-tool output is only a stripped retry notice", async () => {
+    const { responder } = setup(
+      defaultHandlers({
+        "session/prompt": (message, agent) => {
+          agent.update(message.params.sessionId, text("我先读一下文件。"));
+          agent.update(message.params.sessionId, {
+            sessionUpdate: "tool_call",
+            toolCallId: "t1",
+            title: "Read a.ts",
+            kind: "read",
+          });
+          agent.update(message.params.sessionId, text("⚠ Model produced invalid output."));
+          agent.emit({ id: message.id, result: { stopReason: "end_turn" } });
+        },
+      }),
+      {
+        sanitizeReply: (value) =>
+          value.replace(/^(?:\s*⚠\s*Model produced invalid output\.\s*)+/i, ""),
+      },
+    );
+
+    await expect(responder.reply({ instructions: "rules", prompt: "hi" })).rejects.toThrow(
+      "没有返回可发送的文本",
+    );
   });
 });
 

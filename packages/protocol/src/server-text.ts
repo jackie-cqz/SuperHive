@@ -1169,8 +1169,16 @@ export const serverTexts = {
     en: "You're uploading too often. Try again in a moment.",
   },
   "error.attachment.roomQuota": {
-    zh: "这个房间的附件空间已满，请撤回不需要的附件。",
-    en: "This room's attachment storage is full. Unsend attachments you no longer need.",
+    zh: "房间附件空间不足，房主可在房间设置里提高上限或清理旧附件。",
+    en: "Not enough attachment space. The owner can raise the limit or clear older attachments in room settings.",
+  },
+  "error.attachment.belowUsage": {
+    zh: "上限不能低于当前用量，请先清理旧附件或提高上限。",
+    en: "The limit is below current usage. Clear older attachments or raise the limit.",
+  },
+  "error.attachment.previewChanged": {
+    zh: "可清理的附件已变化，请重新预览。",
+    en: "The attachments have changed. Review the updated preview before clearing.",
   },
   "error.attachment.sentElsewhere": {
     zh: "附件已随另一条消息发出，请重新上传。",
@@ -1808,6 +1816,14 @@ export const serverTexts = {
     zh: "不能在网页上切换：{reason}",
     en: "Can't switch here: {reason}",
   },
+  "error.runtimeProfiles.googleLocalOnly": {
+    zh: "带入其他房间需要沿用 CLI 并完整加载 Hive 工具。请在成员设置中确认这两项已生效。",
+    en: "To bring this agent into another room, select CLI authentication and the full Hive tool list in agent settings and wait for both to take effect.",
+  },
+  "error.runtimeProfiles.changed": {
+    zh: "认证配置已更新，请刷新成员设置后重新选择模型。",
+    en: "Authentication changed. Refresh agent settings and select a model again.",
+  },
   "error.runtimeProfiles.localOnly": {
     zh: "独立配置仅在本机接入时使用。带进其他房间请改选使用终端配置的 Agent。",
     en: "Remote joins require an agent using the terminal configuration.",
@@ -1984,6 +2000,10 @@ export const serverTexts = {
   "error.localAgent.configChanged": {
     zh: "Agent 的配置在批准后变了，已停下没有启动，请重新申请批准。",
     en: "The agent's configuration changed after approval, so it was stopped instead of started. Request approval again.",
+  },
+  "error.localAgent.memberChanged": {
+    zh: "无法确认这个成员仍对应原来的本机 Agent，请重新打开成员菜单。",
+    en: "This member could not be matched to the same local agent. Reopen the member menu.",
   },
   "error.localAgent.cwdAbsolute": {
     zh: "工作目录需要是绝对路径，例如 /Users/me/project。",
@@ -2475,6 +2495,22 @@ export const serverTexts = {
   "error.room.pruneBusy": {
     zh: "正在删除这个房间的旧消息，等这一批删完再试。",
     en: "Old messages in this room are being deleted. Try again when this batch is done.",
+  },
+  "error.session.missing": {
+    zh: "这个子话题已不存在。",
+    en: "This session no longer exists.",
+  },
+  "error.session.changed": {
+    zh: "子话题的消息有变化，请查看后再删除。",
+    en: "Messages have changed. Review the session before deleting it.",
+  },
+  "error.session.busy": {
+    zh: "请先处理子话题中未完成的任务、提问或申请。",
+    en: "Finish pending tasks, questions or approvals in this session first.",
+  },
+  "error.session.linked": {
+    zh: "请先处理关联的定时任务、待办或进行中的白板事项。",
+    en: "Resolve linked schedules, to-dos or active whiteboard items first.",
   },
   "error.storage.compactSpace": {
     zh: "磁盘空余空间不够整理数据库，先腾出一些空间再试。",

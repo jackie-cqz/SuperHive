@@ -227,7 +227,11 @@ describe("local agent routes", () => {
       await close?.();
       rmSync(home, { recursive: true, force: true });
     };
-    const call = (url: string, method: "PUT" | "GET" | "POST", payload?: Record<string, unknown>) =>
+    const call = (
+      url: string,
+      method: "PUT" | "GET" | "POST" | "DELETE",
+      payload?: Record<string, unknown>,
+    ) =>
       app.inject({
         url: "/api/local/" + url,
         headers: owner,
@@ -259,6 +263,149 @@ describe("local agent routes", () => {
     };
     return { home, app, spawner, listModels, call, setDefault, company, profiles, create };
   }
+
+  it("checks explicit Gemini models in the member workspace and invalidates updated project policy", async () => {
+    const { home, call, listModels } = await profileFixture();
+    const dir = path.join(home, "workspace");
+    mkdirSync(dir);
+    const created = await call("agents", "POST", {
+      name: "gem",
+      provider: "gemini",
+      access: "workspace",
+      cwd: dir,
+      profileId: "official",
+    });
+    expect(created.statusCode).toBe(201);
+    const preview = (cwd: string) =>
+      call("launch-models", "POST", { provider: "gemini", profileId: "official", cwd });
+    expect((await preview(home)).statusCode).toBe(200);
+    expect((await preview(dir)).statusCode).toBe(200);
+    const models = () => call("agents/" + created.json().agent.id + "/models", "GET");
+    await models();
+    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(listModels).toHaveBeenLastCalledWith("gemini", {
+      profileId: "official",
+      cwd: realpathSync(dir),
+    });
+    mkdirSync(path.join(dir, ".gemini"));
+    writeFileSync(path.join(dir, ".gemini", "settings.json"), "{}");
+    await models();
+    expect(listModels).toHaveBeenCalledTimes(3);
+    await preview(home);
+    expect(listModels).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["agy", "gemini"] as const)(
+    "keeps %s profiles out of CLI settings and other model sources",
+    async (provider) => {
+      const { call, spawner, company, listModels, home } = await profileFixture();
+      const url = "runtime-config/" + provider + "/profiles";
+      const key = "example-synthetic-123456789";
+      const input = { name: "gateway", baseUrl: "https://api.example/path", apiKey: key };
+      const added = await call(url, "POST", input);
+      expect(added.statusCode).toBe(200);
+      expect(added.body).not.toContain(key);
+      const profileId = added.json().profiles.profiles[0].id as string;
+      const other = provider === "agy" ? "gemini" : "agy";
+      expect(
+        (await call("runtime-config/" + other + "/profiles", "GET")).json().profiles.profiles,
+      ).toHaveLength(0);
+      expect((await call(url + "/switch", "POST", { profileId })).statusCode).toBe(400);
+      expect(
+        (await call(url, "POST", { ...input, baseUrl: "https://u:p@api.example/" })).statusCode,
+      ).toBe(400);
+      expect((await call(url, "POST", { name: "copy", fromCurrent: true })).statusCode).toBe(400);
+      for (const [runtime, id] of [
+        [other, profileId],
+        [provider, company],
+        [provider, "default"],
+      ]) {
+        expect(
+          (await call("launch-models", "POST", { provider: runtime, profileId: id })).statusCode,
+        ).toBeGreaterThanOrEqual(400);
+      }
+      const base = { provider, access: "read-only" };
+      const created = await call("agents", "POST", {
+        ...base,
+        name: "api",
+        profileId,
+        model: "fixed-id",
+        hiveTools: "compact",
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.body).not.toContain(key);
+      const id = "agents/" + String(created.json().agent.id);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(1));
+      const child = spawner.children[0]!;
+      expect(child.env).toMatchObject({
+        GEMINI_API_KEY: key,
+        GOOGLE_GEMINI_BASE_URL: input.baseUrl,
+      });
+      expect(child.args).toContain("--google-profile=" + provider + ":" + profileId + ":compact");
+      expect(child.args.join(" ")).not.toContain(key);
+      expect((await call(url + "/" + profileId, "DELETE")).statusCode).toBe(409);
+      for (const source of [profileId, "official", "cli", profileId, "official"]) {
+        expect(
+          (await call("launch-models", "POST", { provider, profileId: source })).statusCode,
+        ).toBe(200);
+      }
+      expect(listModels).toHaveBeenCalledTimes(3);
+      expect(listModels.mock.calls.map(([, ctx]) => ctx.profileId)).toEqual([
+        profileId,
+        "official",
+        undefined,
+      ]);
+      await call(url + "/" + profileId, "PUT", { name: "new name" });
+      expect(child.signals).toHaveLength(0);
+      const rotated = await call(url + "/" + profileId, "PUT", { apiKey: "second-synthetic-key" });
+      expect(rotated.statusCode).toBe(200);
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(2));
+      const replacement = spawner.children[1]!;
+      expect(replacement.env.GEMINI_API_KEY).toBe("second-synthetic-key");
+      expect(replacement.args.join(" ")).toContain(provider + ":" + profileId + ".");
+      await call(id + "/models", "GET");
+      expect(listModels).toHaveBeenCalledTimes(4);
+      const save = (revision?: string) =>
+        call(id + "/settings", "PUT", { model: "gateway-model", profileRevision: revision });
+      const rejected = async (revision?: string) => {
+        const response = await save(revision);
+        expect(response.statusCode).toBe(409);
+        expect(response.json().code).toBe("RUNTIME_PROFILE_CHANGED");
+        expect(
+          JSON.parse(
+            readFileSync(path.join(home, "agents", created.json().agent.id + ".json"), "utf8"),
+          ).model,
+        ).toBeUndefined();
+      };
+      await rejected(created.json().agent.profileRevision);
+      await rejected();
+      const revision = (await call("agents", "GET"))
+        .json()
+        .agents.find((a: { name: string }) => a.name === "api").profileRevision;
+      expect(revision).not.toBe(created.json().agent.profileRevision);
+      expect((await save(revision)).statusCode).toBe(200);
+      const switched = await call(id + "/settings", "PUT", {
+        profileId: "official",
+        hiveTools: "full",
+      });
+      expect(switched.statusCode).toBe(200);
+      expect(switched.json().agent).toMatchObject({
+        model: null,
+        profileId: "official",
+        hiveTools: "full",
+      });
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(3));
+      await rejected(revision);
+      await rejected();
+      expect(spawner.children[2]!.args).toContain("--google-profile=" + provider + ":official");
+      expect(spawner.children[2]!.env).not.toHaveProperty("GEMINI_API_KEY");
+      expect((await call(url + "/" + profileId, "DELETE")).statusCode).toBe(200);
+      const legacy = await call("agents", "POST", { ...base, name: "legacy" });
+      expect(legacy.json().agent).toMatchObject({ profileId: "cli", hiveTools: "full" });
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(4));
+      expect(spawner.children[3]!.args.join(" ")).not.toContain("google-profile");
+    },
+  );
 
   it.each(["settings.json", "settings.local.json"])(
     "rejects the entire default change on a conflict in %s",
@@ -973,8 +1120,10 @@ describe("local agent routes", () => {
     expect(child.args.join(" ")).not.toContain("join-token");
     expect(child.env).toEqual({
       HIVE_AGENT_TOKEN: "join-token",
+      HIVE_AGENT_LAUNCH_ID: expect.stringMatching(/^[\da-f-]{36}$/),
       HIVE_SUPERVISOR_PID: String(process.pid),
     });
+    expect(child.args.join(" ")).not.toContain(child.env.HIVE_AGENT_LAUNCH_ID);
 
     child.print("[hive] 已加入 #general\n[hive] 正在处理");
     const logs = await app.inject({
@@ -1245,6 +1394,61 @@ describe("local agent routes", () => {
     expect((await open()).cliEffort.layers[0].effort).toBe("high");
     expect(listModels).toHaveBeenCalledTimes(1);
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("saves and clears reasoning effort for local agy agents in the settings file without restarting", async () => {
+    const settingsDir = mkdtempSync(path.join(tmpdir(), "hive-agy-effort-"));
+    const listModels = vi.fn(async () => ({
+      source: "runtime" as const,
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          isDefault: true,
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "high",
+        },
+        { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", efforts: [] },
+      ],
+      efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+    }));
+    try {
+      const { app, owner, spawner } = await setup({ settingsDir, listModels });
+      const created = await app.inject({
+        method: "POST",
+        url: "/api/local/agents",
+        headers: owner,
+        payload: { provider: "agy", name: "rd-agy-test", access: "read-only" },
+      });
+      const id = created.json().agent.id as string;
+      await vi.waitFor(() => expect(spawner.children).toHaveLength(1));
+      const file = spawner.children[0]!.args.find((arg) =>
+        arg.startsWith("--agent-settings="),
+      )!.slice("--agent-settings=".length);
+
+      const updated = await app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${id}/settings`,
+        headers: owner,
+        payload: { effort: "xhigh" },
+      });
+      expect(updated.statusCode).toBe(200);
+      expect(updated.json().agent.effort).toBe("xhigh");
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ mcpDisabled: [], effort: "xhigh" });
+      expect(spawner.children).toHaveLength(1);
+
+      const cleared = await app.inject({
+        method: "PUT",
+        url: `/api/local/agents/${id}/settings`,
+        headers: owner,
+        payload: { effort: null },
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().agent.effort).toBeNull();
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ mcpDisabled: [] });
+    } finally {
+      rmSync(settingsDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps the model in the settings file so a change applies on the next turn without a restart", async () => {
@@ -2063,6 +2267,144 @@ describe("LocalAgentSupervisor", () => {
     return { supervisor, spawner, timers, advance: (ms: number) => (now += ms) };
   }
 
+  describe.each(["agy", "gemini"] as const)("%s busy handover", (provider) => {
+    it.each(["official", "rotate", "undo", "tools"])(
+      "protects the running model during %s",
+      async (scenario) => {
+        const database = new HiveDatabase(":memory:");
+        const home = mkdtempSync(path.join(tmpdir(), "hive-google-handover-"));
+        try {
+          const store = new RuntimeProfileStore({
+            db: database.connection(),
+            box: new SecretBox(Buffer.alloc(32, 7)),
+            credentials: new RuntimeCredentialStore({ home, env: {} }),
+          });
+          const gateway = store.create(provider, {
+            name: "Work",
+            baseUrl: "https://company.example",
+            apiKey: "example-work",
+          });
+          const busy = new Set(["worker"]);
+          const options = {
+            runtimeProfiles: store,
+            settingsDir: home,
+            findStrays: async () => [],
+            busyAgentNames: () => busy,
+          };
+          const first = supervisorWith(database, options);
+          const { id } = first.supervisor.create({
+            name: "worker",
+            provider,
+            access: "read-only",
+            profileId: gateway,
+            hiveTools: "compact",
+            model: "old",
+          });
+          const fileModel = () =>
+            JSON.parse(readFileSync(path.join(home, id + ".json"), "utf8")).model;
+          await vi.waitFor(() => expect(first.spawner.children).toHaveLength(1));
+          const child = first.spawner.children[0]!;
+          if (scenario === "rotate") {
+            store.update(provider, gateway, { apiKey: "rotated-example" });
+            first.supervisor.googleProfilesChanged(provider, gateway, true);
+          } else if (scenario === "tools")
+            first.supervisor.updateSettings(id, { hiveTools: "full" });
+          else first.supervisor.updateSettings(id, { profileId: "official" });
+          first.supervisor.detach();
+          const adopted = Object.assign(new FakeChild(child.pid, "node", child.args, {}), {
+            commandLine: child.args.join(" "),
+          });
+          const second = supervisorWith(database, { ...options, adopt: async () => adopted });
+          await second.supervisor.start();
+          const { supervisor } = second;
+          expect(supervisor.get(id).profilePendingRestart).toBe(true);
+          supervisor.updateSettings(id, { model: "next" });
+          expect(fileModel()).toBe(scenario === "tools" ? "next" : "old");
+          expect(adopted.signals).toEqual([]);
+          if (scenario === "undo") {
+            const restored = supervisor.updateSettings(id, { profileId: gateway });
+            expect(restored.model).toBe("old");
+            expect(restored.profilePendingRestart).toBeFalsy();
+            expect(fileModel()).toBe("old");
+          }
+          busy.clear();
+          await supervisor.checkUpdates();
+          if (scenario === "undo") expect(second.spawner.children).toHaveLength(0);
+          else {
+            await vi.waitFor(() => expect(second.spawner.children).toHaveLength(1));
+            expect(fileModel()).toBe("next");
+          }
+          await supervisor.shutdown();
+        } finally {
+          database.close();
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+    );
+  });
+
+  it.each(["agy", "gemini"] as const)(
+    "keeps the running %s model until idle and never restores it after a credential change",
+    async (provider) => {
+      const database = new HiveDatabase(":memory:");
+      const home = mkdtempSync(path.join(tmpdir(), "hive-google-models-"));
+      try {
+        const store = new RuntimeProfileStore({
+          db: database.connection(),
+          box: new SecretBox(Buffer.alloc(32, 7)),
+          credentials: new RuntimeCredentialStore({ home, env: {} }),
+        });
+        const gateway = store.create(provider, {
+          name: "Work",
+          baseUrl: "https://company.example",
+          apiKey: "example-work",
+        });
+        const busy = new Set(["worker"]);
+        const {
+          supervisor,
+          spawner: { children },
+        } = supervisorWith(database, {
+          runtimeProfiles: store,
+          settingsDir: home,
+          findStrays: async () => [],
+          busyAgentNames: () => busy,
+        });
+        const { id } = supervisor.create({
+          name: "worker",
+          provider,
+          access: "read-only",
+          profileId: gateway,
+          model: "first-only",
+        });
+        const fileModel = () =>
+          JSON.parse(readFileSync(path.join(home, id + ".json"), "utf8")).model;
+        await vi.waitFor(() => expect(children).toHaveLength(1));
+        supervisor.updateSettings(id, { profileId: "official" });
+        expect(supervisor.updateSettings(id, { profileId: gateway }).model).toBe("first-only");
+        expect(supervisor.get(id).profilePendingRestart).toBeFalsy();
+        supervisor.updateSettings(id, { profileId: "official", hiveTools: "compact" });
+        store.update(provider, gateway, { apiKey: "rotated-work" });
+        supervisor.googleProfilesChanged(provider, gateway, true);
+        const pending = supervisor.updateSettings(id, { profileId: gateway });
+        expect(pending).toMatchObject({ model: null, profilePendingRestart: true });
+        expect(children).toHaveLength(1);
+        expect(fileModel()).toBe("first-only");
+        busy.clear();
+        await supervisor.checkUpdates();
+        await vi.waitFor(() => expect(children).toHaveLength(2));
+        expect(fileModel()).toBeUndefined();
+        expect(children[1]!.env.GEMINI_API_KEY).toBe("rotated-work");
+        expect(children[1]!.args).toContain(
+          "--google-profile=" + provider + ":" + store.profileStamp(provider, gateway) + ":compact",
+        );
+        await supervisor.shutdown();
+      } finally {
+        database.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each(["busy", "idle", "stopped"])(
     "resets vendor models for both fixed and following %s agents",
     async (phase) => {
@@ -2329,6 +2671,7 @@ describe("LocalAgentSupervisor", () => {
     expect(spawner.children[0]!.env).toEqual({
       PATH: "/usr/bin:/bin:/Users/rd/.kimi-code/bin",
       HIVE_AGENT_TOKEN: "join-token",
+      HIVE_AGENT_LAUNCH_ID: expect.stringMatching(/^[\da-f-]{36}$/),
       HIVE_SUPERVISOR_PID: String(process.pid),
     });
 
@@ -2771,6 +3114,8 @@ describe("LocalAgentSupervisor", () => {
     const first = supervisorWith(database);
     const agent = first.supervisor.create({ provider: "omp", name: "rd-omp", access: "read-only" });
     const child = first.spawner.children[0]!;
+    const launch = child.env.HIVE_AGENT_LAUNCH_ID!;
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBe(agent.id);
     // 换代：只停止跟踪，不结束进程；进程号留在库里
     first.supervisor.detach();
     expect(child.signals).toEqual([]);
@@ -2785,12 +3130,18 @@ describe("LocalAgentSupervisor", () => {
     expect(second.spawner.spawn).not.toHaveBeenCalled();
     expect(second.supervisor.get(agent.id).pid).toBe(child.pid);
     expect(second.supervisor.logs(agent.id).join("\n")).toContain("接管仍在运行的 rd-omp");
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBe(agent.id);
 
     // 接管来的进程退出后照常按崩溃处理并重启
     adopted.exit(1);
     expect(second.supervisor.get(agent.id).status).toBe("restarting");
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBeUndefined();
     second.timers.fireNext();
     expect(second.spawner.spawn).toHaveBeenCalledTimes(1);
+    const nextLaunch = second.spawner.children[0]!.env.HIVE_AGENT_LAUNCH_ID!;
+    expect(nextLaunch).not.toBe(launch);
+    expect(database.matchLocalLaunch(agent.name, agent.provider, nextLaunch)).toBe(agent.id);
+    expect(database.matchLocalLaunch(agent.name, agent.provider, launch)).toBeUndefined();
     database.close();
   });
 
@@ -3190,6 +3541,9 @@ describe("LocalAgentSupervisor", () => {
     const child = spawner.children[0]!;
     const windows = process.platform === "win32";
     const removing = supervisor.remove(agent.id);
+    expect(supervisor.isRemoving("RD-Claude4")).toBe(true);
+    expect(() => supervisor.startAgent(agent.id)).toThrow();
+    await expect(supervisor.remove(agent.id)).rejects.toMatchObject({ code: "LOCAL_AGENT_BUSY" });
     if (windows) {
       expect(shutdowns).toEqual(["rd-claude4"]);
       child.exit(0);
@@ -3200,6 +3554,7 @@ describe("LocalAgentSupervisor", () => {
     expect(shutdowns).toEqual(windows ? ["rd-claude4", "rd-claude4"] : ["rd-claude4"]);
     timers.fireNext();
     await removing;
+    expect(supervisor.isRemoving(agent.name)).toBe(false);
     expect(killed).toEqual([[424243, "SIGTERM"]]);
     expect(supervisor.list()).toEqual([]);
     database.close();

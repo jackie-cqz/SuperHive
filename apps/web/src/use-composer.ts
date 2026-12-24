@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
+import { sessionReadKey } from "@superhive/protocol";
 import type { ChatMessage, Invocation, Participant } from "@superhive/protocol";
 import {
   applyMention,
@@ -35,6 +36,7 @@ import type { PendingMessages, PendingPayload } from "./pending-messages";
  */
 export function useComposer({
   username,
+  sessionId,
   currentRoomId,
   currentRoomName = currentRoomId,
   participants,
@@ -53,6 +55,7 @@ export function useComposer({
 }: {
   username: string;
   currentRoomId: string;
+  sessionId?: string | undefined;
   currentRoomName?: string;
   participants: Participant[];
   messages: ChatMessage[];
@@ -84,7 +87,12 @@ export function useComposer({
   const [mentionContext, setMentionContext] = useState<MentionContext>();
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const composingRef = useRef(false);
-  const draftContextRef = useRef(`${username}:${initialRoomId()}`);
+  const quoteForMain = useRef<ChatMessage | undefined>(undefined);
+  const draftRoom = sessionReadKey(currentRoomId, sessionId);
+  const [draftContext, setDraftContext] = useState(() => `${username}:${initialRoomId()}`);
+  const references = useRef(
+    new Map<string, { answering: typeof answering; quoting: typeof quoting }>(),
+  );
   /** 纯文本模式下就是 textarea 本身；所见即所得模式下是编辑器给的同名方法 */
   const textareaRef = useRef<ComposerHandle | null>(null);
   /** 输入框：预览 Markdown 效果、展开成大输入框 */
@@ -107,7 +115,12 @@ export function useComposer({
   }, []);
   const browsingHistoryRef = useRef<string | undefined>(undefined);
   const highlightRef = useRef<HTMLDivElement>(null);
-  const attachmentQueue = useAttachmentQueue({ base, token: authToken, roomId: currentRoomId });
+  const attachmentQueue = useAttachmentQueue({
+    base,
+    token: authToken,
+    roomId: currentRoomId,
+    sessionId,
+  });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [attachmentNotice, setAttachmentNotice] = useState<string>();
   const [dragActive, setDragActive] = useState(false);
@@ -191,30 +204,58 @@ export function useComposer({
       ?.scrollIntoView({ block: "nearest" });
   }, [activeMentionId]);
 
-  useEffect(() => {
-    const contextKey = `${username}:${currentRoomId}`;
-    if (draftContextRef.current !== contextKey) {
-      draftContextRef.current = contextKey;
-      browsingHistoryRef.current = undefined;
-      setDraft(
-        username && autoSaveDraft
-          ? (localStorage.getItem(draftStorageKey(username, currentRoomId)) ?? "")
-          : "",
-      );
-      setMentionContext(undefined);
-      setQuoting(undefined);
+  // 引用和待答关系随草稿一起切换。恢复的那一帧仍是旧草稿，不能写进目标会话。
+  useLayoutEffect(() => {
+    const next = `${username}:${draftRoom}`;
+    if (draftContext === next) return;
+    if (autoSaveDraft && (quoting || answering))
+      references.current.set(draftContext, { answering, quoting });
+    else references.current.delete(draftContext);
+    const saved = autoSaveDraft ? references.current.get(next) : undefined;
+    setDraftContext(next);
+    browsingHistoryRef.current = undefined;
+    const restored =
+      username && autoSaveDraft
+        ? (localStorage.getItem(draftStorageKey(username, draftRoom)) ?? "")
+        : "";
+    const source = quoteForMain.current;
+    quoteForMain.current = undefined;
+    if (source && !sessionId && source.roomId === currentRoomId) {
+      const block = buildQuoteBlock({
+        seq: source.seq,
+        senderName: source.senderName,
+        content: source.content,
+      });
+      setDraft(insertQuote(restored, block).value);
+      setQuoting({ messageId: source.id, seq: source.seq, roomId: source.roomId });
+      window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+    } else {
+      setDraft(restored);
+      setQuoting(saved?.quoting);
     }
-  }, [autoSaveDraft, currentRoomId, username]);
+    setMentionContext(undefined);
+    setAttachmentNotice(undefined);
+    setComposerPreview(false);
+    setComposerExpanded(false);
+    setAnswering(saved?.answering);
+  }, [
+    draftContext,
+    draftRoom,
+    username,
+    autoSaveDraft,
+    answering,
+    quoting,
+    sessionId,
+    currentRoomId,
+  ]);
 
   useEffect(() => {
-    if (!username || !autoSaveDraft || draftContextRef.current !== `${username}:${currentRoomId}`) {
-      return;
-    }
-    const key = draftStorageKey(username, currentRoomId);
+    if (!username || !autoSaveDraft || draftContext !== `${username}:${draftRoom}`) return;
+    const key = draftStorageKey(username, draftRoom);
     // 方向键翻到的旧消息没改过就不算草稿，刷新后不该留在输入框里
     if (draft && draft !== browsingHistoryRef.current) localStorage.setItem(key, draft);
     else localStorage.removeItem(key);
-  }, [autoSaveDraft, currentRoomId, draft, username]);
+  }, [autoSaveDraft, draftContext, draftRoom, draft, username]);
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
@@ -280,13 +321,17 @@ export function useComposer({
     }
     if (!pending && socket?.readyState !== WebSocket.OPEN) return;
     // 回答提问时带上回复关系：服务端据此把答案交回提问的 Agent，不必再 @ 它
-    const replyTo = answering && answering.roomId === currentRoomId ? answering : undefined;
+    const replyTo =
+      answering && answering.roomId === currentRoomId && answering.sessionId === sessionId
+        ? answering
+        : undefined;
     const quoted =
       quoting && quoting.roomId === currentRoomId && draftQuotes(content, quoting.seq)
         ? quoting
         : undefined;
     const payload: PendingPayload = {
       type: "message.send",
+      ...(sessionId ? { sessionId } : {}),
       clientMessageId: createClientMessageId(),
       content,
       ...(attachmentIds.length ? { attachmentIds } : {}),
@@ -504,8 +549,12 @@ export function useComposer({
     setAnswering,
     quoting,
     quoteMessage,
+    quoteInMain: (source: ChatMessage) => {
+      quoteForMain.current = source;
+    },
     /** 房间的主 Agent（不 @ 时消息交给它）：新邮件提醒的「交给 Agent」@ 它 */
     leadAgent: currentLeadAgent,
+    draftRoom,
     draft,
     setDraft,
     mentionContext,

@@ -8,6 +8,9 @@ import {
   zhText,
   type CcSwitchProvider,
   type CreateRuntimeProfileRequest,
+  isGoogleAgent,
+  type GoogleAgentProvider,
+  type RuntimeProfileProvider,
   type RuntimeCredentialProvider,
   type RuntimeProfile,
   type RuntimeProfiles,
@@ -63,7 +66,7 @@ export type RuntimeProfileStoreOptions = {
 
 type Row = {
   id: string;
-  provider: RuntimeCredentialProvider;
+  provider: RuntimeProfileProvider;
   name: string;
   base_url: string;
   api_key: string;
@@ -102,6 +105,22 @@ const CLAUDE_LEFTOVER_ENV = [
 /** cc-switch 代理接管时写进 live 配置的 key 占位符 */
 const CC_SWITCH_PROXY_KEY = "PROXY_MANAGED";
 // 只在固定来源的进程里清掉终端可能带来的入口、模型别名和认证。大小写由 applyProxyEnv 归一。
+const googleRoute =
+  /^(?:GEMINI_(?:API_KEY|MODEL|DEFAULT_AUTH_TYPE|CLI_USE_COMPUTE_ADC|CLI_AUTH_OVERRIDE)|GOOGLE_(?:API_KEY|GEMINI_BASE_URL|VERTEX_BASE_URL|APPLICATION_CREDENTIALS|GENAI_.*|CLOUD_(?:PROJECT|PROJECT_ID|LOCATION|ACCESS_TOKEN)|OAUTH_ACCESS_TOKEN)|CLOUD_SHELL|CODE_ASSIST_ENDPOINT|AGY_CLI_(?:API_KEY|BASE_URL|AUTH.*))$/i;
+function validateGoogleApi(address: string, key: string) {
+  const url = URL.canParse(address) ? new URL(address) : undefined;
+  if (
+    !url ||
+    !["https:", "http:"].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    /[?#\\]/.test(address) ||
+    !/^[\x21-\x7e]+$/.test(key) ||
+    key === CC_SWITCH_PROXY_KEY
+  )
+    throw new HiveError("RUNTIME_PROFILE_INVALID", serverText("error.runtimeProfiles.invalid"));
+}
+
 const claudeRoute =
   /^(?:ANTHROPIC_|CLAUDE_CODE_(?:USE_|OAUTH|API_KEY|SUBAGENT_MODEL|CUSTOM_HEADERS|PROXY|BASE_URL)|CLAUDE_AI_|CLAUDE_CONFIG_DIR$|HIVE_CLAUDE_PROFILE$)/i;
 function claudeAuthEnv(auth: RuntimeProfile["claudeAuth"]) {
@@ -229,10 +248,31 @@ export class RuntimeProfileStore {
       .run(id);
   }
 
-  claudeStamp(id: string): string {
+  profileStamp(provider: "claude" | GoogleAgentProvider, id: string): string {
     if (id === "cli" || id === "official") return id;
-    const row = this.row("claude", id);
+    const row = this.row(provider, id);
     return row.revision ? id + "." + row.revision : id;
+  }
+
+  /** 只传给目标进程，不切换本机账号，不读取或改写终端的 .env。 */
+  googleLaunch(provider: GoogleAgentProvider, id: string) {
+    if (id === "cli") return undefined;
+    const set: Record<string, string> = {};
+    if (id !== "official") {
+      const row = this.row(provider, id);
+      try {
+        const key = this.key(row);
+        validateGoogleApi(row.base_url, key);
+        set.GEMINI_API_KEY = key;
+        set.GOOGLE_GEMINI_BASE_URL = row.base_url;
+      } catch {
+        throw new HiveError("RUNTIME_PROFILE_INVALID", serverText("error.runtimeProfiles.invalid"));
+      }
+    }
+    const unset = Object.keys({ ...process.env, ...this.credentials.env }).filter((k) =>
+      googleRoute.test(k),
+    );
+    return { set, unset };
   }
 
   checkClaudeSettings(cwd?: string | null) {
@@ -271,7 +311,7 @@ export class RuntimeProfileStore {
   claudeLaunch(id: string, cwd?: string | null) {
     if (id === "cli") return undefined;
     this.checkClaudeSettings(cwd);
-    const set: Record<string, string> = { HIVE_CLAUDE_PROFILE: this.claudeStamp(id) };
+    const set: Record<string, string> = { HIVE_CLAUDE_PROFILE: this.profileStamp("claude", id) };
     // 指向自定义登录目录时沿用它。默认目录不能显式传入，否则 CLI 会选择另一个钥匙串。
     if (this.credentials.env.CLAUDE_CONFIG_DIR) set.CLAUDE_CONFIG_DIR = this.credentials.claudeDir;
     if (id !== "official") {
@@ -305,13 +345,13 @@ export class RuntimeProfileStore {
     return { set, unset };
   }
 
-  private rows(provider: RuntimeCredentialProvider): Row[] {
+  private rows(provider: RuntimeProfileProvider): Row[] {
     return this.db
       .prepare("SELECT * FROM runtime_profiles WHERE provider = ? ORDER BY created_at, rowid")
       .all(provider) as Row[];
   }
 
-  private row(provider: RuntimeCredentialProvider, id: string): Row {
+  private row(provider: RuntimeProfileProvider, id: string): Row {
     const row = this.db
       .prepare("SELECT * FROM runtime_profiles WHERE provider = ? AND id = ?")
       .get(provider, id) as Row | undefined;
@@ -333,7 +373,7 @@ export class RuntimeProfileStore {
   }
 
   private insert(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     input: {
       name: string;
       baseUrl: string;
@@ -378,10 +418,11 @@ export class RuntimeProfileStore {
     return sameUrl(row.base_url, live.baseUrl) && this.key(row) === live.apiKey;
   }
 
-  async list(provider: RuntimeCredentialProvider): Promise<RuntimeProfiles> {
-    const official = OFFICIAL[provider];
-    const officialActive = official ? this.officialActive(provider) : false;
-    const live = this.live(provider);
+  async list(provider: RuntimeProfileProvider): Promise<RuntimeProfiles> {
+    const google = isGoogleAgent(provider);
+    const official = google ? undefined : OFFICIAL[provider];
+    const officialActive = !google && !!official && this.officialActive(provider);
+    const live = google ? { baseUrl: undefined, apiKey: undefined } : this.live(provider);
     const rows = this.rows(provider);
     const profiles: RuntimeProfile[] = rows.map((row) => ({
       id: row.id,
@@ -392,8 +433,18 @@ export class RuntimeProfileStore {
       source: row.source,
       ...(provider === "claude" ? { claudeAuth: claudeAuthSetting(row.provider_id) } : {}),
       ...(provider === "codex" && row.provider_id ? { providerId: row.provider_id } : {}),
+      ...(google && row.revision ? { revision: row.revision } : {}),
       updatedAt: row.updated_at,
     }));
+    if (google)
+      return {
+        provider,
+        profiles,
+        hiveDefault: "cli",
+        official: null,
+        unsaved: false,
+        ccSwitch: null,
+      };
     const note = this.blocker(provider);
     return {
       provider,
@@ -456,7 +507,13 @@ export class RuntimeProfileStore {
     return undefined;
   }
 
-  create(provider: RuntimeCredentialProvider, input: CreateRuntimeProfileRequest): string {
+  create(provider: RuntimeProfileProvider, input: CreateRuntimeProfileRequest): string {
+    if (isGoogleAgent(provider)) {
+      if ("fromCurrent" in input || input.claudeAuth !== undefined)
+        throw new HiveError("RUNTIME_PROFILE_INVALID", serverText("error.runtimeProfiles.invalid"));
+      validateGoogleApi(input.baseUrl, input.apiKey);
+      return this.insert(provider, { ...input, source: "hive" });
+    }
     if ("fromCurrent" in input) {
       const live = this.live(provider);
       if (!live.baseUrl || !live.apiKey) {
@@ -481,7 +538,7 @@ export class RuntimeProfileStore {
   }
 
   update(
-    provider: RuntimeCredentialProvider,
+    provider: RuntimeProfileProvider,
     id: string,
     input: UpdateRuntimeProfileRequest,
     options: { validateForHive?: boolean } = {},
@@ -512,11 +569,18 @@ export class RuntimeProfileStore {
             : (row.revision ?? null),
           id,
         );
-      if (options.validateForHive) this.claudeLaunch(id);
+      if (isGoogleAgent(provider)) {
+        if (input.claudeAuth !== undefined)
+          throw new HiveError(
+            "RUNTIME_PROFILE_INVALID",
+            serverText("error.runtimeProfiles.invalid"),
+          );
+        this.googleLaunch(provider, id);
+      } else if (options.validateForHive) this.claudeLaunch(id);
     })();
   }
 
-  remove(provider: RuntimeCredentialProvider, id: string) {
+  remove(provider: RuntimeProfileProvider, id: string) {
     this.row(provider, id);
     if (provider === "claude" && id === this.hiveDefault())
       throw new HiveError("RUNTIME_PROFILE_IN_USE", serverText("error.runtimeProfiles.inUse"));

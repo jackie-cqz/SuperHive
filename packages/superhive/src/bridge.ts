@@ -15,7 +15,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isMentioned,
+  MCP_TOOL_STATS_FEATURE,
   NEW_SESSION_FEATURE,
+  ROOM_SESSIONS_FEATURE,
+  ACTIVE_TURN_FEATURE,
   QUOTA_POOLS_FEATURE,
   QUOTA_REFRESH_FEATURE,
   type AgentUsage,
@@ -291,6 +294,11 @@ const MAX_UNDELIVERED_REPORTS = 50;
 const MAX_PARKED_SESSIONS = 16;
 /** 房间主对话所在的那一道；子任务各自一道（键是开启它的那次委派的调用 ID） */
 export const MAIN_LANE = "main";
+
+function roomSessionOf(lane = MAIN_LANE): string {
+  return lane.startsWith("session/") ? lane.split("/")[1]! : MAIN_LANE;
+}
+
 /**
  * 会在回复里报告「这一轮压缩过上下文」的 Runtime（见 AgentReply.compacted）：
  * 同一会话里之前发过的成员、白板一直在上下文里，压缩过才需要补发全量，定时重发只留作兜底。
@@ -401,7 +409,9 @@ export class AgentBridge {
       username: string;
       persona: string;
       provider: string;
+      googleProfile?: string;
       token: string;
+      localLaunchId?: string;
       access?: AgentAccessMode;
       /**
        * 附件缓存目录：各档都准备本地路径。只读档也能用读文件工具打开（下载是 Bridge 做的，不是 Agent 写），
@@ -505,6 +515,7 @@ export class AgentBridge {
         roomId: this.options.roomId,
         username: this.options.username,
         token: this.options.token,
+        ...(options.localLaunchId ? { localLaunchId: options.localLaunchId } : {}),
         persona: this.options.persona,
         provider: this.options.provider,
         // 让房间里的人看到这个 Agent 在本房间实际在哪个目录工作、房间工作区改了是否已生效
@@ -519,9 +530,13 @@ export class AgentBridge {
             }
           : {}),
         ...(options.gitProject ? { gitProject: options.gitProject.project } : {}),
+        requireCompactTools: options.googleProfile?.endsWith(":compact") === true,
         features: [
           ...(options.remote ? REMOTE_CONTROL_FEATURES : []),
           NEW_SESSION_FEATURE,
+          ...(options.provider === "agy" ? [MCP_TOOL_STATS_FEATURE] : []),
+          ROOM_SESSIONS_FEATURE,
+          ACTIVE_TURN_FEATURE,
           // 旧 Server 会拒绝不同池的同名周期，不向它声明这项查询。
           ...(canRefreshQuota
             ? [options.provider === "agy" ? QUOTA_POOLS_FEATURE : QUOTA_REFRESH_FEATURE]
@@ -645,6 +660,15 @@ export class AgentBridge {
         },
         ...(this.options.onShutdown ? { onShutdown: this.options.onShutdown } : {}),
         onNewSession: (requestId) => void this.requestNewSession(requestId),
+        // 一次取表可以服务多个回合，也可能与别的回合并发。单独记，不能推断最终发给模型的工具。
+        onMcpToolStats: (count, bytes) => {
+          if (options.provider !== "agy") return;
+          try {
+            this.log(`[hive] agy stage=tools/list hiveTools=${count} hiveToolBytes=${bytes}`);
+          } catch {
+            // 日志不可写也不能中断房间连接。
+          }
+        },
         ...(canRefreshQuota
           ? {
               onQuotaRefresh: async () => {
@@ -706,8 +730,6 @@ export class AgentBridge {
   async start(): Promise<void> {
     const existing = await this.store.load();
     this.stateExisted = Boolean(existing);
-    // 首次接话前也可能重启并关闭历史继承。
-    if (existing && process.env.HIVE_JOIN_HISTORY === "0") delete existing.joinHistoryAfterSeq;
     this.state =
       existing ??
       ({
@@ -743,7 +765,9 @@ export class AgentBridge {
     }
     const profile =
       this.options.provider === "claude" ? process.env.HIVE_CLAUDE_PROFILE : undefined;
-    const changed = this.state.claudeProfile !== profile;
+    const changed =
+      this.state.claudeProfile !== profile ||
+      this.state.googleProfile !== this.options.googleProfile;
     if (changed) {
       // 继续使用消息游标和工具副作用记录，但不能跨账户恢复中断会话。
       if (this.state.inflight) delete this.state.inflight.threadId;
@@ -753,6 +777,8 @@ export class AgentBridge {
       delete this.state.sessionCost;
       if (profile) this.state.claudeProfile = profile;
       else delete this.state.claudeProfile;
+      if (this.options.googleProfile) this.state.googleProfile = this.options.googleProfile;
+      else delete this.state.googleProfile;
       await this.store.save(this.state);
     }
     await this.recoverInterruptedExecution();
@@ -1131,14 +1157,16 @@ export class AgentBridge {
     // 入房前的公共消息只作首轮背景。seq 跨房间分配，用本房间快照的起点，
     // 只存边界，等真正被叫到时再拉原文，以便撤回和话题分隔仍能生效。
     const first = snapshot.messages[0];
-    if (!this.stateExisted && first && process.env.HIVE_JOIN_HISTORY !== "0") {
-      this.state.joinHistoryAfterSeq = first.seq - 1;
+    if (!this.stateExisted && first) {
+      this.state.joinHistory = { afterSeq: first.seq - 1, throughSeq: snapshot.latestSeq };
     }
-    // 首轮接话前可能被移出再加回，不能沿用上一次入房的历史范围。
-    if (this.state.joinHistoryAfterSeq !== undefined && snapshot.self.roomSinceSeq) {
-      this.state.joinHistoryAfterSeq = Math.max(
-        this.state.joinHistoryAfterSeq,
-        snapshot.self.roomSinceSeq,
+    // 重新加入或重启时关闭继承，都要收紧还没接过话的会话的读取范围。
+    const history = this.state.joinHistory;
+    if (history) {
+      history.afterSeq = Math.max(
+        history.afterSeq,
+        snapshot.self.roomSinceSeq ?? 0,
+        process.env.HIVE_JOIN_HISTORY === "0" ? history.throughSeq : 0,
       );
     }
     if (!this.stateExisted) {
@@ -1190,6 +1218,22 @@ export class AgentBridge {
     }
     for (const message of snapshot.messages) if (message.deletedAt) this.onRecalled(message.id);
     const missed = await this.room.fetchMessages(this.state.lastProcessedSeq);
+    // 较新的会话可能已推进全局游标，服务端仍在排队的较早任务不能漏掉。
+    const pendingIds = new Set(missed.messages.map((item) => item.id));
+    for (const invocation of known.values()) {
+      if (
+        invocation.status !== "queued" ||
+        pendingIds.has(invocation.messageId) ||
+        this.isLocal(invocation.messageId)
+      )
+        continue;
+      const message =
+        snapshot.messages.find((item) => item.id === invocation.messageId) ??
+        (await this.room.fetchMessageById(invocation.messageId));
+      if (message && (message.sessionId || this.state.roomSessionSeqs))
+        missed.messages.push(message);
+    }
+    missed.messages.sort((a, b) => a.seq - b.seq);
     for (const message of missed.messages) if (message.deletedAt) this.onRecalled(message.id);
     // 先把上次进程退出时可以安全重跑的排回队里：它们算作本地在办，下面就不会被当成「已不在进行」
     await this.resumeCrashedMentions(known, missed.messages, snapshot);
@@ -1321,7 +1365,7 @@ export class AgentBridge {
       this.responder.steer &&
       !this.active.controller.signal.aborted &&
       // 只插进同一道的那一轮：别的道的消息要在自己的会话里做
-      (!message || this.laneOf(message.id) === this.active.lane),
+      (!message || this.laneOf(message) === this.active.lane),
     );
   }
 
@@ -1418,10 +1462,10 @@ export class AgentBridge {
     return changed;
   }
 
-  /** 这条消息落在哪一道会话：服务端标的 laneKey；关掉分道或老服务端一律是主道 */
-  private laneOf(messageId: string): string {
-    if (!this.lanesEnabled) return MAIN_LANE;
-    return this.laneKeys.get(messageId) ?? MAIN_LANE;
+  /** 房间子会话的隔离始终生效，分道开关只影响其内部的委派。 */
+  private laneOf(message: ChatMessage): string {
+    const task = this.lanesEnabled ? (this.laneKeys.get(message.id) ?? MAIN_LANE) : MAIN_LANE;
+    return message.sessionId ? `session/${message.sessionId}/${task}` : task;
   }
 
   /** 当前会话所在的那一道 */
@@ -1469,17 +1513,25 @@ export class AgentBridge {
         ...(state.compactedSinceFull ? { compactedSinceFull: true } : {}),
       });
     }
-    const restore = (state.parkedSessions ?? []).find(
-      (item) => same(item, to) && item.topicSeq === state.topicSeq,
-    );
+    const restore = (state.parkedSessions ?? []).find((item) => same(item, to));
+    if (roomSessionOf(from.lane) !== roomSessionOf(to.lane)) {
+      if (restore?.topicSeq !== undefined) state.topicSeq = restore.topicSeq;
+      else delete state.topicSeq;
+    }
     // 主道的会话最珍贵：超出上限时先丢最早收起的子任务道
-    while (parked.length > MAX_PARKED_SESSIONS) {
-      const index = parked.findIndex((item) => (item.lane ?? MAIN_LANE) !== MAIN_LANE);
-      parked.splice(index >= 0 ? index : 0, 1);
+    const fromSession = (item: ParkedSession) =>
+      roomSessionOf(item.lane) === roomSessionOf(from.lane);
+    while (parked.filter(fromSession).length > MAX_PARKED_SESSIONS) {
+      const index = parked.findIndex(
+        (item) =>
+          fromSession(item) && item.lane && item.lane !== MAIN_LANE && !item.lane.endsWith("/main"),
+      );
+      parked.splice(index >= 0 ? index : parked.findIndex(fromSession), 1);
     }
     state.parkedSessions = parked;
     if (state.parkedSessions.length === 0) delete state.parkedSessions;
     delete state.threadId;
+    delete state.sessionCost;
     delete state.promptContext;
     delete state.instructionsDigest;
     delete state.lastFullPromptAt;
@@ -1496,7 +1548,7 @@ export class AgentBridge {
     this.sessionGap = undefined;
     this.freshLane = undefined;
     if (!restore) {
-      if (lane !== MAIN_LANE) this.freshLane = lane;
+      if (lane !== MAIN_LANE && !lane.endsWith("/main")) this.freshLane = lane;
       return;
     }
     state.threadId = restore.threadId;
@@ -1515,7 +1567,10 @@ export class AgentBridge {
         ? `[hive] 回到 ${to.workspace || "工作目录"}，接回之前在这里的会话`
         : `[hive] 接回子任务 ${lane.slice(0, 8)} 的会话`,
     );
-    if (restore.seenSeq < state.lastProcessedSeq)
+    if (
+      restore.seenSeq < state.lastProcessedSeq &&
+      roomSessionOf(from.lane) === roomSessionOf(to.lane)
+    )
       this.sessionGap = {
         threadId: restore.threadId,
         afterSeq: restore.seenSeq,
@@ -1571,7 +1626,9 @@ export class AgentBridge {
     const afterSeq = Math.max(0, this.state.lastProcessedSeq - 300);
     let history: ChatMessage[];
     try {
-      history = (await this.room.fetchMessages(afterSeq)).messages;
+      history = (await this.room.fetchMessages(afterSeq, MAIN_LANE)).messages.filter(
+        (item) => !item.sessionId && item.seq > (this.state.topicSeq ?? 0),
+      );
     } catch {
       // 拿不到房间记录就拼不出摘要：这一轮先不换，下一轮再看
       return;
@@ -1662,7 +1719,11 @@ export class AgentBridge {
     const state = this.state;
     if (!state.newSessionRequested) return;
     delete state.newSessionRequested;
-    delete state.joinHistoryAfterSeq;
+    if (state.joinHistory)
+      state.joinHistory.afterSeq = Math.max(
+        state.joinHistory.afterSeq,
+        state.joinHistory.throughSeq,
+      );
     const had = Boolean(state.threadId) || Boolean(state.parkedSessions?.length);
     delete state.parkedSessions;
     this.dropSession();
@@ -1828,6 +1889,7 @@ export class AgentBridge {
         status: "running",
         ...said(bridgeText("bridge.steered", { seq: host.seq })),
       });
+      this.syncTyping();
       // 执行过程里标出引导的位置，看得出 Agent 从哪一步开始调整
       const at = new Date().toISOString();
       for (const item of active.messages.filter((entry) => entry.id !== message.id)) {
@@ -1873,13 +1935,13 @@ export class AgentBridge {
         let prepared: { path: TaskWorkspaceSelection } | undefined;
         let count = candidates.length;
         // 一轮只做同一道的消息：子任务和房间主对话各用各的会话
-        const lane = this.laneOf(first.id);
+        const lane = this.laneOf(first);
         // 续接有工具记录的任务时，不能把新任务或另一批的步骤一起带入。
         const previous = this.state.pendingTools?.[first.id]?.executionId;
         const boundary = candidates.findIndex(
           (message) =>
             (message !== first && !!message.gitHandoff) ||
-            this.laneOf(message.id) !== lane ||
+            this.laneOf(message) !== lane ||
             this.state.pendingTools?.[message.id]?.executionId !== previous,
         );
         if (boundary >= 0) count = boundary;
@@ -1920,7 +1982,12 @@ export class AgentBridge {
 
   /** 成员列表的忙闲：正在跑一轮，或有任务在等上游恢复后自动继续 */
   private syncTyping(): void {
-    this.room.setTyping(Boolean(this.active) || this.waitingResume.size > 0);
+    // 忙闲包括待重试，工具归属只看实际在跑的这一批（含已确认并入的引导）。
+    const turn = (this.active?.messages ?? []).map(({ id }) => ({
+      messageId: id,
+      attempt: this.dispatchAttempts.get(id) ?? 1,
+    }));
+    this.room.setTyping(Boolean(this.active) || this.waitingResume.size > 0, turn);
   }
 
   /**
@@ -2134,7 +2201,7 @@ export class AgentBridge {
       cancelled: new Set(),
       accepting: false,
       workspace: this.options.cwd,
-      lane: this.laneOf(messages[0]!.id),
+      lane: this.laneOf(messages[0]!),
       startedAt: Date.now(),
     };
     this.active = active;
@@ -2146,10 +2213,15 @@ export class AgentBridge {
     let stopWatchingRuntime: () => void = () => undefined;
     try {
       // 还没开工：Server 连不上或卡住不回（读请求到时限放弃）时等它回来，不当成一次失败去累计重试次数
+      const sessionId = messages[0]!.sessionId;
+      const scope = sessionId ?? MAIN_LANE;
+      const cursor =
+        this.state.roomSessionSeqs?.[scope] ??
+        this.state.joinHistory?.afterSeq ??
+        (sessionId ? 0 : this.state.lastProcessedSeq);
       const context = await this.whenOnline(
         "拉取这一轮的上下文",
-        () =>
-          this.room.fetchMessages(this.state.joinHistoryAfterSeq ?? this.state.lastProcessedSeq),
+        () => this.room.fetchMessages(cursor, scope),
         { signal: active.controller.signal },
       );
       // 先落盘这次执行意图。目录和分道尚未选定，上一轮的工具记录仍由 pendingTools 保管。
@@ -2163,7 +2235,9 @@ export class AgentBridge {
         minSeq: Math.min(...messages.map((message) => message.seq)),
         runtimePids: liveRuntimePids(),
         ...(this.options.cwd ? { cwd: this.options.cwd } : {}),
-        ...(active.lane !== MAIN_LANE ? { laneKey: active.lane } : {}),
+        ...(this.laneKeys.has(messages[0]!.id)
+          ? { laneKey: this.laneKeys.get(messages[0]!.id)! }
+          : {}),
       };
       await this.store.save(this.state);
       // 本轮新起的运行时子进程也记下：进程退出后它们可能还在跑
@@ -2201,7 +2275,7 @@ export class AgentBridge {
         contextSeq: context.latestSeq,
         ...(using ? { ...said(using), progress: bridgeTextZh(using).slice(0, 200) } : {}),
       });
-      this.room.setTyping(true);
+      this.syncTyping();
       // 执行过程里标出这是中断后自动恢复的一轮：重跑不是悄悄发生的
       if (resumedCount > 0) {
         const at = new Date().toISOString();
@@ -2292,7 +2366,19 @@ export class AgentBridge {
         this.switchSession(this.state.workspace, active.lane);
         await this.store.save(this.state);
       }
-      await this.renewMainSession(active, context.messages);
+      const scoped = this.applyTopicBoundary(
+        context.messages.filter((message) => message.sessionId === sessionId),
+      );
+      await this.renewMainSession(active, scoped);
+      if (
+        sessionId &&
+        !this.state.threadId &&
+        context.sessionSource &&
+        !context.sessionSource.deletedAt &&
+        context.sessionSource.seq > (this.state.joinHistory?.afterSeq ?? 0) &&
+        !this.state.topicSeq
+      )
+        scoped.unshift(context.sessionSource);
       let handoff: string | undefined;
       let handoffSteps: ExecutionStep[] = [];
       let handoffFrom: string | undefined;
@@ -2305,8 +2391,9 @@ export class AgentBridge {
       let prompt: PreparedPrompt;
       while (true) {
         const built = await this.buildPrompt(
-          this.applyTopicBoundary(context.messages),
+          scoped,
           active.messages,
+          this.state.joinHistory?.throughSeq ?? 0,
         );
         const crashNote = messages.map((message) => this.crashNotes.get(message.id)).find(Boolean);
         // 等待限流解除时可能已切换话题或会话。只允许带工具记录的任务自动接回原会话。
@@ -2383,8 +2470,12 @@ export class AgentBridge {
         const turnModel = picked ?? settings.model;
         // 思考强度同理；都没有就不传，沿用 CLI 自己的配置
         const turnEffort = pickedEffort ?? settings.effort;
+        // agy 只在 ACP 确认后按白名单记录档位。不能在这条通用日志里把请求值或自定义别名写回去。
+        const batchLabel = messages.map((message) => `#${message.seq}`).join("、");
         this.log(
-          `[hive] 正在处理 ${messages.map((message) => `#${message.seq}`).join("、")}（来自 ${[...new Set(messages.map((message) => message.senderName))].join("、")}）${turnModel ? `，模型 ${turnModel}` : ""}${turnEffort ? `，思考强度 ${turnEffort}` : ""}`,
+          this.options.provider === "agy"
+            ? `[hive] 正在处理 ${batchLabel}`
+            : `[hive] 正在处理 ${batchLabel}（来自 ${[...new Set(messages.map((message) => message.senderName))].join("、")}）${turnModel ? `，模型 ${turnModel}` : ""}${turnEffort ? `，思考强度 ${turnEffort}` : ""}`,
         );
         const turn: NonNullable<ActiveBatch["turn"]> = {
           startedAt: Date.now(),
@@ -2478,7 +2569,11 @@ export class AgentBridge {
                     effort,
                     options: options.join(" / ") || "-",
                   });
-                  this.log(`[hive] ${bridgeTextZh(note)}`);
+                  this.log(
+                    this.options.provider === "agy"
+                      ? "[hive] agy 不支持所选思考强度，这一轮按 CLI 配置运行"
+                      : `[hive] ${bridgeTextZh(note)}`,
+                  );
                   this.reportAll(active.messages, {
                     status: "running",
                     ...said(note),
@@ -2717,7 +2812,7 @@ export class AgentBridge {
         "补拉回复前后的消息",
         async () => {
           await this.room.waitForSnapshot?.();
-          return this.room.fetchMessages(context.latestSeq);
+          return this.room.fetchMessages(context.latestSeq, scope);
         },
         { signal: active.controller.signal },
       );
@@ -2725,6 +2820,7 @@ export class AgentBridge {
       // 也不是这一轮自己发的；服务端以它名义发的房间提示（成了主 Agent）同样不算。都不能当成这一轮的回复，否则最终答复会被吞掉
       const toolMessages = messagesAfterReply.messages.filter(
         (message) =>
+          message.sessionId === sessionId &&
           message.senderId === this.ownParticipantId &&
           message.kind !== "delegation" &&
           message.kind !== "question" &&
@@ -2819,7 +2915,11 @@ export class AgentBridge {
       const resumedFor = new Map(
         active.messages.map((message) => [message.id, this.state.crashResumes?.[message.id] ?? 0]),
       );
-      delete this.state.joinHistoryAfterSeq;
+      const cursors = (this.state.roomSessionSeqs ??= this.state.joinHistory
+        ? {}
+        : { main: this.state.lastProcessedSeq });
+      // 轮中到达的新话题或消息留到下轮读取，不能让另一个会话的进度跳过它们。
+      cursors[scope] = Math.max(cursor, context.latestSeq);
       this.state.lastProcessedSeq = Math.max(
         this.state.lastProcessedSeq,
         context.latestSeq,
@@ -3089,6 +3189,8 @@ export class AgentBridge {
       return Promise.resolve(denied);
     const requestId = randomUUID();
     const what = ask ? "提问" : "权限申请";
+    // ACP 的操作标题可能包含命令参数。审批人需要看到原文，诊断日志不用复制一份。
+    const logSummary = this.options.provider === "agy" ? "" : `：${request.summary}`;
     const sent = this.room.requestApproval({
       messageId: trigger.id,
       requestId,
@@ -3104,12 +3206,12 @@ export class AgentBridge {
     if (!sent) {
       this.log(
         ask
-          ? `[hive] 提问没能交给人（服务端不支持或未连接），当没人回答：${request.summary}`
-          : `[hive] 权限申请没能交给人（服务端不支持或未连接），按拒绝处理：${request.summary}`,
+          ? `[hive] 提问没能交给人（服务端不支持或未连接），当没人回答${logSummary}`
+          : `[hive] 权限申请没能交给人（服务端不支持或未连接），按拒绝处理${logSummary}`,
       );
       return Promise.resolve(denied);
     }
-    this.log(`[hive] 已把${what}交给人：${request.summary}`);
+    this.log(`[hive] 已把${what}交给人${logSummary}`);
     return new Promise((resolve) => {
       const finish = (
         allow: boolean,
@@ -3120,10 +3222,9 @@ export class AgentBridge {
         clearTimeout(timer);
         active.controller.signal.removeEventListener("abort", onAbort);
         signal?.removeEventListener("abort", onWithdraw);
-        if (ask)
-          this.log(`[hive] 提问${allow ? "已回答" : `没有答案${reason ? `：${reason}` : ""}`}`);
-        else
-          this.log(`[hive] 权限申请${allow ? "已获准" : `被拒绝${reason ? `：${reason}` : ""}`}`);
+        const logReason = reason && this.options.provider !== "agy" ? `：${reason}` : "";
+        if (ask) this.log(`[hive] 提问${allow ? "已回答" : `没有答案${logReason}`}`);
+        else this.log(`[hive] 权限申请${allow ? "已获准" : `被拒绝${logReason}`}`);
         resolve({ allow, ...answer });
       };
       const onAbort = () => finish(false, "这一轮已停止");
@@ -3360,6 +3461,7 @@ export class AgentBridge {
   /** 按当前的服务器规则、工作目录和角色描述拼出系统规则 */
   private rebuildInstructions(): void {
     this.instructions = buildDeveloperInstructions({
+      compactTools: this.options.googleProfile?.endsWith(":compact") === true,
       provider: this.options.provider,
       agentName: this.options.username,
       persona: this.persona,
@@ -3698,8 +3800,13 @@ export class AgentBridge {
     if (!boundary) return context;
     if (boundary.seq > (this.state.topicSeq ?? 0)) {
       this.state.topicSeq = boundary.seq;
-      // 收起来的会话都属于旧话题，不再接回
-      delete this.state.parkedSessions;
+      // 新话题只结束本会话的各道，切回其它会话仍能接续。
+      const scope = roomSessionOf(this.currentLane());
+      const parked = this.state.parkedSessions?.filter(
+        (item) => roomSessionOf(item.lane) !== scope,
+      );
+      if (parked?.length) this.state.parkedSessions = parked;
+      else delete this.state.parkedSessions;
       this.sessionGap = undefined;
       if (this.state.threadId) {
         this.log(`[hive] #${boundary.seq} 开启了新话题，丢弃之前的会话，从新会话开始`);
@@ -3713,6 +3820,7 @@ export class AgentBridge {
   private async buildPrompt(
     context: ChatMessage[],
     triggers: ChatMessage[],
+    historyThroughSeq: number,
   ): Promise<PreparedPrompt> {
     const lastFull = this.state.lastFullPromptAt ? Date.parse(this.state.lastFullPromptAt) : 0;
     const previous =
@@ -3765,11 +3873,11 @@ export class AgentBridge {
       ? diffPromptContext(membersSnapshot, previous?.members, full)
       : undefined;
     const [receiptResults, answeredQuestions] = await Promise.all([
-      loadReceiptResults(triggers, context, (seq, id) => this.room.fetchMessageAt(seq, id)),
+      loadReceiptResults(triggers, context, (seq, id) =>
+        this.room.fetchMessageAt(seq, id, triggers[0]?.sessionId),
+      ),
       this.answeredQuestions(triggers, context),
     ]);
-    const historyThroughSeq =
-      this.state.joinHistoryAfterSeq === undefined ? 0 : this.state.lastProcessedSeq;
     // 历史附件只给元数据，避免新成员首次接话就下载整段历史里的文件。
     const attachmentPaths = await this.attachmentPaths([
       ...context.filter((message) => message.seq > historyThroughSeq),
@@ -3813,8 +3921,11 @@ export class AgentBridge {
     return loadAnsweredQuestions(
       triggers,
       context,
-      (seq, id) => this.room.fetchMessageAt(seq, id),
-      (id) => this.room.fetchMessageById(id),
+      (seq, id) => this.room.fetchMessageAt(seq, id, triggers[0]?.sessionId),
+      async (id) => {
+        const message = await this.room.fetchMessageById(id);
+        return message?.sessionId === triggers[0]?.sessionId ? message : undefined;
+      },
     ).catch((error: unknown) => {
       this.log(`[hive] ${error instanceof Error ? error.message : String(error)}`);
       return [];

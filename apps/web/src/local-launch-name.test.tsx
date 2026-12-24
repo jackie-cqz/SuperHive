@@ -28,6 +28,72 @@ function nameField(): HTMLInputElement {
 describe("LocalLaunch 默认名建议", () => {
   afterEach(cleanup);
 
+  it.each(["agy", "gemini"] as const)(
+    "loads only the selected %s model source and submits its tool mode",
+    async (provider) => {
+      const { local, create } = makeLocal();
+      local.runtimeProfiles = vi.fn(async () => ({
+        profiles: {
+          provider,
+          hiveDefault: "cli",
+          profiles: Array.from({ length: 16 }, (_, i) => ({ id: "id-" + i, name: "Gateway " + i })),
+        },
+      })) as unknown as LocalAgentsState["runtimeProfiles"];
+      let resolve!: () => void;
+      const pending = new Promise<void>((done) => {
+        resolve = done;
+      });
+      local.launchModels = vi.fn(async (_provider: string, profile?: string) => {
+        if (profile === "official") await pending;
+        return { source: "runtime", models: [{ id: String(profile) + "-model" }], efforts: [] };
+      }) as LocalAgentsState["launchModels"];
+      render(
+        <LocalLaunch
+          local={local}
+          provider={provider}
+          access="read-only"
+          defaultName="agent"
+          providerLabel={provider}
+        >
+          {null}
+        </LocalLaunch>,
+      );
+      const field = (name: string) => screen.getByRole("combobox", { name });
+      const open = async (name: string) =>
+        fireEvent.click(await screen.findByRole("combobox", { name }));
+      const choose = async (name: RegExp) =>
+        fireEvent.click(await screen.findByRole("option", { name }));
+      await screen.findByText("沿用 CLI");
+      expect(local.runtimeProfiles).toHaveBeenCalledWith(provider);
+      expect(field("Hive 工具").textContent).toContain("完整加载");
+      await open("认证方式");
+      expect(screen.queryByRole("option", { name: /跟随默认/ })).toBeNull();
+      await choose(/当前 Google 登录/);
+      await open("模型");
+      fireEvent.keyDown(screen.getByLabelText("过滤模型"), { key: "Escape" });
+      await open("认证方式");
+      fireEvent.change(screen.getByLabelText("过滤配置"), { target: { value: "Gateway 15" } });
+      await choose(/Gateway 15/);
+      await open("模型");
+      await screen.findByRole("option", { name: "id-15-model" });
+      await act(async () => resolve());
+      expect(screen.queryByText("official-model")).toBeNull();
+      await choose(/^id-15-model$/);
+      await open("Hive 工具");
+      await choose(/精简加载/);
+      fireEvent.click(screen.getByRole("button", { name: "在本机启动" }));
+      await act(async () => undefined);
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider,
+          profileId: "id-15",
+          hiveTools: "compact",
+          model: "id-15-model",
+        }),
+      );
+    },
+  );
+
   it("用户手改名字后，重名自增的新建议不再覆盖输入", () => {
     const { local } = makeLocal();
     const view = render(
@@ -326,6 +392,8 @@ describe("LocalLaunch 一次接入多个", () => {
     ["claude", "default", "read-only"],
     ["codex", "cli", "directory"],
     ["codex", "cli", "read-only"],
+    ["gemini", "official", "directory"],
+    ["gemini", "official", "read-only"],
   ] as const)(
     "clears a project model on %s / %s / %s before submitting",
     async (provider, profileId, change) => {
@@ -334,7 +402,7 @@ describe("LocalLaunch 一次接入多个", () => {
         defaults: { launch: "/work/alpha" },
       })) as unknown as LocalAgentsState["directories"];
       local.runtimeProfiles = vi.fn(async () => ({
-        profiles: { provider: "claude", hiveDefault: "cli", profiles: [] },
+        profiles: { provider, hiveDefault: "cli", profiles: [] },
       })) as unknown as LocalAgentsState["runtimeProfiles"];
       local.launchModels = vi.fn(async (_provider, _profile, cwd) => ({
         source: "runtime" as const,
@@ -355,6 +423,10 @@ describe("LocalLaunch 一次接入多个", () => {
       );
       await screen.findByText("/work/alpha");
       const field = (name: string) => screen.getAllByRole("combobox", { name }).at(-1)!;
+      if (provider === "gemini") {
+        fireEvent.click(field("认证方式"));
+        fireEvent.click(await screen.findByRole("option", { name: /^当前 Google 登录/ }));
+      }
       if (provider === "claude" && profileId === "cli") {
         fireEvent.click(field("使用配置"));
         fireEvent.click(await screen.findByRole("option", { name: /^终端配置/ }));

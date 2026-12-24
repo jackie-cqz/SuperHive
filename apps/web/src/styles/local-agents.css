@@ -135,44 +135,47 @@
 }
 
 .member-recovery-actions {
-  position: absolute;
-  top: 50%;
-  right: 8px;
   display: flex;
   align-items: center;
   gap: 2px;
-  opacity: 0;
-  pointer-events: none;
+  flex: none;
+}
+
+/* 离线本机 Agent 的「启动」和齿轮并排，按实际按钮宽度留位置。 */
+.member-recovery-actions + .status-dot {
+  display: none;
+}
+
+/* 只有「重新接入」的行保持原位覆盖。 */
+.member:not(:has(.agent-settings-trigger)) .member-recovery-actions {
+  position: absolute;
+  top: 50%;
+  right: 8px;
   transform: translateY(-50%);
 }
 
-.member-row:hover .member-recovery-actions,
-.member-recovery-actions:focus-within,
-.member-recovery-actions.pending {
-  opacity: 1;
-  pointer-events: auto;
+.member:not(:has(.agent-settings-trigger)) .member-recovery-actions + .status-dot {
+  display: block;
+  visibility: hidden;
 }
 
-.member-row:hover .member-recovery-actions + .status-dot,
-.member-recovery-actions:focus-within + .status-dot,
-.member-recovery-actions.pending + .status-dot {
-  visibility: hidden;
+@media (hover: hover) {
+  .member-row:not(:hover, :focus-within) .member-recovery-actions:not(.pending) {
+    position: absolute;
+    right: 8px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .member-row:not(:hover, :focus-within) .member-recovery-actions:not(.pending) + .status-dot {
+    display: block;
+    visibility: visible;
+  }
 }
 
 .member-recovery-actions.pending {
   color: var(--text-tertiary);
   font-size: var(--text-xs);
-}
-
-@media (hover: none) {
-  .member-recovery-actions {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .member-recovery-actions + .status-dot {
-    visibility: hidden;
-  }
 }
 
 .member.muted:has(.member-recovery-actions) {
@@ -377,6 +380,7 @@
   align-items: start;
   gap: 16px;
 }
+.launch-fields > :nth-child(5):last-child,
 .launch-fields:not(:has(> :nth-child(4))) > :first-child {
   grid-column: 1/-1;
 }

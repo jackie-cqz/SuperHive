@@ -38,6 +38,23 @@ const participant = {
   lastSeenAt: "2026-12-11T00:00:00.000Z",
 };
 
+it("房间变更兼容无删除信息的摘要，永久删除仅接受子话题 UUID", () => {
+  const event = {
+    type: "rooms.changed",
+    room: {
+      id: "general",
+      name: "general",
+      createdAt: participant.joinedAt,
+      onlineCount: 1,
+      latestSeq: 2,
+    },
+  };
+  expect(serverEventSchema.parse(event)).toEqual(event);
+  const removed = { ...event, deletedSessionId: "00000000-0000-4000-8000-000000000099" };
+  expect(serverEventSchema.parse(removed)).toEqual(removed);
+  expect(serverEventSchema.safeParse({ ...event, deletedSessionId: "main" }).success).toBe(false);
+});
+
 describe("feedback metadata wire compatibility", () => {
   const meta = {
     name: "SuperHive",
@@ -129,6 +146,26 @@ describe("whiteboard lifecycle wire compatibility", () => {
 });
 
 describe("automatic delivery and usage confirmation", () => {
+  it("distinguishes a legacy busy signal, retry wait and an executing dispatch", () => {
+    const busy = { type: "agent.typing", active: true };
+    const messageId = "00000000-0000-4000-8000-000000000001";
+    for (const event of [
+      busy,
+      { ...busy, turn: [] },
+      { ...busy, turn: [{ messageId, attempt: 2 }] },
+    ]) {
+      expect(clientEventSchema.parse(event)).toEqual(event);
+    }
+    for (const invalid of [
+      { messageId },
+      { messageId, attempt: 0 },
+      { messageId, attempt: 1.5 },
+      { messageId: "bad", attempt: 1 },
+    ]) {
+      expect(clientEventSchema.safeParse({ ...busy, turn: [invalid] }).success).toBe(false);
+    }
+  });
+
   it("scopes reports, automatic replies and terminal acknowledgements to a positive dispatch attempt", () => {
     const messageId = "00000000-0000-4000-8000-000000000001";
     const report = { type: "invocation.report", messageId, attempt: 2, status: "completed" };
@@ -182,6 +219,22 @@ describe("automatic delivery and usage confirmation", () => {
     expect(clientEventSchema.safeParse({ ...report, usageId: "invalid" }).success).toBe(false);
     expect(serverEventSchema.safeParse({ ...ack, usageId: "invalid" }).success).toBe(false);
   });
+});
+
+it("only accepts numeric MCP tool statistics from the server", () => {
+  expect(AGENT_FEATURES.mcpToolStats).toBe("mcp-tool-stats");
+  const stats = { type: "agent.mcp-tool-stats", count: 0, bytes: 2 };
+  expect(serverEventSchema.parse(stats)).toEqual(stats);
+  expect(clientEventSchema.safeParse(stats).success).toBe(false);
+  for (const change of [
+    { count: -1 },
+    { count: 1.5 },
+    { bytes: "2" },
+    { bytes: 1 },
+    { bytes: Number.MAX_SAFE_INTEGER + 1 },
+    { tools: ["private"] },
+  ])
+    expect(serverEventSchema.safeParse({ ...stats, ...change }).success).toBe(false);
 });
 
 describe("giving one agent a new session", () => {
