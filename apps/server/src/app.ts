@@ -518,7 +518,7 @@ export type BuildAppOptions = {
    * 测试里默认关闭，false 也关闭
    */
   modelCatalog?: ModelCatalog | false;
-  /** GitHub Actions 只查询公开运行。测试注入响应，生产环境走底栏代理。 */
+  /** GitHub 连接器只查询公开仓库。测试注入响应，生产环境走底栏代理。 */
   actionsFetch?: FetchFn;
   /**
    * 发布说明摘要（更新后「已更新到 x」卡片、网页版更新弹窗的「本版改动」），从 GitHub Release 拿、按底栏代理联网。
@@ -11917,6 +11917,10 @@ async function configureApp(
         ? {
             actions: {
               repositories,
+              createReply: (url, author, minutes) =>
+                actionsWatches.createReply(actionsTask, url, author, minutes),
+              listReplies: () => actionsWatches.listReplies(actionsTask()),
+              cancelReply: (id) => actionsWatches.cancelReply(actionsTask(), id),
               get: (url) => actionsWatches.get(actionsTask, url),
               create: (url, minutes) => actionsWatches.create(actionsTask, url, minutes),
               list: () => actionsWatches.list(actionsTask()),
@@ -14593,9 +14597,7 @@ async function configureApp(
         deliverContinuation(invocation.id);
       // 重启前到点没发出的定时任务：宽限期内照常发出，超过的标为错过
       runSchedules();
-      actionsWatches?.start((error) =>
-        app.log.warn({ err: error }, "GitHub Actions watch sweep failed"),
-      );
+      actionsWatches?.start((error) => app.log.warn({ err: error }, "GitHub watch sweep failed"));
       // 消息保留：启动后等一会儿（Agent 都连上、补发做完）删一次，之后每天一次
       if (options.roomRetention !== false)
         roomRetention.start(options.roomRetentionDelayMs ?? 60_000, 24 * 60 * 60_000);
