@@ -63,8 +63,9 @@
     --studio-bottom: max(10px, env(safe-area-inset-bottom));
   }
 }
-.chat-views.in-room:has(~ .composer[data-studio]) {
-  padding-bottom: calc(60px + var(--studio-bottom));
+.chat-views.in-room:not(:has(> .agent-room[data-dock])):has(~ .composer[data-studio]) {
+  --studio-composer-space: calc(60px + var(--studio-bottom));
+  padding-bottom: var(--studio-composer-space);
   background: var(--studio-chrome);
 }
 /* 保留结果行的原始占位。与输入栏之间留出 6px 间隔和结果行自身的外边距。 */
@@ -81,6 +82,10 @@
   /* 横屏时工作室可能比可视窗口高，附件和发送按钮仍要能同时点到。 */
   max-height: min(80%, 80dvh);
   padding-bottom: var(--studio-bottom);
+  pointer-events: none;
+}
+.composer[data-studio] > * {
+  pointer-events: auto;
 }
 /* 结果行上移量不超过场地高度。横屏外层滚到底时还要给状态栏、结果和间距留位。 */
 .chat-views.in-room:has(.office-replay) ~ .composer[data-studio]:not(:has(> .mention-menu)) {
@@ -99,6 +104,64 @@
 .composer[data-studio="editing"][data-floor-focus]
   :is(.composer-answering, .composer-uploads, .composer-footer) {
   display: none;
+}
+/* 只有悬浮输入栏要压成一行。停靠时保留底部工具行、附件摘要和回答对象，避免回焦时按键换位。 */
+/* 状态条放在输入框上面：和正常编辑时差不多高，焦点回到输入框时按钮不会挪走，原处也不会换成「发送」。 */
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip)
+  > .composer-input {
+  order: 2;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .voice-strip {
+  margin-block: 8px 2px;
+}
+/* 说话时麦克风按钮要一直看得见：只留它，和状态条并成一行，输入栏不变高。 */
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip.speaking) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box:has(> .voice-strip.speaking)
+  > .composer-input {
+  grid-column: 1 / -1;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box
+  > .voice-strip.speaking {
+  margin-right: 0;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-box
+  > .voice-strip.speaking
+  + .composer-footer {
+  display: flex;
+  padding: 8px 12px 2px 6px;
+}
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-footer
+  > :not(.composer-actions),
+.chat-views.in-room:not(:has(> .agent-room[data-dock]))
+  ~ .composer[data-studio="editing"][data-floor-focus]
+  .composer-actions
+  > :not(.composer-mic) {
+  display: none;
+}
+/* 听到的话再长也只占一行，露出最新的那一头，输入栏不跟着长高盖住工位。 */
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial {
+  flex-direction: row;
+  white-space: nowrap;
+}
+.composer[data-studio="editing"][data-floor-focus] .voice-strip-text.partial > span {
+  margin-right: auto;
 }
 .composer[data-studio] .composer-answering {
   background: var(--studio-panel);
@@ -154,6 +217,9 @@
 .composer[data-studio="compact"] .composer-expand > span {
   display: none;
 }
+.composer[data-studio="compact"] .composer-actions {
+  gap: 4px;
+}
 .composer[data-studio] .composer-actions {
   margin-left: auto;
 }
@@ -174,6 +240,7 @@
   }
 }
 .office-tools,
+.office-actions,
 .office-camera,
 .office-retry {
   display: flex;
@@ -185,11 +252,26 @@
   padding: 8px 12px 0;
   position: relative;
   z-index: 1;
+  pointer-events: none;
+}
+.office-tools > :not(.office-bar),
+.office-bar > * > * {
+  pointer-events: auto;
+}
+/* 让工具在明暗两种布景上都能看清，图标之间仍能操作场景。 */
+.agent-room[data-zoomed] :is(.office-camera, .office-actions) {
+  background-color: var(--studio-panel);
+  box-shadow: var(--studio-elevation);
+  border-radius: var(--radius-md);
 }
 .office-tools .control {
   min-width: 96px;
   width: clamp(100px, 22cqw, 176px);
   flex: 0 1 auto;
+}
+/* 顶部一排时不多占一层，三组入口和提醒、筛选同一行。 */
+.office-bar {
+  display: contents;
 }
 .office-camera {
   gap: 2px;
@@ -216,19 +298,46 @@
     gap: 0;
   }
 }
+/* 取景框只量出控件之间的空间，不负责裁剪场景。 */
+.office-viewfinder {
+  flex: 1;
+  min-height: 0;
+  pointer-events: none;
+}
 .office-floor {
+  position: absolute;
+  inset: 0 0 calc(0px - var(--studio-composer-space, 0px));
+  margin: var(--frame-insets, 0px);
   container: floor / size;
   touch-action: pan-x pan-y;
-  flex: 1;
   display: flex;
   min-height: 0;
   overflow: auto;
   overflow-anchor: none;
   contain: layout paint;
 }
-/* 全景滚到边缘后仍能继续滚到输入栏。放大时只移动房间。 */
-.agent-room:not([data-zoom="0"], [data-zoom^="-"]) .office-floor {
-  overscroll-behavior: contain;
+.agent-room[data-directory="false"] .office-floor {
+  scrollbar-width: none;
+}
+.agent-room[data-directory="false"] .office-floor::-webkit-scrollbar {
+  display: none;
+}
+/* 放大时把外边距换成可滚过的内边距，画面能铺到四边，最外侧的工位也能移出浮层。 */
+.agent-room[data-zoomed] .office-floor {
+  margin: 0;
+  padding: var(--frame-insets);
+  scroll-padding: var(--frame-insets);
+  overscroll-behavior: none;
+}
+/* 单独一层包住房间并留出平移余量，避免给滚动容器自身加 padding 影响 cqw/cqh。 */
+.office-canvas {
+  margin: auto;
+  flex: none;
+  display: flex;
+  padding: var(--pan-pad-y, 0px) var(--pan-pad-x, 0px);
+}
+.agent-room:is([data-directory="true"], [data-scenery="error"]) .office-canvas {
+  display: contents;
 }
 /* 只在空白范围内补偿居中偏移。窗口缩窄时自动收回，避免把边缘推到滚动区外。 */
 .office-levels {
@@ -245,10 +354,11 @@
     max(66cqw, 635px, calc((100cqh - var(--caption-height)) / var(--room-ratio))),
     var(--studio-limit, 99cqw)
   );
-  --zoom-first: max(140cqw, 660px);
-  --zoom-second: max(185cqw, 920px);
-  --zoom-third: max(240cqw, 1300px);
-  /* 全景仍为 0 档。桌面可以从初始画面继续缩到 75%，原来的放大档位不变。 */
+  /* 全景和 75% 仍按取景框居中。放大按整块场景等比覆盖，竖屏以高度为准。 */
+  --cover: max(var(--stage-width, 100cqw), var(--stage-height, 100cqh) / var(--room-ratio));
+  --zoom-first: max(var(--cover) * 1.4, var(--first-min, 660px));
+  --zoom-second: max(var(--cover) * 1.85, 920px);
+  --zoom-third: max(var(--cover) * 2.4, 1300px);
   width: calc(
     var(--zoom-overview) * (1 + 0.25 * clamp(-1, var(--room-zoom), 0)) +
       clamp(0, var(--room-zoom), 1) * (var(--zoom-first) - var(--zoom-overview)) +
@@ -264,7 +374,7 @@
   --studio-limit: max(min(99cqw, 640px), (100cqh - 24px) / var(--studio-span, 0.01));
 }
 .agent-room[data-dense="true"] .office-levels {
-  --zoom-first: max(140cqw, 820px);
+  --first-min: 820px;
 }
 .office-level {
   display: flex;
@@ -312,11 +422,25 @@
 :root[data-theme="dark"] .office-house::after {
   filter: brightness(0.72) saturate(0.85) drop-shadow(-1px 2px 2px #25112f88);
 }
+.agent-room[data-pannable="true"] .office-floor,
 .agent-room:not([data-zoom="0"]) .office-house {
   cursor: grab;
 }
-.agent-room:not([data-zoom="0"]) .office-house:active {
+.agent-room:not([data-zoom="0"]) .office-house:active,
+body.panning-room .agent-room .office-floor,
+body.panning-room
+  .agent-room
+  .office-floor
+  :is(.office-house, .office-screen, .office-tag, .office-object, .office-speech) {
   cursor: grabbing;
+}
+body.panning-room {
+  user-select: none;
+}
+.office-reset[data-moved] {
+  --text: var(--studio-gold);
+  --text-secondary: var(--studio-gold);
+  --bg-hover: color-mix(in srgb, var(--studio-gold) 14%, transparent);
 }
 .office-station,
 .office-coffee {
@@ -766,6 +890,21 @@
   .office-station[data-state="speaker"] .office-state {
     color: var(--accent);
   }
+}
+/* 选着工位时输入栏比预留的一行高出多少（说话、出错提示），工位就要让出多少。
+   名单放在末尾，最后几个工位也能滚出来；不占位置，名单短时不会跟着挪。
+   场景本来就能滚够，放在开头只用来量，不撑大场景。 */
+.office-clearance {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  pointer-events: none;
+}
+.agent-room[data-directory="true"] .office-clearance {
+  top: 100%;
+}
+.chat-views.in-room:has(~ .composer[data-floor-focus]) .office-clearance {
+  height: max(0px, calc(var(--studio-composer-height, 0px) - var(--studio-composer-space)));
 }
 .agent-room[data-scenery="error"] {
   .office-house,

@@ -5,10 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCliJob,
   ImConnection,
+  LocalPlugin,
   NetworkProxyState,
   Participant,
 } from "@superhive/protocol";
 import type { AgentCliWithAgents, LocalAgentsState, OwnerPasswordStatus } from "./local-agents";
+import { setLocalePreference } from "./i18n";
 import { JOB_POLL_MS } from "./agent-clis";
 import { quotaRows } from "./quota-services";
 import {
@@ -20,6 +22,8 @@ import {
   imSummary,
   imUpgradeTooltip,
   leadCacheState,
+  pluginsSummary,
+  pluginsTooltip,
   type StatusBarProps,
 } from "./status-bar";
 import { resetUpdateCenter, updateCenter } from "./update-center";
@@ -196,6 +200,35 @@ describe("imSummary", () => {
     expect(imUpgradeTooltip([bots])).toBe(
       "飞书「D的意志」还没开通群里其他机器人的消息：点一下扫码更新授权",
     );
+  });
+});
+
+describe("pluginsSummary / pluginsTooltip", () => {
+  it("汇总各状态数量，待批准和不能加载合算为提醒角标并写出精确提示", () => {
+    const empty = pluginsSummary([]);
+    expect(empty).toEqual({ total: 0, enabled: 0, needsApproval: 0, invalid: 0, attention: 0 });
+    expect(pluginsTooltip(empty)).toBe("安装、批准和管理插件");
+
+    const enabled = pluginsSummary([{ state: "enabled" }, { state: "enabled" }]);
+    expect(enabled).toEqual({ total: 2, enabled: 2, needsApproval: 0, invalid: 0, attention: 0 });
+    expect(pluginsTooltip(enabled)).toBe("已启用 2 个插件：点开管理");
+
+    const pending = pluginsSummary([{ state: "enabled" }, { state: "needs-approval" }]);
+    expect(pending).toEqual({ total: 2, enabled: 1, needsApproval: 1, invalid: 0, attention: 1 });
+    expect(pluginsTooltip(pending)).toBe("1 个插件待批准：点开查看");
+
+    const broken = pluginsSummary([{ state: "invalid" }, { state: "invalid" }]);
+    expect(broken).toEqual({ total: 2, enabled: 0, needsApproval: 0, invalid: 2, attention: 2 });
+    expect(pluginsTooltip(broken)).toBe("2 个插件不能加载：点开查看");
+
+    const mixed = pluginsSummary([
+      { state: "enabled" },
+      { state: "needs-approval" },
+      { state: "needs-approval" },
+      { state: "invalid" },
+    ]);
+    expect(mixed).toEqual({ total: 4, enabled: 1, needsApproval: 2, invalid: 1, attention: 3 });
+    expect(pluginsTooltip(mixed)).toBe("2 个插件待批准、1 个不能加载：点开查看");
   });
 });
 
@@ -502,6 +535,191 @@ describe("StatusBar", () => {
     });
     expect(quiet.querySelector(".status-item-badge")).toBeNull();
     expect(quiet.className).not.toContain("warning");
+  });
+
+  it("房主（本机、房主设备或关闭本机 Agent 时）在「MCP · 技能」旁看到「插件 N」，点开直达设置插件页", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    const runtimeOverview = vi.fn(async () => ({
+      providers: [],
+      mcp: [{ name: "docs", entries: [] }],
+      skills: [],
+    }));
+    const plugins = vi.fn(async () => ({
+      dir: "/plugins",
+      mcpProviders: [],
+      plugins: [pluginItem("dice", "enabled"), pluginItem("kanban", "enabled")],
+    }));
+    const props = renderBar({
+      local: fakeLocal({ mode: "local", ownerAccess: true, runtimeOverview, plugins }),
+    });
+    const mcpItem = await screen.findByRole("button", {
+      name: "给这台电脑上的各个 CLI 装 MCP、管理技能",
+    });
+    const item = await screen.findByRole("button", { name: "已启用 2 个插件：点开管理" });
+    expect(item.textContent).toContain("插件 2");
+    expect(item.className).toContain("status-plugins");
+    expect(item.className).not.toContain("warning");
+    expect(item.querySelector(".status-item-badge")).toBeNull();
+    // 紧挨在「MCP · 技能」之后
+    expect(mcpItem.nextElementSibling).toBe(item);
+    fireEvent.click(item);
+    expect(props.openSettings).toHaveBeenCalledWith("plugins");
+    expect(props.openRuntimeHub).not.toHaveBeenCalled();
+    cleanup();
+    // 英文模式下独立键「插件 {count}」译为 "Plugins 2"，不被技能面板的「插件 {0}」覆盖
+    setLocalePreference("en");
+    try {
+      renderBar({
+        local: fakeLocal({ mode: "local", ownerAccess: true, runtimeOverview, plugins }),
+      });
+      const enItem = await screen.findByRole("button", {
+        name: "2 plugins enabled: click to manage",
+      });
+      expect(enItem.textContent).toContain("Plugins 2");
+    } finally {
+      setLocalePreference("system");
+      cleanup();
+    }
+
+    // 房主设备模式：同样显示
+    const remotePlugins = vi.fn(async () => ({ dir: "/plugins", mcpProviders: [], plugins: [] }));
+    renderBar({
+      local: fakeLocal({ mode: "device", ownerAccess: true, plugins: remotePlugins }),
+    });
+    const empty = await screen.findByRole("button", { name: "安装、批准和管理插件" });
+    expect(empty.textContent).toContain("插件 0");
+    expect(empty.querySelector(".status-item-badge")).toBeNull();
+    cleanup();
+
+    // 关闭本机 Agent（--no-local-agents）但仍是房主：与「设置 → 插件」一致，照常显示
+    const ownerOnlyPlugins = vi.fn(async () => ({
+      dir: "/plugins",
+      mcpProviders: [],
+      plugins: [pluginItem("dice", "enabled")],
+    }));
+    renderBar({
+      local: fakeLocal({
+        enabled: false,
+        canManage: false,
+        ownerAccess: true,
+        plugins: ownerOnlyPlugins,
+      }),
+    });
+    expect(await screen.findByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+    cleanup();
+
+    // 访客：不显示也不请求
+    const guestPlugins = vi.fn(plugins);
+    renderBar({
+      local: fakeLocal({
+        enabled: false,
+        canManage: false,
+        ownerAccess: false,
+        plugins: guestPlugins,
+      }),
+    });
+    await act(async () => undefined);
+    expect(screen.queryByRole("button", { name: /插件/ })).toBeNull();
+    expect(guestPlugins).not.toHaveBeenCalled();
+  });
+
+  it("插件待批准或加载异常时标黄带角标，随 pluginsVersion 与关闭设置刷新；旧版 Server（404）隐藏", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    const state: { list: LocalPlugin[]; rejectStatus?: number } = {
+      list: [
+        pluginItem("dice", "enabled"),
+        pluginItem("kanban", "needs-approval"),
+        pluginItem("broken", "invalid"),
+      ],
+    };
+    const plugins = vi.fn(async () => {
+      if (state.rejectStatus)
+        throw Object.assign(new Error("Not Found"), { status: state.rejectStatus });
+      return { dir: "/plugins", mcpProviders: [], plugins: state.list };
+    });
+    const local = fakeLocal({ mode: "local", ownerAccess: true, plugins });
+    const bar = renderBar({ local, pluginsVersion: 0, settingsOpen: false });
+
+    const warningItem = await screen.findByRole("button", {
+      name: "1 个插件待批准、1 个不能加载：点开查看",
+    });
+    expect(warningItem.textContent).toContain("插件 3");
+    expect(warningItem.className).toContain("warning");
+    expect(warningItem.querySelector(".status-item-badge")?.textContent).toBe("2");
+
+    // 收到 plugins.changed（pluginsVersion 递增）：实时刷新并清除角标
+    state.list = [pluginItem("dice", "enabled"), pluginItem("kanban", "enabled")];
+    bar.rerender({ local, pluginsVersion: 1, settingsOpen: false });
+    const okItem = await screen.findByRole("button", { name: "已启用 2 个插件：点开管理" });
+    expect(okItem.textContent).toContain("插件 2");
+    expect(okItem.className).not.toContain("warning");
+    expect(okItem.querySelector(".status-item-badge")).toBeNull();
+
+    // 打开设置期间不重复请求；关上设置后刷新最新状态
+    plugins.mockClear();
+    state.list = [pluginItem("dice", "needs-approval")];
+    bar.rerender({ local, pluginsVersion: 2, settingsOpen: true });
+    await act(async () => undefined);
+    expect(plugins).not.toHaveBeenCalled();
+
+    bar.rerender({ local, pluginsVersion: 2, settingsOpen: false });
+    const pendingAfterClose = await screen.findByRole("button", {
+      name: "1 个插件待批准：点开查看",
+    });
+    expect(pendingAfterClose.querySelector(".status-item-badge")?.textContent).toBe("1");
+
+    // Server 关闭插件（404）：自动隐藏
+    state.rejectStatus = 404;
+    bar.rerender({ local, pluginsVersion: 3, settingsOpen: false });
+    await waitFor(() => expect(screen.queryByRole("button", { name: /插件/ })).toBeNull());
+  });
+
+  it("插件列表旧请求晚到时不覆盖新结果，失去房主权限后立即隐藏", async () => {
+    const pluginItem = (id: string, state: LocalPlugin["state"]): LocalPlugin =>
+      ({ id, dir: `/plugins/${id}`, requested: [], mcpServers: [], state }) as LocalPlugin;
+    let resolveFirst!: (value: { dir: string; mcpProviders: []; plugins: LocalPlugin[] }) => void;
+    let calls = 0;
+    const plugins = vi.fn(
+      () =>
+        new Promise<{ dir: string; mcpProviders: []; plugins: LocalPlugin[] }>((resolve) => {
+          calls += 1;
+          if (calls === 1) {
+            resolveFirst = resolve;
+          } else {
+            resolve({
+              dir: "/plugins",
+              mcpProviders: [],
+              plugins: [pluginItem("dice", "enabled")],
+            });
+          }
+        }),
+    );
+    const local = fakeLocal({ mode: "local", ownerAccess: true, plugins });
+    const bar = renderBar({ local, pluginsVersion: 0, settingsOpen: false });
+    bar.rerender({ local, pluginsVersion: 1, settingsOpen: false });
+
+    expect(await screen.findByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+
+    // 第一次（旧）请求晚到，不应把状态覆盖成待批准
+    await act(async () => {
+      resolveFirst({
+        dir: "/plugins",
+        mcpProviders: [],
+        plugins: [pluginItem("old", "needs-approval")],
+      });
+    });
+    expect(screen.getByRole("button", { name: "已启用 1 个插件：点开管理" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /待批准/ })).toBeNull();
+
+    // 失去房主权限后立即隐藏
+    bar.rerender({
+      local: fakeLocal({ enabled: false, canManage: false, ownerAccess: false, plugins }),
+      pluginsVersion: 1,
+      settingsOpen: false,
+    });
+    expect(screen.queryByRole("button", { name: /插件/ })).toBeNull();
   });
 
   it("IM 有要处理的连接时带计数角标，点了打开 IM 弹窗并定位到第一个", async () => {
@@ -1399,6 +1617,70 @@ describe("切换主 Agent 的列表", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("鼠标悬停到底部半露的 Agent 项只改高亮、不触发滚动，键盘 ↑↓ 仍正常滚入可见区", () => {
+    openList(roster(16));
+    const list = screen.getByRole("listbox", { name: "切换主 Agent" });
+    const items = screen.getAllByRole("option");
+    const rowHeight = 30;
+    const clientHeight = 195; // 6.5 行：下标 6（180..210）底部半露
+    Object.defineProperties(list, {
+      clientHeight: { value: clientHeight, configurable: true },
+      clientTop: { value: 0, configurable: true },
+    });
+    list.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 100 + clientHeight,
+        left: 0,
+        right: 260,
+        width: 260,
+        height: clientHeight,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    items.forEach((option, index) => {
+      Object.defineProperties(option, {
+        offsetTop: { value: index * rowHeight, configurable: true },
+        offsetHeight: { value: rowHeight, configurable: true },
+      });
+      option.getBoundingClientRect = () => {
+        const top = 100 + index * rowHeight - list.scrollTop;
+        return {
+          top,
+          bottom: top + rowHeight,
+          left: 0,
+          right: 260,
+          width: 260,
+          height: rowHeight,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+    });
+    list.scrollTop = 0;
+
+    // 鼠标移到底部半露的第 7 项（下标 6）：只改高亮，scrollTop 保持 0
+    const hover = new MouseEvent("mousemove", { bubbles: true, clientX: 80, clientY: 288 });
+    Object.defineProperties(hover, { movementX: { value: 0 }, movementY: { value: 4 } });
+    fireEvent(items[6]!, hover);
+    expect(items[6]!.className).toContain("active");
+    expect(list.scrollTop).toBe(0);
+
+    // 键盘按 ↓ 到下标 7（210..240）：正常滚动到 240 - 195 = 45
+    const input = screen.getByRole("combobox", { name: "过滤 Agent" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(items[7]!.className).toContain("active");
+    expect(list.scrollTop).toBe(45);
+
+    // 列表滚动后静止指针补发的事件不抢回高亮
+    const stationary = new MouseEvent("mousemove", { bubbles: true, clientX: 80, clientY: 288 });
+    Object.defineProperties(stationary, { movementX: { value: 0 }, movementY: { value: 0 } });
+    fireEvent(items[5]!, stationary);
+    expect(items[7]!.className).toContain("active");
+  });
 });
 
 describe("状态栏 · Agent 运行时", () => {
@@ -1673,10 +1955,14 @@ describe("底栏额度", () => {
   });
 
   it("服务和成员在重连、余量变化后位置不动，历史值不进摘要，切房间清掉旧面板", async () => {
-    const a = agent("a", "online", { provider: "codex", quota: [fresh(15, 10080)] });
+    const sameAt = new Date().toISOString();
+    const a = agent("a", "online", {
+      provider: "codex",
+      quota: [{ ...fresh(15, 10080), at: sameAt }],
+    });
     const b = agent("b", "busy", { provider: "codex" });
-    const c = agent("c", "online", { provider: "claude", quota: [fresh(4)] });
-    const d = agent("d", "online", { provider: "bee", quota: [fresh(1)] });
+    const c = agent("c", "online", { provider: "claude", quota: [{ ...fresh(4), at: sameAt }] });
+    const d = agent("d", "online", { provider: "bee", quota: [{ ...fresh(1), at: sameAt }] });
     const bar = renderBar({ participants: [d, c, b, a] });
     const summary = () => trigger().querySelector(".quota-summary")?.textContent;
     expect(summary()).toBe("15%");
@@ -1687,7 +1973,19 @@ describe("底栏额度", () => {
     expect(names()).toEqual(["a", "b", "c", "d"]);
     const { quota, ...plain } = a;
     for (const status of ["offline", "online"] as const) {
-      bar.rerender({ participants: [b, { ...plain, status, lastQuota: quota }, d, c] });
+      bar.rerender({
+        participants: [
+          b,
+          {
+            ...plain,
+            status,
+            lastSeenAt: new Date(Date.now() + 60_000).toISOString(),
+            lastQuota: quota,
+          },
+          d,
+          c,
+        ],
+      });
       expect(summary()).toBe("—");
       expect(names()).toEqual(["a", "b", "c", "d"]);
       expect(within(panel).getByText("上次 15%")).toBeTruthy();
@@ -2104,5 +2402,205 @@ describe("底栏额度", () => {
     expect(within(screen.getByRole("dialog")).getByText("0%")).toBeTruthy();
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("按最近使用排序并联动底部摘要，离线未上报沉底、纯刷新不插队", () => {
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+    const initial = [
+      agent("rd-claude", "offline", { provider: "claude", lastActiveAt: now }),
+      agent("rd-copilot", "offline", { provider: "copilot", lastActiveAt: now }),
+      agent("Grok", "online", {
+        provider: "grok",
+        lastActiveAt: ago(45),
+        lastModel: { id: "grok-4.7", at: ago(45) },
+        quotaRefresh: "ready",
+      }),
+      agent("Codex", "online", {
+        provider: "codex",
+        lastActiveAt: ago(5),
+        quota: [{ ...fresh(2, 10080), kind: "secondary", at: ago(2) }],
+        quotaRefresh: "ready",
+      }),
+      agent("rd-agy", "busy", {
+        provider: "agy",
+        lastActiveAt: ago(1),
+        quota: [
+          { ...fresh(51), pool: "gemini", at: ago(1) },
+          { ...fresh(80, 10080), kind: "secondary", pool: "gemini", at: ago(1) },
+        ],
+        quotaRefresh: "ready",
+      }),
+    ];
+    const bar = renderBar({ participants: initial });
+    const summaries = () =>
+      [...trigger().querySelectorAll(".quota-summary")].map((el) => el.textContent);
+    // 底栏摘要自动跟随最近使用的两个有有效读数的服务：Antigravity 51% + Codex 2%
+    expect(summaries()).toEqual(["51%", "2%"]);
+    fireEvent.click(trigger());
+    const serviceOrder = () =>
+      [...screen.getByRole("dialog").querySelectorAll(".quota-service")].map((el) =>
+        el.getAttribute("aria-label"),
+      );
+    expect(serviceOrder()).toEqual([
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Claude Code",
+      "Copilot CLI",
+    ]);
+
+    // 手动刷新久未使用的 Grok 后，读数原地更新但不抢占正在使用的服务位置
+    bar.rerender({
+      participants: initial.map((p) => (p.username === "Grok" ? { ...p, quota: [fresh(90)] } : p)),
+    });
+    expect(serviceOrder()).toEqual([
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Claude Code",
+      "Copilot CLI",
+    ]);
+    expect(summaries()).toEqual(["51%", "2%"]);
+
+    // 真正开始使用 Claude Code 后，Claude 升至顶部，底栏摘要切为 Claude 60% + Antigravity 51%
+    bar.rerender({
+      participants: initial.map((p) =>
+        p.username === "rd-claude"
+          ? { ...p, status: "busy", lastActiveAt: ago(0), quota: [fresh(60)] }
+          : p,
+      ),
+    });
+    expect(serviceOrder()).toEqual([
+      "Claude Code",
+      "Antigravity",
+      "Codex CLI",
+      "Grok Build",
+      "Copilot CLI",
+    ]);
+    expect(summaries()).toEqual(["60%", "51%"]);
+
+    // Codex 完全离线且从未上报或仅有持久化历史读数时，底栏不占空的「—」位置
+    bar.rerender({
+      participants: [
+        agent("rd-agy", "busy", {
+          provider: "agy",
+          lastActiveAt: ago(1),
+          quota: [{ ...fresh(51), pool: "gemini", at: ago(1) }],
+        }),
+        agent("Codex", "offline", { provider: "codex", lastActiveAt: now }),
+      ],
+    });
+    expect(summaries()).toEqual(["51%"]);
+    bar.rerender({
+      participants: [
+        agent("rd-agy", "busy", {
+          provider: "agy",
+          lastActiveAt: ago(1),
+          quota: [{ ...fresh(51), pool: "gemini", at: ago(1) }],
+        }),
+        agent("Codex", "offline", {
+          provider: "codex",
+          lastActiveAt: ago(120),
+          lastQuota: [{ ...fresh(20, 10080), kind: "secondary", at: ago(120) }],
+        }),
+      ],
+    });
+    expect(summaries()).toEqual(["51%"]);
+  });
+
+  it("单 Agent 服务统一走折叠服务卡，支持收起态直刷与展开查看模型和用量明细", async () => {
+    const grok = agent("Grok", "online", {
+      provider: "grok",
+      quotaRefresh: "ready",
+      lastModel: { id: "grok-4.7", at: now },
+    });
+    const refreshQuota = vi.fn();
+    const bar = renderBar({ participants: [grok], refreshQuota });
+    fireEvent.click(trigger());
+    const dialog = within(screen.getByRole("dialog"));
+    const card = dialog.getByRole("region", { name: "Grok Build" });
+    expect(card.querySelector("details")?.open).toBe(false);
+    expect(within(card).getByText("Grok")).toBeTruthy();
+    expect(within(card).getByText("在线")).toBeTruthy();
+    expect(within(card).getByText("尚未查询")).toBeTruthy();
+    // 收起态不平铺模型和用量记录行，保持与多 Agent 服务卡一致
+    expect(within(card).queryByText("已有用量记录")).toBeNull();
+    const cardBtn = () => within(card).getByRole("button", { name: "刷新 Grok Build 的额度" });
+    expect(cardBtn().closest("summary")).toBeNull();
+    expect(cardBtn().closest(".quota-fold-wrap")).toBeTruthy();
+    expect(cardBtn().classList.contains("btn-sm")).toBe(true);
+    fireEvent.click(cardBtn());
+    expect(refreshQuota).toHaveBeenCalledExactlyOnceWith(grok.id);
+    expect(card.querySelector("details")?.open).toBe(false);
+    // 刷新中按钮保持在服务卡标题行位置且显示居中加载动画
+    bar.rerender({ participants: [{ ...grok, quotaRefresh: "loading" }], refreshQuota });
+    expect(cardBtn().getAttribute("aria-busy")).toBe("true");
+    expect(cardBtn().querySelector(".btn-spinner")).toBeTruthy();
+    bar.rerender({ participants: [grok], refreshQuota });
+    // 展开后隐藏组级按钮，展示 Agent 详情与上次模型
+    await expand(card);
+    expect(within(card).queryByRole("button", { name: "刷新 Grok Build 的额度" })).toBeNull();
+    expect(within(card).getByText("已有用量记录")).toBeTruthy();
+    expect(within(card).getByText("上次模型 grok-4.7")).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "刷新 Grok 的额度" })).toBeTruthy();
+    bar.rerender({
+      participants: [{ ...grok, quota: [fresh(84, 10080)], quotaRefresh: "ready" }],
+      refreshQuota,
+    });
+    expect(within(card).getByText("84%")).toBeTruthy();
+  });
+
+  it("离线 Agent 具备服务端直查能力时保留刷新入口，刷新后按实时读数展示且持久化历史仍标上次", async () => {
+    const agyOff = agent("rd-agy-off", "offline", {
+      provider: "agy",
+      quotaRefresh: "ready",
+      lastQuota: [{ ...fresh(50), pool: "gemini" }],
+    });
+    const agyOff2 = agent("rd-agy-off2", "offline", { provider: "agy", quotaRefresh: "ready" });
+    const claudeOff = agent("rd-claude-off", "offline", {
+      provider: "claude",
+      lastQuota: [fresh(33)],
+    });
+    const refreshQuota = vi.fn();
+    const bar = renderBar({ participants: [agyOff, agyOff2, claudeOff], refreshQuota });
+    // 仅持久化历史值不进底栏摘要
+    expect(trigger().textContent).not.toContain("50%");
+    expect(trigger().textContent).not.toContain("33%");
+    fireEvent.click(trigger());
+    const dialog = within(screen.getByRole("dialog"));
+    const agyCard = dialog.getByRole("region", { name: "Antigravity" });
+    const claudeCard = dialog.getByRole("region", { name: "Claude Code" });
+    expect(within(agyCard).getByText("上次 50%")).toBeTruthy();
+    expect(within(claudeCard).getByText("上次 33%")).toBeTruthy();
+    expect(within(claudeCard).queryByRole("button", { name: /刷新/ })).toBeNull();
+    // 离线 Antigravity 卡片可直接点击刷新，优先选中当前报告来源的离线 Agent
+    const agyBtn = within(agyCard).getByRole("button", { name: "刷新 Antigravity 的额度" });
+    expect(agyBtn.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(agyBtn);
+    expect(refreshQuota).toHaveBeenCalledExactlyOnceWith(agyOff.id);
+    // 展开后离线 Agent 行内也保留刷新按钮
+    await expand(agyCard);
+    expect(within(agyCard).getByRole("button", { name: "刷新 rd-agy-off 的额度" })).toBeTruthy();
+    // 服务端离线直查返回最新 quota 后，即使 Agent 仍离线也按实时条展示并进入底栏摘要
+    bar.rerender({
+      participants: [
+        {
+          ...agyOff,
+          lastQuota: undefined,
+          quota: [
+            { ...fresh(86), pool: "gemini" },
+            { ...fresh(72, 10080), kind: "secondary", pool: "claude-gpt" },
+          ],
+          quotaRefresh: "ready",
+        },
+        agyOff2,
+        claudeOff,
+      ],
+      refreshQuota,
+    });
+    expect(trigger().textContent).toContain("72%");
+    expect(within(agyCard).getByText("86%")).toBeTruthy();
+    expect(within(agyCard).getByText("72%")).toBeTruthy();
+    expect(within(agyCard).queryByText("上次 86%")).toBeNull();
   });
 });

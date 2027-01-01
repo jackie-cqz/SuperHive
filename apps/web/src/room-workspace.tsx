@@ -43,6 +43,7 @@ import { type JumpDialog, useMessageJump, useMessageWindow } from "./use-message
 import { buildProgress, type ProgressPage } from "./progress";
 import { useMessageScroll } from "./use-message-scroll";
 import { useEarlierMessages } from "./use-earlier-messages";
+import { gapKey, recentMessages, type UsedRange } from "./history-gap";
 import {
   PluginSidePanel,
   pluginLayout,
@@ -193,7 +194,6 @@ export function useRoomWorkspace({
   const currentRoomWorkspace = currentRoom?.workspace;
   const {
     participants,
-    setMessages,
     whiteboard,
     whiteboardEpochRef,
     loadWhiteboardHistory,
@@ -318,6 +318,8 @@ export function useRoomWorkspace({
   const [expandedChatterIds, setExpandedChatterIds] = useState<ReadonlySet<string>>(new Set());
   // 同轮 Agent 过程与紧邻紧凑回执默认收拢；点开或跳转展开的记下其中消息 id
   const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(new Set());
+  // 连续已结束的常规定时批次默认折成一行；点开或跳转展开的记下其中消息 id
+  const [expandedScheduleIds, setExpandedScheduleIds] = useState<ReadonlySet<string>>(new Set());
   const pendingRef = useRef<PendingMessages | undefined>(undefined);
   /** 访客在这个房间自己那一行（成员列表里的）：期限、能不能看工作区文件以它为准，房主改了马上跟着变 */
   const guestSelfAccess = currentGuest
@@ -393,22 +395,32 @@ export function useRoomWorkspace({
     [workspaceRequest],
   );
   // 「任务目录」面板：从「⎇ 分支」下拉底部打开，和「代码」「产物」一样是大面板，同时只开一个
-  const [worktreesOpen, setWorktreesOpen] = useState(false);
+  // 工作区切换后立即卸载原面板，不能让它以新房间或新工作区的名义再读一次清单。
+  const worktreeKey = JSON.stringify([currentRoomId, currentRoom?.createdAt, currentRoomWorkspace]);
+  const [worktreesFor, setWorktreesFor] = useState<string>();
+  const worktreesOpen = worktreesFor === worktreeKey;
+  const setWorktreesOpen = useCallback(
+    (open: boolean) => setWorktreesFor(open ? worktreeKey : undefined),
+    [worktreeKey],
+  );
   const worktreesTriggerRef = useRef<HTMLButtonElement | null>(null);
   const canManageWorktrees = !remote && isOwner && local.enabled && Boolean(currentRoomWorkspace);
-  const openWorktrees = useCallback((trigger: HTMLButtonElement) => {
-    worktreesTriggerRef.current = trigger;
-    setArtifactsOpen(false);
-    setWorkspaceOpen(false);
-    setWorktreesOpen(true);
-  }, []);
+  const openWorktrees = useCallback(
+    (trigger: HTMLButtonElement) => {
+      worktreesTriggerRef.current = trigger;
+      setArtifactsOpen(false);
+      setWorkspaceOpen(false);
+      setWorktreesOpen(true);
+    },
+    [setWorktreesOpen],
+  );
   useEffect(() => {
     if (workspaceOpen || artifactsOpen) setWorktreesOpen(false);
-  }, [workspaceOpen, artifactsOpen]);
+  }, [workspaceOpen, artifactsOpen, setWorktreesOpen]);
   // 换房间、或这个房间不再满足条件（不是本机房主、仓库被去掉）时收起
   useEffect(() => {
     setWorktreesOpen(false);
-  }, [currentRoomId, canManageWorktrees]);
+  }, [setWorktreesOpen, canManageWorktrees]);
   const openWorkspaceSource = useCallback((source: string) => {
     setArtifactsOpen(false);
     setWorkspaceFocus({ source, nonce: Date.now() });
@@ -464,9 +476,13 @@ export function useRoomWorkspace({
     currentRoom?.leadAgent?.toLocaleLowerCase() === participant.username.toLocaleLowerCase();
   // 主 Agent 被删掉后服务端不再派给它：输入框不再这么提示
   const currentLeadAgent = participants.find(isLeadAgent)?.username;
-  const messageWindow = useMessageWindow({ messages, invocations, participants });
-  const { visibleLimit, setVisibleLimit, setExpandedTopicId, currentTopic, timeline } =
-    messageWindow;
+  const messageWindow = useMessageWindow({
+    messages,
+    gaps: room.gaps.get(gapKey(sessionId)),
+    invocations,
+    participants,
+  });
+  const { visibleLimit, setVisibleLimit, setExpandedTopicId, timeline } = messageWindow;
   // 「在做」超过 1 天没更新要标灰：房间整天没动静时也得重算，每 10 分钟走一次
   const [progressNow, setProgressNow] = useState(() => Date.now());
   useEffect(() => {
@@ -485,12 +501,18 @@ export function useRoomWorkspace({
       }),
     [currentRoomId, whiteboard, room.invocations, room.messages, username, isOwner, progressNow],
   );
+  // 往下翻：先放出已载入的，再接着向服务器取。上次没取到时等人点重试，不自动反复取。
+  const loadNewerRef = useRef<() => void>(() => undefined);
+  const loadNewerFromServer = useCallback(() => loadNewerRef.current(), []);
   const scroll = useMessageScroll({
     messages,
     username,
     timeline,
     releaseWindow: messageWindow.releaseWindow,
-    loadNewer: messageWindow.loadNewer,
+    loadNewer:
+      messageWindow.loadNewer ??
+      (messageWindow.detachedAt === undefined ? undefined : loadNewerFromServer),
+    historyThrough: room.historyThrough,
   });
   const { setPendingNewMessages, setShowJumpToBottom, nearBottomRef } = scroll;
   const closeStudioMessageRef = useRef<(() => void) | undefined>(undefined);
@@ -499,6 +521,8 @@ export function useRoomWorkspace({
     currentRoomId,
     currentRoomName,
     captureShareScroll: scroll.captureShareScroll,
+    unchecked: room.unchecked,
+    synced: room.checks !== undefined,
     studioScope: roomViewOpen ? sessionReadKey(sourceRoomKey, sessionId) : undefined,
     onStudioEnter: () => closeStudioMessageRef.current?.(),
   });
@@ -507,9 +531,12 @@ export function useRoomWorkspace({
     roomId: currentRoomId,
     base,
     authToken,
-    messages,
+    messages: messageWindow.loaded,
     messagesLoaded: room.messagesLoaded,
-    setMessages,
+    changes: room.changes,
+    addHistory: room.addHistory,
+    detachedAt: messageWindow.detachedAt,
+    extendWindow: messageWindow.loadNewer ? undefined : messageWindow.extendWindow,
     firstSeq: session?.firstSeq ?? room.firstSeq,
     setFirstSeq: room.setFirstSeq,
     roomEpochRef: room.roomEpochRef,
@@ -518,6 +545,10 @@ export function useRoomWorkspace({
     setVisibleLimit,
     captureScrollAnchor: scroll.captureScrollAnchor,
   });
+  loadNewerRef.current = () => {
+    // 断线了、换回有缓存的房间，快照到了再接着取：在那之前取的还得重取一遍
+    if (room.checks && earlierMessages.newer?.status === "idle") earlierMessages.newer.load();
+  };
 
   // 插件：当前房间能用的面板和 / 命令；批准、撤销后 Server 推 plugins.changed，重新取并卸掉失效的面板
   const [pluginsVersion, setPluginsVersion] = useState(0);
@@ -636,6 +667,7 @@ export function useRoomWorkspace({
     );
   }, [room.pendingApprovals, isOwner, messages, participants, username]);
   const composer = useComposer({
+    active,
     actionableApprovals,
     sessionId,
     currentRoomName: session?.title ? currentRoomName + " / " + session.title : currentRoomName,
@@ -665,12 +697,30 @@ export function useRoomWorkspace({
     },
     [setComposerDraft, composerTextareaRef],
   );
-  const positions = useRef(new RoomCache<RoomScrollPosition>(32));
+  const positions = useRef(
+    new RoomCache<RoomScrollPosition & { roomKey: string; sessionId: string | undefined }>(32),
+  );
+  const mounted = timeline.length
+    ? { from: timeline[0]!.message.seq, to: timeline.at(-1)!.message.seq }
+    : undefined;
+  const currentPosition = (): RoomScrollPosition => {
+    const nearBottom = nearBottomRef.current;
+    return {
+      scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
+      nearBottom,
+      visibleLimit,
+      // 往上翻着时固定住眼前这一段：离开期间来了新消息、断线漏了一段，回来看到的还是它
+      reading: nearBottom ? messageWindow.reading : messageWindow.heldWindow(true),
+      mounted,
+      rows: scroll.currentPlace(),
+    };
+  };
+  const received = () => room.behindRef.current ?? room.latestSeqRef.current;
   const rememberScroll = () =>
     positions.current.set(sessionReadKey(sourceRoomKey, sessionId), {
-      scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
-      nearBottom: nearBottomRef.current,
-      visibleLimit,
+      ...currentPosition(),
+      roomKey: sourceRoomKey,
+      sessionId,
     });
   function switchSession(id?: string, nextRoom = currentRoomId) {
     beginNavigation(nextRoom);
@@ -680,7 +730,8 @@ export function useRoomWorkspace({
     if (!sessionNav || (id === sessionId && nextRoom === currentRoomId)) return;
     if (nextRoom === currentRoomId) rememberScroll();
     const saved = positions.current.get(sessionReadKey(nextRoom, id));
-    scroll.restoreRoomScroll(saved);
+    scroll.restoreRoomScroll(saved, received());
+    messageWindow.restoreReading(saved?.reading);
     setVisibleLimit(saved?.visibleLimit ?? 25);
     setExpandedTopicId(undefined);
     sessionNav.select(id);
@@ -701,20 +752,23 @@ export function useRoomWorkspace({
       ? { switchSession: selectSession }
       : {}),
     messages: room.messages,
+    gaps: room.gaps,
     messagesLoaded: room.messagesLoaded,
-    setMessages,
+    changes: room.changes,
+    addHistory: room.addHistory,
+    firstSeq: room.firstSeq,
     meta,
     authToken,
     base,
     currentRoomId,
     currentRoomIdRef,
-    currentTopic,
-    visibleLimit,
+    readAround: messageWindow.readAround,
     setVisibleLimit,
     setExpandedTopicId,
     setOpenMachineIds,
     setExpandedChatterIds,
     setExpandedTurnIds,
+    setExpandedScheduleIds,
     closeMobilePanel,
     setError,
     setGotoNotice,
@@ -732,6 +786,38 @@ export function useRoomWorkspace({
     locateLatestBySender,
   } = jump;
   closeStudioMessageRef.current = jump.closeStudioMessage;
+  room.viewRef.current = {
+    inUse: () => {
+      const placesOf = (ids: ReadonlySet<string | null | undefined>): UsedRange[] =>
+        room.messages
+          .filter((message) => ids.has(message.id))
+          .map(({ seq, sessionId }) => ({ sessionId, from: seq, to: seq }));
+      const height = scroll.messageListRef.current?.clientHeight ?? 0;
+      const onScreen = scroll.rowsInView().filter(({ offset }) => offset < height);
+      return [
+        ...placesOf(new Set(onScreen.map(({ id }) => id))),
+        ...placesOf(
+          new Set<string | undefined>(share.selectedMessageIds)
+            .add(jump.studioMessage?.id)
+            .add(jump.pendingLocateId)
+            .add(jump.pendingJumpId),
+        ),
+        ...(mounted ? [{ sessionId, ...mounted }] : []),
+        ...placesOf(composer.answerTargets()),
+        ...[...positions.current.values()].flatMap((position) =>
+          position.roomKey === sourceRoomKey &&
+          position.sessionId !== sessionId &&
+          !position.nearBottom &&
+          position.mounted
+            ? [{ sessionId: position.sessionId, ...position.mounted }]
+            : [],
+        ),
+      ];
+    },
+    holdPlace: () => {
+      if (!nearBottomRef.current) messageWindow.holdWindow(true);
+    },
+  };
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
   const locateMessageFromMarkdown = useCallback(
@@ -973,8 +1059,9 @@ export function useRoomWorkspace({
     currentRoom?.sessions?.length || sessionId || room.messages.some((item) => !!item.sessionId),
   );
   const latestAgentMessages = useMemo(
-    () => indexLatestAgentMessages(room.messages, currentRoomId, sessionId),
-    [room.messages, currentRoomId, sessionId],
+    () =>
+      indexLatestAgentMessages(recentMessages(room.messages, room.gaps), currentRoomId, sessionId),
+    [room.messages, room.gaps, currentRoomId, sessionId],
   );
   function latestAgentMessageSeq(name: string): number | undefined {
     return latestAgentMessages.get(name.toLocaleLowerCase())?.seq;
@@ -1009,17 +1096,10 @@ export function useRoomWorkspace({
         rememberScroll();
         sessionNav.select(undefined);
       }
-      const cachedScroll = room.activateRoom(
-        roomId,
-        {
-          scrollTop: scroll.messageListRef.current?.scrollTop ?? 0,
-          nearBottom: nearBottomRef.current,
-          visibleLimit,
-        },
-        nextSourceId,
-      );
+      const cachedScroll = room.activateRoom(roomId, currentPosition(), nextSourceId);
       const mainScroll = sessionNav ? positions.current.get(roomId) : cachedScroll;
-      scroll.restoreRoomScroll(mainScroll);
+      scroll.restoreRoomScroll(mainScroll, received());
+      messageWindow.restoreReading(mainScroll?.reading);
       setProgressPage("summary");
       setHighlightedMessageId(undefined);
       enteringRoom(roomId);
@@ -1032,6 +1112,9 @@ export function useRoomWorkspace({
       room.activateRoom,
       enteringRoom,
       scroll.restoreRoomScroll,
+      timeline,
+      messageWindow.reading,
+      messageWindow.restoreReading,
       visibleLimit,
       sourceRoomKey,
       sessionId,
@@ -1116,6 +1199,8 @@ export function useRoomWorkspace({
     setExpandedChatterIds,
     expandedTurnIds,
     setExpandedTurnIds,
+    expandedScheduleIds,
+    setExpandedScheduleIds,
     pendingRef,
     pendingMessages,
     share,
@@ -1264,6 +1349,7 @@ export type RoomWorkspaceProps = {
   // 菜单和提醒
   openSenderMenu: MessageListProps["openSenderMenu"];
   studioActions?: (participant: Participant) => ContextMenuItem[];
+  studioNavigation?: ReactNode;
   openMemberMenu: (
     event: ReactMouseEvent<HTMLElement>,
     participant: Participant,
@@ -1327,6 +1413,7 @@ export function RoomWorkspace({
   openSenderMenu,
   openMemberMenu,
   studioActions,
+  studioNavigation,
   setContextMenu,
   attention,
 }: RoomWorkspaceProps) {
@@ -1373,6 +1460,8 @@ export function RoomWorkspace({
     setExpandedChatterIds,
     expandedTurnIds,
     setExpandedTurnIds,
+    expandedScheduleIds,
+    setExpandedScheduleIds,
     pendingMessages,
     share,
     workspaceOpen,
@@ -1473,7 +1562,7 @@ export function RoomWorkspace({
       }}
       api={{
         messages: (limit) =>
-          messages
+          recentMessages(messages, room.gaps)
             .filter((message) => !message.deletedAt)
             .slice(-limit)
             .map((message) => ({
@@ -1646,6 +1735,8 @@ export function RoomWorkspace({
                 setExpandedChatterIds={setExpandedChatterIds}
                 expandedTurnIds={expandedTurnIds}
                 setExpandedTurnIds={setExpandedTurnIds}
+                expandedScheduleIds={expandedScheduleIds}
+                setExpandedScheduleIds={setExpandedScheduleIds}
                 openSenderMenu={openSenderMenu}
                 openContextMenu={setContextMenu}
                 locateMessageFromMarkdown={locateMessageFromMarkdown}
@@ -1687,6 +1778,7 @@ export function RoomWorkspace({
                       ready: room.messagesLoaded,
                       epoch: artifactsEpoch,
                     }}
+                    navigation={studioNavigation}
                     memberActions={studioActions}
                     onDesks={studioRosterOpen ? setStudioDesks : undefined}
                     openDeskRef={openDeskRef}
@@ -1722,7 +1814,7 @@ export function RoomWorkspace({
             </div>
             <SharePanel
               share={share}
-              messages={messages}
+              messages={roomViewOpen ? messages : messageWindow.loaded}
               currentRoomName={currentRoomName}
               agentAvatarByName={agentAvatarByName}
             />
@@ -1834,9 +1926,9 @@ export function RoomWorkspace({
 
       {worktreesOpen && canManageWorktrees && currentRoom && (
         <WorktreePanel
-          key={JSON.stringify([currentRoomId, currentRoom.createdAt])}
           roomId={currentRoomId}
           roomCreatedAt={currentRoom.createdAt}
+          roomWorkspace={currentRoomWorkspace}
           roomName={currentRoomName}
           api={local}
           onClose={() => {

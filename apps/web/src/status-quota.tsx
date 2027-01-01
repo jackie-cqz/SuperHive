@@ -68,13 +68,25 @@ type Rows = QuotaService[];
 type Refresh = ((agentId: string) => void) | undefined;
 
 export function quotaSummary(rows: Rows) {
-  // 摘要仍限两个服务。为 Codex 保留位置；只用未过期的在线读数，不能拿历史值报余量。
+  // 摘要仍限两个服务（按最近使用排序后的列表顺序取前两项）。为在线或已有读数的 Codex 保留位置；只用未过期的在线读数，不能拿历史值报余量。
   const visible = rows
     .map(({ key, label, logo, agents }) => {
       const latest = latestReport(agents);
-      return { key, label, logo, lowest: latest?.lowest, source: latest?.agent.username };
+      const active = agents.some((row) => row.agent.status !== "offline");
+      return {
+        key,
+        label,
+        logo,
+        lowest: latest?.lowest,
+        source: latest?.agent.username,
+        active,
+        latest,
+      };
     })
-    .filter(({ key, lowest }) => key === "codex" || lowest)
+    .filter(
+      ({ key, lowest, active, latest }) =>
+        lowest || (key === "codex" && (active || (latest && !latest.historical))),
+    )
     .slice(0, 2);
   const count = t("{0} 个服务", { 0: rows.length });
   const hasValue = visible.some((row) => row.lowest);
@@ -226,7 +238,7 @@ function AgentRow({
         ) : (
           <span className="quota-unavailable">{unavailable(row)}</span>
         )}
-        {agent.quotaRefresh && agent.status !== "offline" && refreshQuota && (
+        {agent.quotaRefresh && refreshQuota && (
           <IconButton
             size="sm"
             className="quota-refresh"
@@ -279,15 +291,19 @@ function Service({
 }: DetailsProps & { service: QuotaService; searching: boolean }) {
   const { agents, logo, label } = service;
   const [open, setOpen] = useState(searching);
+  const single = agents.length === 1 ? agents[0] : undefined;
+  const singleBusy = single?.agent.status === "busy";
   const report = latestReport(agents);
   const different = reportsDiffer(agents);
   const refreshing = agents.some((row) => row.agent.quotaRefresh === "loading");
   const failed = agents.some((row) => row.agent.quotaRefresh === "failed");
   const refreshTarget =
-    agents.find((row) => row.agent.status !== "offline" && row.agent.quotaRefresh === "loading") ??
+    agents.find((row) => row.agent.quotaRefresh === "loading") ??
     (report?.agent.quotaRefresh && report.agent.status === "online" ? report : undefined) ??
     agents.find((row) => row.agent.quotaRefresh && row.agent.status === "online") ??
-    agents.find((row) => row.agent.quotaRefresh && row.agent.status !== "offline");
+    (report?.agent.quotaRefresh && report.agent.status === "offline" ? report : undefined) ??
+    agents.find((row) => row.agent.quotaRefresh && row.agent.status === "offline") ??
+    agents.find((row) => row.agent.quotaRefresh && row.agent.status === "busy");
   const groupBusy = !refreshing && refreshTarget?.agent.status === "busy";
   const entries = () =>
     agents.map((row) => (
@@ -314,7 +330,20 @@ function Service({
     <>
       {heading}
       {!open &&
-        (report ? (
+        (single ? (
+          <>
+            {report && <WindowList row={report} now={now} />}
+            <span className="quota-source">
+              <Tooltip content={single.agent.username} overflowOnly>
+                <span className="quota-agent">{single.agent.username}</span>
+              </Tooltip>
+              <span className={singleBusy ? "quota-busy" : "quota-state"}>
+                {singleBusy ? t("忙碌") : participantStatusLabel(single.agent.status)}
+              </span>
+              {report ? <Updated at={report.at} now={now} /> : <span>{unavailable(single)}</span>}
+            </span>
+          </>
+        ) : report ? (
           <>
             <WindowList row={report} now={now} />
             <span className="quota-source">
@@ -337,43 +366,36 @@ function Service({
   );
   return (
     <section className="quota-service" aria-label={label}>
-      {agents.length === 1 ? (
-        <>
-          {heading}
-          {entries()}
-        </>
-      ) : (
-        <div className="quota-fold-wrap">
-          <Disclosure
-            className="quota-fold"
-            summaryClassName="quota-toggle"
-            summary={summary}
-            open={open}
-            onToggle={(event) => setOpen(event.currentTarget.open)}
+      <div className="quota-fold-wrap">
+        <Disclosure
+          className="quota-fold"
+          summaryClassName="quota-toggle"
+          summary={summary}
+          open={open}
+          onToggle={(event) => setOpen(event.currentTarget.open)}
+        >
+          {open && entries()}
+        </Disclosure>
+        {!open && refreshTarget && refreshQuota && (
+          <IconButton
+            size="sm"
+            className="quota-group-refresh"
+            label={t("刷新 {0} 的额度", { 0: label })}
+            tooltip={
+              groupBusy
+                ? t("空闲时可刷新额度")
+                : refreshing
+                  ? t("正在刷新额度")
+                  : t("刷新 {0} 的额度", { 0: label })
+            }
+            disabled={groupBusy}
+            loading={refreshing}
+            onClick={() => refreshQuota(refreshTarget.agent.id)}
           >
-            {open && entries()}
-          </Disclosure>
-          {!open && refreshTarget && refreshQuota && (
-            <IconButton
-              size="sm"
-              className="quota-group-refresh"
-              label={t("刷新 {0} 的额度", { 0: label })}
-              tooltip={
-                groupBusy
-                  ? t("空闲时可刷新额度")
-                  : refreshing
-                    ? t("正在刷新额度")
-                    : t("刷新 {0} 的额度", { 0: label })
-              }
-              disabled={groupBusy}
-              loading={refreshing}
-              onClick={() => refreshQuota(refreshTarget.agent.id)}
-            >
-              <Icon name="refresh" size={14} />
-            </IconButton>
-          )}
-        </div>
-      )}
+            <Icon name="refresh" size={14} />
+          </IconButton>
+        )}
+      </div>
     </section>
   );
 }

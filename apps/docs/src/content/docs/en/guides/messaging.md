@@ -112,7 +112,7 @@ Whether system notifications can pop up depends on how you opened the page:
 | Total attachment size per message | 50 MB                     |
 | Uploads never sent with a message | Cleaned up after 24 hours |
 
-Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (7, 30, or 90 days) without removing message text.
+Room storage and personal staging space also have quotas, and hitting them can cause uploads to fail; a file under the per-file limit isn't guaranteed to upload. When a room hits its quota, the owner can click **Manage storage** on the notice or in room settings to adjust that room's attachment limit or clear older attachments (before today, before yesterday, 7 / 30 / 90 days, all attachments, or custom days/hours) without removing message text.
 
 ### Preview and download
 
@@ -137,7 +137,17 @@ Screenshot of the demo environment: names, rooms, and repos are sample data, and
 
 Screenshot of the demo environment: names, rooms, and repos are sample data, and the image follows the docs' light/dark theme. "Show in chat" jumps back to the message that posted the file.
 
-`/path/to/report.pdf` on your own computer isn't a link anyone else can download. When asking an agent to deliver results, say explicitly "deliver it as a room attachment". The Bridge can only publish readable files inside the agent's actual working directory, and read-only agents can't publish generated files. Whether a given Runtime can view images or parse files directly depends on what it actually manages to read.
+By default, agents should summarize verification results in the reply and attach only the deliverables you need and relevant screenshots. They should keep internal test archives, JSON results, and logs local unless you request them. If an archive exceeds the size limit, agents should not split and resend it on their own. To get the full test records or a ZIP of the source code, ask for them as room attachments.
+
+`/path/to/report.pdf` on your own computer isn't a link anyone else can download. The Bridge can only publish readable files inside the agent's actual working directory, and read-only agents can't publish generated files. Whether a given Runtime can view images or parse files directly depends on what it actually manages to read.
+
+## Voice input
+
+1. Click the microphone next to the send button at the bottom right of the message box, allow microphone access, and start talking. The first time, a speech model of about 39 MB is downloaded; click the microphone again once it's ready.
+2. When you're done, click "Send" (or press the send shortcut) to stop the mic and send right away, or click "Done" / press `Esc` to stop and keep editing.
+3. Review before sending when editing. Abbreviations such as `README` and `PR`, and strongly accented English, may be misheard.
+
+It understands Chinese, English, and a mix of both without switching languages. Recognition runs in your browser: audio never goes through the Hive Server or to any online service. Browsers only allow the microphone on `https` or local addresses, so on a LAN `http` address the microphone is grayed out; click it to see why.
 
 ## Things to watch
 

@@ -11,9 +11,11 @@ import { copyTextToClipboard } from "./clipboard";
 import { AvatarGlyph, avatarHueStyle } from "./avatar";
 import { MessageMarkdown } from "./message-markdown-lazy";
 import { t } from "./i18n";
+import { isUnchecked, type UncheckedRange } from "./history-gap";
 import { Button } from "./button";
 import { Icon } from "./app-icons";
 import { MailNoticeCard, mailCountOf, mailNoticeOf, mailPlainText, mailboxOf } from "./mail-notice";
+import { scheduleTriggerMeta } from "./schedule-fold";
 import type { TimeFormat } from "./app-storage";
 import { useTimeFormat, type TimeOptions } from "./message-time";
 
@@ -34,7 +36,13 @@ export function useShareSelection({
   captureShareScroll,
   studioScope,
   onStudioEnter,
+  unchecked = [],
+  synced = true,
 }: {
+  /** 重连后还没和服务器核对过的几段：里面可能有断线期间撤回、清理掉的，核对完才能导出 */
+  unchecked?: readonly UncheckedRange[] | undefined;
+  /** 断线了，或刚换回这个房间、还没连上：撤回和清理都还不知道，也不能导出 */
+  synced?: boolean;
   studioScope?: string | undefined;
   /** 工作室进入分享时取消未完成的旧定位并关闭消息详情，避免详情晚到后叠在分享上。 */
   onStudioEnter?: (() => void) | undefined;
@@ -55,6 +63,11 @@ export function useShareSelection({
     () => messages.filter((message) => selectedMessageIds.has(message.id) && !message.deletedAt),
     [messages, selectedMessageIds],
   );
+  const checking = useMemo(
+    () => synced && selectedMessages.some((message) => isUnchecked(unchecked, message)),
+    [selectedMessages, unchecked, synced],
+  );
+  const offline = !synced && selectedMessages.length > 0;
 
   function setShareMode(next: boolean) {
     if (next === shareMode) return;
@@ -80,18 +93,12 @@ export function useShareSelection({
     });
   }
 
-  function toggleSelectAllMessages(scope?: readonly ChatMessage[]) {
-    if (!scope) {
-      setSelectedMessageIds((previous) =>
-        previous.size === messages.length
-          ? new Set()
-          : new Set(messages.map((message) => message.id)),
-      );
-      return;
-    }
-    // 工作室里的全选只作用于筛选结果，不改变其他已选消息。
+  /** 全选只加上正在看的这些，之前在别处选的留着；都选上了再点就是清空，全部去掉，不留看不见的 */
+  function toggleSelectAllMessages(scope: readonly ChatMessage[], filtered = false) {
     setSelectedMessageIds((previous) => {
       const clear = scope.every(({ id }) => previous.has(id));
+      if (clear && !filtered) return new Set();
+      // 工作室里的全选和清空只作用于筛选结果，不改变其他已选消息。
       const next = new Set(previous);
       for (const { id } of scope) {
         if (clear) next.delete(id);
@@ -162,6 +169,8 @@ export function useShareSelection({
     shareFeedback,
     shareCardRef,
     selectedMessages,
+    checking,
+    offline,
     toggleMessageSelected,
     toggleSelectAllMessages,
     exitShareMode,
@@ -195,12 +204,20 @@ export function ShareBar({
     shareFeedback,
     shareCardRef,
     selectedMessages,
+    checking,
+    offline,
     toggleSelectAllMessages,
     exitShareMode,
     copyShareMarkdown,
     downloadShareMarkdown,
     exportShareImage,
   } = share;
+  const disabled = selectedMessages.length === 0 || shareBusy || checking || offline;
+  const status = offline
+    ? t("连上并核对后才能导出")
+    : checking
+      ? t("正在核对，核对完才能导出")
+      : shareFeedback;
   return (
     <>
       {shareMode && (
@@ -209,37 +226,25 @@ export function ShareBar({
             {t("已选 {0} 条", { 0: selectedMessages.length })}
           </span>
           <Button
-            onClick={() => toggleSelectAllMessages(studio ? messages : undefined)}
+            onClick={() => toggleSelectAllMessages(messages, studio)}
             disabled={studio && !messages.length}
           >
-            {messages.length > 0 &&
-            (studio
-              ? messages.every(({ id }) => selectedMessageIds.has(id))
-              : selectedMessageIds.size === messages.length)
+            {messages.length > 0 && messages.every(({ id }) => selectedMessageIds.has(id))
               ? t("清空")
               : t("全选")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={() => void copyShareMarkdown()}
-          >
+          <Button disabled={disabled} onClick={() => void copyShareMarkdown()}>
             {t("复制 Markdown")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={downloadShareMarkdown}
-          >
+          <Button disabled={disabled} onClick={downloadShareMarkdown}>
             {t("下载 .md")}
           </Button>
-          <Button
-            disabled={selectedMessages.length === 0 || shareBusy}
-            onClick={() => void exportShareImage()}
-          >
+          <Button disabled={disabled} onClick={() => void exportShareImage()}>
             {shareBusy ? t("导出中…") : t("导出图片")}
           </Button>
-          {shareFeedback && (
+          {status && (
             <span className="share-feedback" role="status">
-              {shareFeedback}
+              {status}
             </span>
           )}
           <Button variant="ghost" className="share-exit" onClick={exitShareMode}>
@@ -256,20 +261,28 @@ export function ShareBar({
             </header>
             {selectedMessages.map((message) => {
               const mail = message.kind === "mail";
+              const schedule = message.kind === "schedule";
+              const scheduleMeta = schedule ? scheduleTriggerMeta(message) : undefined;
               const notice = mail ? mailNoticeOf(message) : undefined;
               const mailbox = mail ? mailboxOf(message) : undefined;
               const count = mail ? mailCountOf(message) : 0;
               return (
                 <div
                   key={message.id}
-                  className={`share-card-message ${message.senderType} ${mail ? "mail-notice" : ""}`}
+                  className={`share-card-message ${message.senderType} ${mail ? "mail-notice" : ""} ${schedule ? "schedule-notice" : ""}`}
                   style={
-                    message.senderType === "human" ? avatarHueStyle(message.senderName) : undefined
+                    message.senderType === "human" && !mail && !schedule
+                      ? avatarHueStyle(message.senderName)
+                      : undefined
                   }
                 >
                   {mail ? (
                     <span className="share-card-avatar mail-notice-avatar">
                       <Icon name="mail" size={16} />
+                    </span>
+                  ) : schedule ? (
+                    <span className="share-card-avatar schedule-notice-avatar">
+                      <Icon name="clock" size={15} />
                     </span>
                   ) : (
                     <span className={`share-card-avatar ${message.senderType}`}>
@@ -287,9 +300,14 @@ export function ShareBar({
                           ? count > 1
                             ? t("{0} 封新邮件", { 0: count })
                             : t("新邮件")
-                          : message.senderName}
+                          : schedule
+                            ? t("定时触发")
+                            : message.senderName}
                       </strong>
                       {mailbox && <span className="share-card-mailbox">{mailbox}</span>}
+                      {scheduleMeta?.agent && (
+                        <span className="share-card-mailbox">@{scheduleMeta.agent}</span>
+                      )}
                       {message.senderType === "agent" && <b>Agent</b>}
                       <time dateTime={message.createdAt}>
                         {formatShareTimestamp(message.createdAt)}
@@ -306,9 +324,16 @@ export function ShareBar({
                         <p className="message-plain">{mailPlainText(message.content)}</p>
                       ) : (
                         <Suspense
-                          fallback={<p className="message-body-fallback">{message.content}</p>}
+                          fallback={
+                            <p className="message-body-fallback">
+                              {scheduleMeta?.structured ? scheduleMeta.task : message.content}
+                            </p>
+                          }
                         >
-                          <MessageMarkdown content={message.content} deferImages={studio} />
+                          <MessageMarkdown
+                            content={scheduleMeta?.structured ? scheduleMeta.task : message.content}
+                            deferImages={studio}
+                          />
                         </Suspense>
                       )}
                     </div>
@@ -365,7 +390,7 @@ function StudioSharePicker(props: Parameters<typeof ShareBar>[0]) {
     const active = document.activeElement;
     if (active === document.body || (active?.matches(":disabled") && panel?.contains(active)))
       panel?.focus({ preventScroll: true });
-  }, [rows, query, share.shareBusy, share.selectedMessages]);
+  }, [rows, query, share.shareBusy, share.checking, share.offline, share.selectedMessages]);
   return createPortal(
     <AppDialog
       size="md"

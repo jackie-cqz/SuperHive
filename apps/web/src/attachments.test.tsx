@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import {
   act,
   cleanup,
@@ -16,6 +18,7 @@ import {
   AttachmentLocalOpenContext,
   ComposerAttachments,
   FilePreview,
+  Lightbox,
   MessageAttachments,
   formatBytes,
   nameForPastedFile,
@@ -310,6 +313,93 @@ describe("待发附件", () => {
 });
 
 describe("图片查看器", () => {
+  const css = readFileSync(path.join(import.meta.dirname, "styles/attachments.css"), "utf8");
+
+  function renderViewer() {
+    const onIndex = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <Lightbox
+        images={["a", "b", "c"].map((id) => ({ id, name: `${id}.png` }))}
+        index={1}
+        base=""
+        token={undefined}
+        src="blob:b"
+        onIndex={onIndex}
+        onClose={onClose}
+      />,
+    );
+    return { onIndex, onClose };
+  }
+
+  it("切图、缩放和关闭的圆形按钮居中显示矢量图标，点击图标只触发对应操作", () => {
+    render(<style>{css}</style>);
+    const { onIndex, onClose } = renderViewer();
+    const zoom = screen.getByRole("button", { name: "复位缩放" });
+    for (const [name, diameter] of [
+      ["上一张", "44px"],
+      ["下一张", "44px"],
+      ["缩小", "30px"],
+      ["放大", "30px"],
+      ["关闭", "36px"],
+    ]) {
+      const button = screen.getByRole("button", { name });
+      const style = getComputedStyle(button);
+      expect(style.width).toBe(style.height);
+      expect(style.getPropertyValue("--diameter")).toBe(diameter);
+      expect(style.padding).toBe("0px");
+      expect(style.borderRadius).toBe("50%");
+      expect(style.display).toBe("grid");
+      expect(style.placeItems).toBe("center");
+      const icon = button.querySelector('svg[aria-hidden="true"]');
+      expect(icon, name).not.toBeNull();
+      fireEvent.click(icon!);
+      if (name === "缩小") expect(zoom.textContent).toBe("67%");
+      if (name === "放大") expect(zoom.textContent).toBe("100%");
+    }
+    expect(onIndex.mock.calls).toEqual([[0], [2]]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("窄屏关闭键避开大图，切图键贴底，缩放百分比从三位变两位时仍保留三位宽度", () => {
+    // jsdom 不按视口宽度应用媒体查询，在这里启用窄屏规则。
+    render(<style>{css.replaceAll("@media (max-width: 720px)", "@media screen")}</style>);
+    renderViewer();
+    const close = getComputedStyle(screen.getByRole("button", { name: "关闭" }));
+    const viewer = getComputedStyle(screen.getByRole("dialog"));
+    // 8px 上边距加 36px 圆钮，舞台还要在这之下，并给桌面窗口按钮留位。
+    expect(close.top).toBe("8px");
+    expect(viewer.padding).toContain("calc(48px + var(--titlebar-safe-top, 0px))");
+    for (const name of ["上一张", "下一张"]) {
+      const style = getComputedStyle(screen.getByRole("button", { name }));
+      expect(style.gridRow).toBe("2");
+      expect(style.alignSelf).toBe("end");
+    }
+    const zoom = screen.getByRole("button", { name: "复位缩放" });
+    const width = getComputedStyle(zoom).width;
+    expect(width).toContain("3ch");
+    fireEvent.click(screen.getByRole("button", { name: "缩小" }));
+    expect(zoom.textContent).toBe("67%");
+    expect(getComputedStyle(zoom).width).toBe(width);
+  });
+
+  it("达到缩放上下限时，焦点留在预览中，禁用按钮说明原因", () => {
+    renderViewer();
+    const viewer = screen.getByRole("dialog");
+    const zoomOut = screen.getByRole("button", { name: "缩小" });
+    const zoomIn = screen.getByRole("button", { name: "放大" });
+    zoomOut.focus();
+    for (let i = 0; i < 2; i++) fireEvent.click(zoomOut);
+    expect(zoomOut).toHaveProperty("disabled", true);
+    expect(document.activeElement).toBe(viewer);
+    expect(screen.getByRole("button", { name: "缩小", description: "已缩至最小" })).toBe(zoomOut);
+    zoomIn.focus();
+    for (let i = 0; i < 7; i++) fireEvent.click(zoomIn);
+    expect(zoomIn).toHaveProperty("disabled", true);
+    expect(document.activeElement).toBe(viewer);
+    expect(screen.getByRole("button", { name: "放大", description: "已放至最大" })).toBe(zoomIn);
+  });
+
   it("同一条消息的多张图可以用方向键切换，并能放大缩小与复位", async () => {
     let made = 0;
     vi.stubGlobal(
@@ -338,9 +428,16 @@ describe("图片查看器", () => {
     );
     const first = await screen.findByRole("button", { name: "查看图片 a.png" });
     await vi.waitFor(() => expect(first).toHaveProperty("disabled", false));
+    first.focus();
     fireEvent.click(first);
     const viewer = await screen.findByRole("dialog", { name: "a.png" });
     expect(viewer.textContent).toContain("1 / 3");
+    expect(document.activeElement).toBe(viewer);
+    // 和 3D 消息预览一样，只在可见按钮间循环。jsdom 不做实际布局。
+    for (const button of within(viewer).getAllByRole("button"))
+      Object.defineProperty(button, "getClientRects", { value: () => [{}] });
+    fireEvent.keyDown(viewer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(within(viewer).getByRole("button", { name: "关闭" }));
 
     fireEvent.keyDown(window, { key: "ArrowRight" });
     expect(await screen.findByRole("dialog", { name: "b.png" })).toBeTruthy();
@@ -391,6 +488,7 @@ describe("图片查看器", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(first);
   });
 
   it("放大后父组件重新渲染（房间里来了新消息）不会把缩放复位", async () => {

@@ -483,8 +483,10 @@
   inset: 0;
   z-index: 1000;
   display: grid;
+  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
   place-items: center;
-  padding: 56px 72px 72px;
+  row-gap: 12px;
+  padding: 56px 72px 18px;
   background: rgb(0 0 0 / 0.85);
   cursor: zoom-out;
   overscroll-behavior: contain;
@@ -492,7 +494,9 @@
 }
 
 .attachment-lightbox-stage {
+  /* 工具栏换行时舞台只占剩余空间，让大图始终能按舞台宽高完整缩放。 */
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -501,10 +505,8 @@
 }
 
 .attachment-lightbox img {
-  /* 默认整张图放进可视区：网格里的百分比高度不起作用（网格行高随内容），直接按视口减去四周留白算 */
-  max-width: min(100%, calc(100vw - 144px));
-  max-height: calc(100vh - 128px);
-  max-height: calc(100dvh - 128px);
+  max-width: 100%;
+  max-height: 100%;
   object-fit: contain;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-dialog);
@@ -530,18 +532,42 @@
   color: rgb(255 255 255 / 0.8);
 }
 
-.attachment-lightbox-nav {
-  position: absolute;
-  top: 50%;
-  width: 44px;
-  height: 44px;
-  margin-top: -22px;
-  border: 0;
+.attachment-lightbox-nav,
+.attachment-lightbox-close,
+.attachment-lightbox-step {
+  display: grid;
+  place-items: center;
+  width: var(--diameter);
+  height: var(--diameter);
+  padding: 0;
   border-radius: 50%;
+  appearance: none;
+  /* 分数坐标时让 Firefox 一起取整圆底和 SVG，避免高分屏上相差一个物理像素。 */
+  transform: translate(0);
+}
+
+.attachment-lightbox-nav,
+.attachment-lightbox-close {
+  position: absolute;
+  border: 0;
   background: rgb(255 255 255 / 0.15);
   color: #fff;
-  font-size: 28px;
-  line-height: 1;
+}
+
+.attachment-lightbox-nav {
+  --diameter: 44px;
+  top: 50%;
+  margin-top: calc(var(--diameter) / -2);
+}
+
+.attachment-lightbox-close {
+  --diameter: 36px;
+  top: 16px;
+  right: 16px;
+}
+
+.attachment-lightbox-step {
+  --diameter: 30px;
 }
 
 .attachment-lightbox-nav:hover,
@@ -559,25 +585,35 @@
 }
 
 .attachment-lightbox-toolbar {
-  position: absolute;
-  bottom: 18px;
-  left: 50%;
+  grid-row: 2;
   display: flex;
-  max-width: calc(100% - 32px);
+  width: max-content;
+  max-width: calc(100vw - 32px);
   align-items: center;
   gap: 6px;
   padding: 6px 8px 6px 14px;
-  border-radius: var(--radius-pill);
+  border-radius: 21px;
   background: rgb(0 0 0 / 0.6);
   color: #fff;
   font-size: var(--text-sm);
-  transform: translateX(-50%);
   cursor: default;
 }
 
 .attachment-lightbox-count {
   flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
+}
+
+.attachment-lightbox-scale,
+.attachment-lightbox-actions {
+  display: flex;
+  gap: inherit;
+}
+
+.attachment-lightbox-toolbar,
+.attachment-lightbox-actions {
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 .attachment-lightbox-name {
@@ -590,14 +626,18 @@
 }
 
 .attachment-lightbox-toolbar button {
-  min-width: 30px;
-  height: 30px;
+  flex: none;
   border: 0;
-  border-radius: var(--radius-pill);
-  padding: 0 8px;
   background: rgb(255 255 255 / 0.12);
   color: #fff;
-  font-size: 16px;
+}
+
+.attachment-lightbox-zoom,
+.attachment-lightbox-text {
+  min-width: 30px;
+  height: 30px;
+  border-radius: var(--radius-pill);
+  padding: 0 8px;
 }
 
 .attachment-lightbox-toolbar button:disabled {
@@ -605,43 +645,47 @@
 }
 
 .attachment-lightbox-zoom {
-  font-size: var(--text-xs) !important;
+  /* 三位数字、百分号和两侧内边距。100% ↔ 67% 时不能换行挪走指针下的加减键。 */
+  width: calc(3ch + 1em + 16px);
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 720px) {
+  /* 切图键各占一列。产物的下载、定位等操作放不下时在中间换行，不盖住圆边和点击区域。 */
   .attachment-lightbox {
-    padding: 48px 8px 72px;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 10px 8px;
+    /* 窄屏上图片和关闭键共用右侧空间。放大到铺满舞台时也要留出整个圆和标题栏。 */
+    padding: calc(48px + var(--titlebar-safe-top, 0px)) 8px 18px;
   }
 
-  .attachment-lightbox img {
-    max-width: calc(100vw - 16px);
-    max-height: calc(100dvh - 120px);
+  .attachment-lightbox-stage {
+    grid-column: 1 / -1;
+  }
+
+  .attachment-lightbox-close {
+    top: 8px;
+    right: 8px;
   }
 
   .attachment-lightbox-nav {
-    top: auto;
-    bottom: 18px;
-    margin-top: 0;
+    position: static;
+    grid-row: 2;
+    /* 切图时「历史版本」可能出现或消失，底栏行数变化也要能原位连点。 */
+    align-self: end;
+    margin: 0;
+  }
+
+  .attachment-lightbox-toolbar {
+    grid-column: 2;
+    max-width: 100%;
+    padding: 6px;
   }
 
   .attachment-lightbox-name {
     display: none;
   }
-}
-
-.attachment-lightbox-close {
-  position: absolute;
-  top: 16px;
-  right: 16px;
-  width: 36px;
-  height: 36px;
-  border: 0;
-  border-radius: 50%;
-  background: rgb(255 255 255 / 0.15);
-  color: #fff;
-  font-size: 22px;
-  line-height: 1;
 }
 
 /* 文本、Markdown、PDF 附件的页面内预览 */

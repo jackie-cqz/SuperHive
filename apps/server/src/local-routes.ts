@@ -31,7 +31,13 @@ import {
   localAgentProviderSchema,
   repairWorktreeRequestSchema,
   discardWorktreeRequestSchema,
-  worktreeStatusSchema,
+  cleanupWorktreesRequestSchema,
+  manualWorktreeListRequestSchema,
+  manualWorktreePreviewRequestSchema,
+  type ManualWorktreeContext,
+  type ManualWorktreeListRequest,
+  removeManualWorktreeRequestSchema,
+  type CleanupWorktreesRequest,
   restartLocalAgentRequestSchema,
   updateLocalAgentSettingsRequestSchema,
   updateRemoteAgentSettingsRequestSchema,
@@ -59,6 +65,7 @@ import {
   roomAttachmentPruneRequestSchema,
   type RoomAttachmentPreview,
   type RoomAttachmentPruneRequest,
+  type RoomAttachmentPruneScope,
   expectedRoomSchema,
   roomPruneRequestSchema,
   updateRoomRetentionRequestSchema,
@@ -165,6 +172,7 @@ const ERROR_STATUS: Record<string, number> = {
   ATTACHMENT_QUOTA_BELOW_USAGE: 409,
   ATTACHMENT_PREVIEW_CHANGED: 409,
   ATTACHMENT_NOTICE_CHANGED: 409,
+  ATTACHMENT_RANGE_INVALID: 400,
   STORAGE_COMPACT_SPACE: 409,
   STORAGE_COMPACT_FAILED: 500,
   NOT_A_MEMBER: 403,
@@ -203,6 +211,11 @@ const ERROR_STATUS: Record<string, number> = {
 
 export type LocalCaller = { kind: "local" } | { kind: "device"; id: string; name: string };
 
+/** 写进审计日志的「谁删的」 */
+function ownerLabel(caller: LocalCaller): string {
+  return caller.kind === "device" ? `${caller.name}（房主设备）` : "本机房主";
+}
+
 /** owner：本机房主或房主设备；here：会在这台电脑屏幕上弹窗口，只限本机 */
 type Level = "owner" | "here";
 
@@ -222,13 +235,20 @@ export type LocalRoomActions = {
   worktrees?: {
     list: (roomId: string, options?: { fresh?: boolean }) => Promise<unknown>;
     notice?: (roomId: string) => unknown;
-    cleanup: (
+    cleanup: (roomId: string, input: CleanupWorktreesRequest) => Promise<unknown>;
+    /** 已合入但留有忽略文件的任务目录：清理前给房主看的文件清单 */
+    leftovers?: (roomId: string, id: string) => Promise<unknown>;
+    /** 仓库里不是 Hive 建的工作树：列出、删前预览、确认后删 */
+    manual?: (roomId: string, input: ManualWorktreeListRequest) => Promise<unknown>;
+    manualPreview?: (
       roomId: string,
-      input: {
-        items: Array<{ id: string; headCommit: string; legacyCheckout?: string | undefined }>;
-        deleteBranch: boolean;
-      },
+      path: string,
+      context: ManualWorktreeContext,
     ) => Promise<unknown>;
+    removeManual?: (
+      roomId: string,
+      input: { path: string; confirmation: string; by: string },
+    ) => Promise<{ branch?: string }>;
     configure: (roomId: string, autoCleanup: boolean, expectedCreatedAt?: string) => void;
     request: (roomId: string, batchId: string) => boolean;
     /** 被换了分支的任务目录：切回登记分支，或按当前分支重新登记 */
@@ -239,10 +259,13 @@ export type LocalRoomActions = {
     discard?: (
       roomId: string,
       id: string,
-      headCommit: string,
-      by: string,
-      legacyCheckout?: string,
-      confirmation?: string,
+      input: {
+        headCommit: string;
+        by: string;
+        legacyCheckout?: string | undefined;
+        confirmation?: string | undefined;
+        leftovers?: string | undefined;
+      },
     ) => Promise<{ branch: string; discarded: string[] }>;
   };
   /** 本机房主校验（含本机密钥校验，或 --trust-loopback）；默认 checkLocalOwnerRequest */
@@ -272,7 +295,7 @@ export type LocalRoomActions = {
     setAttachmentQuota(roomId: string, quotaBytes: number | null): RoomStorage;
     setAttachmentRolling(roomId: string, enabled: boolean): RoomStorage;
     dismissAttachmentNotice(roomId: string, id: string): RoomAttachmentSpace;
-    previewAttachments(roomId: string, days: RoomAttachmentPreview["days"]): RoomAttachmentPreview;
+    previewAttachments(roomId: string, scope: RoomAttachmentPruneScope): RoomAttachmentPreview;
     pruneAttachments(
       roomId: string,
       input: RoomAttachmentPruneRequest,
@@ -734,21 +757,7 @@ export function registerLocalAgentRoutes(
     async (request, reply) => {
       const caller = authorize(request, reply);
       if (!caller) return reply;
-      const input = z
-        .object({
-          items: z
-            .array(
-              z.object({
-                id: z.string().uuid(),
-                headCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
-                legacyCheckout: worktreeStatusSchema.shape.legacyCheckout,
-              }),
-            )
-            .min(1)
-            .max(100),
-          deleteBranch: z.boolean().default(true),
-        })
-        .safeParse(request.body);
+      const input = cleanupWorktreesRequestSchema.safeParse(request.body);
       if (!input.success || !rooms.worktrees)
         return reply.code(400).send({ error: "Invalid worktree selection" });
       const result = await rooms.worktrees.cleanup(request.params.roomId, input.data);
@@ -814,14 +823,10 @@ export function registerLocalAgentRoutes(
       if (!input.success || !id.success || !rooms.worktrees?.discard)
         return reply.code(400).send({ error: "Invalid worktree discard" });
       try {
-        const result = await rooms.worktrees.discard(
-          request.params.roomId,
-          id.data,
-          input.data.headCommit,
-          caller.kind === "device" ? `${caller.name}（房主设备）` : "本机房主",
-          input.data.legacyCheckout,
-          input.data.confirmation,
-        );
+        const result = await rooms.worktrees.discard(request.params.roomId, id.data, {
+          ...input.data,
+          by: ownerLabel(caller),
+        });
         audit(
           request,
           caller,
@@ -829,6 +834,89 @@ export function registerLocalAgentRoutes(
             key: "im.worktree.discardAudit",
             params: { branch: result.branch, count: result.discarded.length },
           },
+          true,
+        );
+        return result;
+      } catch (error) {
+        if (!(error instanceof HiveError)) throw error;
+        return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));
+      }
+    },
+  );
+  app.get<{ Params: { roomId: string; id: string } }>(
+    "/api/local/worktrees/:roomId/items/:id/leftovers",
+    async (request, reply) => {
+      if (!authorize(request, reply)) return reply;
+      const id = z.string().uuid().safeParse(request.params.id);
+      if (!id.success || !rooms.worktrees?.leftovers)
+        return reply.code(400).send({ error: "Invalid worktree" });
+      try {
+        return await rooms.worktrees.leftovers(request.params.roomId, id.data);
+      } catch (error) {
+        if (!(error instanceof HiveError)) throw error;
+        return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));
+      }
+    },
+  );
+  // 旧页面的 GET 和只带路径的预览都无法核对原仓库。新页面用 POST，避免把完整工作区路径放进 URL。
+  const manualContextRequired = (reply: FastifyReply) =>
+    reply.code(409).send({
+      code: "WORKTREE_CONTEXT_CHANGED",
+      ...errorText(serverText("error.worktree.manualContextChanged")),
+    });
+  app.route<{ Params: { roomId: string }; Body: unknown }>({
+    method: ["GET", "POST"],
+    url: "/api/local/worktrees/:roomId/manual",
+    async handler(request, reply) {
+      if (!authorize(request, reply)) return reply;
+      if (!rooms.worktrees?.manual) return reply.code(404).send({ error: "Worktrees unavailable" });
+      const input = manualWorktreeListRequestSchema.safeParse(request.body);
+      if (!input.success) return manualContextRequired(reply);
+      try {
+        return await rooms.worktrees.manual(request.params.roomId, input.data);
+      } catch (error) {
+        if (!(error instanceof HiveError)) throw error;
+        return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));
+      }
+    },
+  });
+  app.post<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/worktrees/:roomId/manual/preview",
+    async (request, reply) => {
+      if (!authorize(request, reply)) return reply;
+      const input = manualWorktreePreviewRequestSchema.safeParse(request.body);
+      if (!input.success) return manualContextRequired(reply);
+      if (!rooms.worktrees?.manualPreview)
+        return reply.code(400).send({ error: "Invalid worktree" });
+      try {
+        return await rooms.worktrees.manualPreview(
+          request.params.roomId,
+          input.data.path,
+          input.data.context,
+        );
+      } catch (error) {
+        if (!(error instanceof HiveError)) throw error;
+        return reply.code(ERROR_STATUS[error.code] ?? 409).send(hiveErrorBody(error));
+      }
+    },
+  );
+  app.post<{ Params: { roomId: string }; Body: unknown }>(
+    "/api/local/worktrees/:roomId/manual/remove",
+    async (request, reply) => {
+      const caller = authorize(request, reply);
+      if (!caller) return reply;
+      const input = removeManualWorktreeRequestSchema.safeParse(request.body);
+      if (!input.success || !rooms.worktrees?.removeManual)
+        return reply.code(400).send({ error: "Invalid worktree removal" });
+      try {
+        const result = await rooms.worktrees.removeManual(request.params.roomId, {
+          ...input.data,
+          by: ownerLabel(caller),
+        });
+        audit(
+          request,
+          caller,
+          { key: "im.worktree.manualAudit", params: { path: input.data.path } },
           true,
         );
         return result;
@@ -2440,7 +2528,13 @@ export function registerLocalAgentRoutes(
         return reply.code(400).send(errorText(serverText("error.request.invalid")));
       try {
         rooms.storage.checkRoom(request.params.roomId, body.data.expectedCreatedAt);
-        return rooms.storage.previewAttachments(request.params.roomId, body.data.days);
+        const scope: RoomAttachmentPruneScope =
+          "days" in body.data
+            ? { days: body.data.days }
+            : "hours" in body.data
+              ? { hours: body.data.hours }
+              : { before: body.data.before };
+        return rooms.storage.previewAttachments(request.params.roomId, scope);
       } catch (error) {
         return fail(reply, error);
       }
@@ -2463,14 +2557,34 @@ export function registerLocalAgentRoutes(
         audit(
           request,
           caller,
-          {
-            key: "im.audit.roomAttachmentsPruned",
-            params: {
-              room,
-              age: { key: "im.audit.days", params: { days: body.data.days } },
-              count,
-            },
-          },
+          "days" in body.data
+            ? body.data.days === 0
+              ? { key: "im.audit.roomAttachmentsPrunedAll", params: { room, count } }
+              : {
+                  key: "im.audit.roomAttachmentsPruned",
+                  params: {
+                    room,
+                    age: { key: "im.audit.days", params: { days: body.data.days } },
+                    count,
+                  },
+                }
+            : "hours" in body.data
+              ? {
+                  key: "im.audit.roomAttachmentsPruned",
+                  params: {
+                    room,
+                    age: { key: "im.audit.hours", params: { hours: body.data.hours } },
+                    count,
+                  },
+                }
+              : {
+                  key: "im.audit.roomAttachmentsPrunedBefore",
+                  params: {
+                    room,
+                    before: formatAuditDateTime(body.data.before),
+                    count,
+                  },
+                },
           true,
         );
         return storage;
@@ -2611,4 +2725,10 @@ export function registerLocalAgentRoutes(
   });
   return (request: FastifyRequest, reply: FastifyReply) =>
     !!authorize(request, reply, "owner", true);
+}
+
+function formatAuditDateTime(iso: string): string {
+  const date = new Date(iso);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

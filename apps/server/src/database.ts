@@ -6,6 +6,8 @@ import {
   withAgentRoom,
   agentAvatarSchema,
   type AgentAvatar,
+  agentQuotaSchema,
+  type QuotaWindow,
   agentUsageSchema,
   claudeCacheTtlSchema,
   claudeCompactWindowSchema,
@@ -144,6 +146,13 @@ type LocalAgentRow = {
   launched_profile?: string | null;
   renamed_from?: string | null;
   avatar?: string | null;
+};
+
+export type StoredParticipantQuota = {
+  roomId: string;
+  provider?: string;
+  quota: QuotaWindow[];
+  requestId?: string;
 };
 
 export type LocalAgentConfig = {
@@ -1175,6 +1184,16 @@ export class HiveDatabase {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS room_relays_room ON room_relays(room_id);
+      -- 成员最近一次有效额度读数（仅房主 Agent，不含原始账号/密钥），跨重启与离线保留
+      CREATE TABLE IF NOT EXISTS participant_quotas (
+        participant_id TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
+        room_id TEXT NOT NULL,
+        provider TEXT,
+        quota TEXT NOT NULL,
+        request_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS participant_quotas_room ON participant_quotas(room_id);
     `);
     const localAgentColumns = this.db.pragma("table_info(local_agents)") as Array<{ name: string }>;
     if (!localAgentColumns.some((column) => column.name === "launch_hash"))
@@ -1958,7 +1977,9 @@ export class HiveDatabase {
     const whiteboard = run("DELETE FROM whiteboard_entries WHERE room_id = ?");
     const todos = run("DELETE FROM room_todos WHERE room_id = ?");
     run("DELETE FROM agent_usage WHERE room_id = ?");
+    run("DELETE FROM participant_quotas WHERE room_id = ?");
     run("DELETE FROM managed_worktree_preferences WHERE room_id = ?");
+    this.deleteSetting(`manual-worktree-workspace:${roomId}`);
     run(
       "DELETE FROM read_positions WHERE room_id = ? OR substr(room_id,1,?) = ? OR substr(reader, 1, ?) = ?",
       roomId.length + 1,
@@ -2070,6 +2091,11 @@ export class HiveDatabase {
     }));
   }
 
+  /** 手工目录预览后，工作区从 A 换到 B 又换回 A 也得重新确认。只在实际换路径时换一版。 */
+  manualWorkspaceRevision(roomId: string) {
+    return this.getSetting(`manual-worktree-workspace:${roomId}`);
+  }
+
   updateRoom(
     id: string,
     patch: {
@@ -2089,8 +2115,11 @@ export class HiveDatabase {
     if (patch.name !== undefined) {
       this.db.prepare("UPDATE rooms SET name = ? WHERE id = ?").run(patch.name, id);
     }
-    if (patch.workspace !== undefined) {
-      this.db.prepare("UPDATE rooms SET workspace = ? WHERE id = ?").run(patch.workspace, id);
+    if (patch.workspace !== undefined && patch.workspace !== (room.workspace ?? null)) {
+      this.db.transaction(() => {
+        this.db.prepare("UPDATE rooms SET workspace = ? WHERE id = ?").run(patch.workspace, id);
+        this.setSetting(`manual-worktree-workspace:${id}`, randomUUID());
+      })();
     }
     if (patch.leadAgent !== undefined) {
       this.db.prepare("UPDATE rooms SET lead_agent = ? WHERE id = ?").run(patch.leadAgent, id);
@@ -2211,6 +2240,74 @@ export class HiveDatabase {
     return row ? mapParticipant(row) : undefined;
   }
 
+  getParticipantManagedAgentId(id: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT managed_agent_id FROM participants WHERE id = ?")
+      .get(id) as { managed_agent_id: string | null } | undefined;
+    return row?.managed_agent_id ?? undefined;
+  }
+
+  getParticipantQuota(participantId: string): StoredParticipantQuota | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT room_id, provider, quota, request_id FROM participant_quotas WHERE participant_id = ?",
+      )
+      .get(participantId) as
+      | { room_id: string; provider: string | null; quota: string; request_id: string | null }
+      | undefined;
+    if (!row) return undefined;
+    try {
+      const parsed = agentQuotaSchema.safeParse(JSON.parse(row.quota));
+      if (!parsed.success) return undefined;
+      return {
+        roomId: row.room_id,
+        ...(row.provider ? { provider: row.provider } : {}),
+        quota: parsed.data,
+        ...(row.request_id ? { requestId: row.request_id } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  saveParticipantQuota(input: {
+    participantId: string;
+    roomId: string;
+    provider?: string;
+    quota: QuotaWindow[];
+    requestId?: string;
+  }): void {
+    const parsed = agentQuotaSchema.safeParse(input.quota);
+    if (!parsed.success) return;
+    const exists = this.db
+      .prepare("SELECT 1 FROM participants WHERE id = ?")
+      .get(input.participantId);
+    if (!exists) return;
+    this.db
+      .prepare(
+        `INSERT INTO participant_quotas (participant_id, room_id, provider, quota, request_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(participant_id) DO UPDATE SET
+           room_id = excluded.room_id,
+           provider = excluded.provider,
+           quota = excluded.quota,
+           request_id = excluded.request_id,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.participantId,
+        input.roomId,
+        input.provider ?? null,
+        JSON.stringify(parsed.data),
+        input.requestId ?? null,
+        new Date().toISOString(),
+      );
+  }
+
+  deleteParticipantQuota(participantId: string): void {
+    this.db.prepare("DELETE FROM participant_quotas WHERE participant_id = ?").run(participantId);
+  }
+
   listParticipants(roomId: string): Participant[] {
     const rows = this.db
       .prepare("SELECT * FROM participants WHERE room_id = ?")
@@ -2283,8 +2380,32 @@ export class HiveDatabase {
 
   session(roomId: string, id: string) {
     return this.db
-      .prepare("SELECT archived,source_message_id FROM room_sessions WHERE room_id=? AND id=?")
-      .get(roomId, id) as { archived: number; source_message_id: string | null } | undefined;
+      .prepare(
+        "SELECT title, archived, source_message_id FROM room_sessions WHERE room_id=? AND id=?",
+      )
+      .get(roomId, id) as
+      { title: string; archived: number; source_message_id: string | null } | undefined;
+  }
+
+  /** 发送卡片只需知道是否还有子会话或同名会话，无需加载列表。 */
+  hasActiveSession(roomId: string, otherThan?: { id: string; title: string }): boolean {
+    return !!(otherThan
+      ? this.db
+          .prepare(
+            "SELECT 1 FROM room_sessions WHERE room_id=? AND archived=0 AND title=? AND id<>? LIMIT 1",
+          )
+          .get(roomId, otherThan.title, otherThan.id)
+      : this.db
+          .prepare("SELECT 1 FROM room_sessions WHERE room_id=? AND archived=0 LIMIT 1")
+          .get(roomId));
+  }
+
+  /** IM 会话选择只需子会话名称和归档状态，不必逐个统计消息序号。 */
+  listSessionNames(roomId: string): Array<Pick<RoomSession, "id" | "title" | "archived">> {
+    const rows = this.db
+      .prepare("SELECT id, title, archived FROM room_sessions WHERE room_id=? ORDER BY rowid DESC")
+      .all(roomId) as Array<{ id: string; title: string; archived: number }>;
+    return rows.map((row) => ({ ...row, archived: !!row.archived }));
   }
 
   private normalizeSessionTitle(title: string): string {
@@ -3481,6 +3602,17 @@ export class HiveDatabase {
       .prepare("SELECT * FROM invocations WHERE agent_id = ? AND status = 'cancelling'")
       .all(agentId) as InvocationRow[];
     return rows.map(mapInvocation);
+  }
+
+  /** 跨房间取正在等回答的题目，不受 IM 最近推送条数限制。是否能答仍按原提问校验。 */
+  waitingQuestionIds(): string[] {
+    return this.db
+      .prepare(
+        `SELECT question_message_id FROM invocations
+         WHERE status = 'waiting_human' AND question_message_id IS NOT NULL`,
+      )
+      .pluck()
+      .all() as string[];
   }
 
   /** Agent 手上没结束的调用（排队、执行中、停止中、提问后本轮未结束）：解释排队位置用 */
@@ -4682,6 +4814,12 @@ export class HiveDatabase {
       .prepare("SELECT * FROM local_agents ORDER BY created_at ASC, rowid ASC")
       .all() as LocalAgentRow[];
     return rows.map(mapLocalAgent);
+  }
+
+  getLocalAgent(id: string): LocalAgentConfig | undefined {
+    const row = this.db.prepare("SELECT * FROM local_agents WHERE id = ?").get(id) as
+      LocalAgentRow | undefined;
+    return row ? mapLocalAgent(row) : undefined;
   }
 
   participantsNamed(name: string): Participant[] {

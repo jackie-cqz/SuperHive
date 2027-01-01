@@ -1,4 +1,4 @@
-import { Suspense, lazy, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { MAX_MESSAGE_LENGTH, MESSAGE_LENGTH_WARNING_RATIO } from "./collapsible-message";
 import { highlightDraft } from "./draft-highlight";
 import { AttachmentQuotaNotice } from "./attachment-storage";
@@ -17,7 +17,18 @@ import { customPersona } from "./persona";
 import { Tooltip } from "./tooltip";
 import { Button, IconButton } from "./button";
 import { TextArea } from "./input";
+import { startPressSeries } from "./press-series";
 import { Pressable } from "./pressable";
+import { didPointerMove, type PointerSpot } from "./ui-utils";
+import { uncoverEntry } from "./studio-cover";
+import {
+  VoiceButton,
+  VoiceStrip,
+  useVoiceHasPendingText,
+  useVoicePhase,
+  useVoiceSlow,
+} from "./voice/voice-ui";
+import { useSteadyPress } from "./voice/use-steady-press";
 
 /** 所见即所得输入框（Tiptap）单独打包，用到时才加载；加载完之前先用纯文本输入框顶着 */
 const RichComposer = lazy(() => import("./rich-composer"));
@@ -38,7 +49,12 @@ function useStudioComposer(studio: boolean) {
     // 工位获焦或弹窗回焦时暂收长稿。点结果时保留当前高度，避免按下到松开间移走按钮。
     const focus = ({ target }: FocusEvent) => {
       if (!(target instanceof Element) || target.closest(".office-replay")) return;
+      // 停靠时只看有没有盖住。工位或窗口之后再挪动，由 agent-room.tsx 重新判断。
+      if (main.querySelector(".agent-room[data-dock]") && !bar.contains(target))
+        return uncoverEntry(main);
       bar.toggleAttribute("data-floor-focus", Boolean(target.closest(".office-floor")));
+      // 场地接着就要按输入栏的新高度避让，不能等下一帧
+      measure();
     };
     main.addEventListener("focusin", focus);
     return () => {
@@ -149,14 +165,54 @@ export function Composer({
     draftTooLong,
     steerTargets,
     canSend,
+    canSendWithVoiceText,
+    voiceSending,
+    voiceSendingSteer,
+    cancelPendingVoiceSend,
+    setConnectionOnline,
     sendMessage,
     visibleMention,
     updateMentionContext,
     handleComposerKey,
     chooseMention,
+    voice,
+    focusAfterVoice,
   } = composer;
+  const voicePhase = useVoicePhase(voice);
+  const voiceHasPendingText = useVoiceHasPendingText(voice);
+  const voiceSlow = useVoiceSlow(voice);
+  // 输入框没了（会话在别处被归档、房间只能看了）就停下并取消待发：麦克风按钮都不见了，不能还在录或误发
+  useLayoutEffect(
+    () => () => {
+      cancelPendingVoiceSend();
+      voice.cancel();
+    },
+    [voice, cancelPendingVoiceSend],
+  );
+  useLayoutEffect(() => {
+    setConnectionOnline(connectionState === "online");
+  }, [connectionState, setConnectionOnline]);
+  // 按着的时候听出来的话又进了草稿，松手不能发出去；按着的时候麦克风开了、停了，松手也不算
+  const steadyPress = useSteadyPress((button) => {
+    if (button.matches(".composer-mic")) return voice.turn;
+    return button.matches(".composer-send, .composer-steer") ? voice.placed : undefined;
+  });
+  const speaking =
+    voicePhase === "starting" || voicePhase === "listening" || voicePhase === "finishing";
+  const canSendNow =
+    connectionState === "online" &&
+    !voiceSending &&
+    (speaking
+      ? voiceSlow
+        ? canSend
+        : canSend || (voiceHasPendingText && canSendWithVoiceText)
+      : canSend);
   const studioRef = useStudioComposer(studio);
   const mentionMenuRef = useMentionPosition(mentionContext, studio);
+  const mentionPointerRef = useRef<PointerSpot | null>(null);
+  useEffect(() => {
+    if (!mentionContext) mentionPointerRef.current = null;
+  }, [mentionContext]);
   const composerPlaceholder =
     fingerTyping && !composer.leadAgent ? composer.shortPlaceholder : composer.composerPlaceholder;
   // 3D 房间的空输入栏收为一行。仍是同一个编辑器，输入或展开后留出完整工具栏。
@@ -171,7 +227,8 @@ export function Composer({
     !attachmentQueue.items.length &&
     !attachmentNotice &&
     !dragActive &&
-    !steerTargets.length;
+    !steerTargets.length &&
+    voicePhase === "idle";
   const plainComposerInput = (
     <>
       <div
@@ -283,6 +340,26 @@ export function Composer({
       ref={studioRef}
       className="composer"
       data-studio={studio ? (compact ? "compact" : "editing") : undefined}
+      // 输入法组字时听出来的话先等着；组完了、编辑器收拾好（富文本要 20 毫秒）就放进去
+      onCompositionEnd={() => window.setTimeout(voice.flush, 30)}
+      // 按住回车的连发不算点按钮：头一下可能是在输入框里按的，不能接着点到发送、引导、麦克风
+      onKeyDownCapture={(event) => {
+        if (event.key === "Enter" && event.repeat && (event.target as Element).closest("button"))
+          event.preventDefault();
+        steadyPress.onKeyDown(event);
+      }}
+      onKeyUpCapture={steadyPress.onKeyUp}
+      onClickCapture={steadyPress.onClick}
+      // 点这几处输入栏会换布局：在原处连点，后面几下不能落到挪过来的「发送」上
+      onPointerDownCapture={(event) => {
+        steadyPress.onPointerDown(event);
+        const target = event.target as Element;
+        const mic = target.closest(".composer-mic");
+        if (!mic && !target.closest(".voice-strip, .composer[data-floor-focus]")) return;
+        // 麦克风是同一个按钮管开和关：点它停下以后，接着点不能又录上
+        const stops = mic && !voice.startable;
+        startPressSeries(event.nativeEvent, stops ? () => !voice.startable : undefined);
+      }}
     >
       {showJumpToBottom && !mentionContext && (
         <Tooltip content={t("回到最新消息")}>
@@ -312,8 +389,11 @@ export function Composer({
                   className={`mention-option ${index === activeMentionIndex ? "active" : ""}`}
                   key={participant.id}
                   onMouseMove={(event) => {
-                    // 键盘翻动使列表滚到静止的鼠标下时，浏览器也会补发鼠标事件，不能让它抢走选中项
-                    if (event.movementX || event.movementY) setActiveMentionIndex(index);
+                    // 键盘翻动使列表滚到静止的鼠标下时，浏览器也会补发鼠标事件，不能让它抢走选中项；
+                    // 真实移动鼠标也只改高亮、不触发滚动
+                    if (didPointerMove(mentionPointerRef, event) && index !== activeMentionIndex) {
+                      setActiveMentionIndex(index, false);
+                    }
                   }}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => chooseMention(participant)}
@@ -512,6 +592,13 @@ export function Composer({
             plainComposerInput
           )}
         </div>
+        <VoiceStrip
+          voice={voice}
+          sending={voiceSending}
+          sendingSteer={voiceSendingSteer}
+          onCancelSend={cancelPendingVoiceSend}
+          onAction={focusAfterVoice}
+        />
         <div className={`composer-footer${fingerTyping ? " finger-typing" : ""}`}>
           <Tooltip content={t("添加图片或文件（也可以粘贴截图、拖入文件）")}>
             <Pressable
@@ -615,6 +702,15 @@ export function Composer({
               </Tooltip>
             </span>
           )}
+          {/* 收稿时仍要看得到发送会带上的附件和回答对象。 */}
+          {studio && (answering || attachmentQueue.items.length > 0) && (
+            <span className="composer-brief" data-answering={answering ? "" : undefined}>
+              {attachmentQueue.items.length > 0 && (
+                <span>{t("{0} 个附件", { 0: attachmentQueue.items.length })}</span>
+              )}
+              {answering && <span>{t("回答 @{0} 的提问", { 0: answering.senderName })}</span>}
+            </span>
+          )}
           {/* 切换会话时换掉按钮，避免在旧会话按下、在新会话松开时发送另一份草稿。 */}
           <div className="composer-actions" key={composer.draftRoom}>
             {draftTooLong ? (
@@ -632,30 +728,50 @@ export function Composer({
             )}
             {steerTargets.length > 0 && (
               <Tooltip
-                content={t("{0} 正在执行任务：发出后直接用来引导它当前的任务，不排队", {
-                  0: steerTargets.map((name) => `@${name}`).join(t("、")),
-                })}
+                content={
+                  voiceSendingSteer
+                    ? t("正在收尾并引导…")
+                    : voiceSending
+                      ? t("正在收尾并发送…")
+                      : t("{0} 正在执行任务：发出后直接用来引导它当前的任务，不排队", {
+                          0: steerTargets.map((name) => `@${name}`).join(t("、")),
+                        })
+                }
               >
                 <Pressable
                   className="composer-steer"
                   onClick={() => sendMessage(true)}
-                  disabled={!canSend || connectionState !== "online"}
+                  disabled={!canSendNow}
+                  aria-busy={voiceSendingSteer || undefined}
+                  data-voice-sending={voiceSendingSteer ? "" : undefined}
                 >
                   {t("引导")}
                 </Pressable>
               </Tooltip>
             )}
+            <VoiceButton voice={voice} phase={voicePhase} onAction={focusAfterVoice} />
             <Tooltip
-              content={answerNotice ?? t("发送")}
+              content={
+                answerNotice ??
+                (voiceSending
+                  ? voiceSendingSteer
+                    ? t("正在收尾并引导…")
+                    : t("正在收尾并发送…")
+                  : speaking && canSendNow
+                    ? t("结束语音并发送")
+                    : t("发送"))
+              }
               shortcut={sendShortcut === "modifier-enter" ? ["Mod", "Enter"] : ["Enter"]}
             >
               <Pressable
                 className="composer-send"
                 aria-label={t("发送")}
                 onClick={() => sendMessage()}
-                disabled={!canSend || connectionState !== "online"}
+                disabled={!canSendNow}
+                aria-busy={(voiceSending && !voiceSendingSteer) || undefined}
+                data-voice-sending={voiceSending && !voiceSendingSteer ? "" : undefined}
               >
-                <Icon name="arrow-up" size={18} />
+                <Icon name={voiceSending && !voiceSendingSteer ? "clock" : "arrow-up"} size={18} />
               </Pressable>
             </Tooltip>
           </div>

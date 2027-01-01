@@ -13,8 +13,11 @@ export type IconName =
   | "at"
   | "activity"
   | "bell"
+  | "blocks"
   | "board"
   | "check"
+  | "chevron-left"
+  | "chevron-right"
   | "clock"
   | "close"
   | "compass"
@@ -40,6 +43,7 @@ export type IconName =
   | "maximize"
   | "minimize"
   | "message"
+  | "mic"
   | "minus"
   | "more"
   | "panel-bottom"
@@ -58,6 +62,7 @@ export type IconName =
   | "star"
   | "terminal"
   | "trash"
+  | "tv"
   | "undo"
   | "user"
   | "user-plus"
@@ -120,6 +125,13 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
         <path d="m20 20-4.4-4.4" />
       </>
     ),
+    // 插件：三块相连的模块加右上角一块独立模块（比拼图小缺口在 13px 下更利落）
+    blocks: (
+      <>
+        <rect x="14" y="3" width="7" height="7" rx="1.2" />
+        <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" />
+      </>
+    ),
     board: (
       <>
         <rect x="5" y="4" width="14" height="17" rx="2" />
@@ -127,6 +139,8 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       </>
     ),
     check: <path d="m5 12 4 4L19 6" />,
+    "chevron-left": <path d="M15 6 9 12l6 6" />,
+    "chevron-right": <path d="m9 6 6 6-6 6" />,
     edit: <path d="M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4" />,
     eye: (
       <>
@@ -147,6 +161,12 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
       <>
         <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
         <path d="m7.5 9.5 3 2.5-3 2.5M12.5 15h4" />
+      </>
+    ),
+    mic: (
+      <>
+        <rect x="9" y="3.5" width="6" height="11" rx="3" />
+        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" />
       </>
     ),
     clock: (
@@ -204,6 +224,12 @@ export function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
     // 检查更新：转一圈的箭头
     refresh: <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4" />,
     bell: <path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2H4.5L6 16Zm4 4a2 2 0 0 0 4 0" />,
+    tv: (
+      <>
+        <rect x="3.5" y="7.5" width="17" height="12" rx="2.2" />
+        <path d="m8.5 3.5 3.5 4 3.5-4" />
+      </>
+    ),
     undo: <path d="M9 14 4 9l5-5M4 9h9.5a6.5 6.5 0 0 1 0 13H11" />,
     // 引用回复：折回去的箭头
     quote: <path d="M10 5 4 11l6 6M4 11h9a7 7 0 0 1 7 7v1" />,
